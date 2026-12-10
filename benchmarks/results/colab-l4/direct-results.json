@@ -1,0 +1,4195 @@
+{
+  "commit": "7452673ac029d3ba1a5c84f1b927bf3bdfa758a0",
+  "gpu_l2_bytes": 50331648,
+  "direct_ptx_retargeted_to_sm89": true,
+  "reports": {
+    "flush-l2": {
+      "device": "NVIDIA L4",
+      "compute_capability": [
+        8,
+        9
+      ],
+      "triton_version": "3.5.1",
+      "ctriton_backend": "direct",
+      "torch_version": "2.14.1+cu130",
+      "torch_cuda_version": "13.0",
+      "gpu_cache": "flush-l2",
+      "l2_flush_buffer_bytes": 100663296,
+      "suites": {
+        "stage1": [
+          {
+            "name": "vec_add (fp32)",
+            "shape": "N=16M, B=1024",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 1.0,
+            "atol": 0.0001,
+            "rtol": 0.001,
+            "logical_bytes": 201326592,
+            "effective_flops": null,
+            "output_dtype": "float32",
+            "triton": {
+              "timing": {
+                "median_ms": 0.8857600092887878,
+                "p20_ms": 0.881663978099823,
+                "p80_ms": 0.8908799886703491,
+                "min_ms": 0.8744959831237793,
+                "gbps": 227.29248316556217,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0,
+                "max_rel_err": 0.0
+              },
+              "diagnostics": {
+                "grid": [
+                  16384
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 26,
+                "shared_bytes_per_block": 0,
+                "compile": {
+                  "wall_ms": 1885.0220790000094,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 1161.339,
+                    "ttir": 2.407,
+                    "ttgir": 6.359,
+                    "llir": 10.349,
+                    "ptx": 4.873,
+                    "cubin": 15.836,
+                    "store_metadata": 0.496
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 248.3319060000042,
+                "config": {
+                  "BLOCK_SIZE": 1024,
+                  "num_warps": 4
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.8857600092887878,
+                "p20_ms": 0.8785920143127441,
+                "p80_ms": 0.8910847902297974,
+                "min_ms": 0.8714240193367004,
+                "gbps": 227.29248316556217,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0,
+                "max_rel_err": 0.0
+              },
+              "diagnostics": {
+                "grid": [
+                  16384
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 36,
+                "shared_bytes_per_block": 0,
+                "compile": {
+                  "wall_ms": 29.09573600001636,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.1603140000081567,
+                    "raw_ttir": 3.752392999984977,
+                    "compet_ir_parse": 4.514440000008335,
+                    "inline": 0.023464999998168423,
+                    "ptx_codegen": 0.45581699998820113,
+                    "assembly": 15.89851700001077
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 1.858668000011221,
+                    "fast_math": 0.010596999999279433,
+                    "scalar_opt#2": 0.09244800000374198,
+                    "code_motion": 0.009269000003087058,
+                    "contiguity_analysis": 0.1176689999908831,
+                    "layout_assign": 0.07095000000845175,
+                    "reduction_opt": 0.005615999981500863,
+                    "cache_hint": 0.006423999991511664,
+                    "reg_budget": 0.007863000007546361
+                  },
+                  "ptxas_process_ms": 15.254774999988285
+                },
+                "first_call_host_ms": 1.0466770000050474,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": null,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_SIZE": 1024
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": null
+          },
+          {
+            "name": "vec_add (fp16)",
+            "shape": "N=16M, B=1024",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.9943503051528447,
+            "atol": 0.0001,
+            "rtol": 0.001,
+            "logical_bytes": 100663296,
+            "effective_flops": null,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.4505600035190582,
+                "p20_ms": 0.44646400213241577,
+                "p80_ms": 0.45260798931121826,
+                "min_ms": 0.43929600715637207,
+                "gbps": 223.41818007319426,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0,
+                "max_rel_err": 0.0
+              },
+              "diagnostics": {
+                "grid": [
+                  16384
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 18,
+                "shared_bytes_per_block": 0,
+                "compile": {
+                  "wall_ms": 45.08183200002236,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 6.817,
+                    "ttir": 2.178,
+                    "ttgir": 6.366,
+                    "llir": 9.381,
+                    "ptx": 3.86,
+                    "cubin": 14.833,
+                    "store_metadata": 0.473
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.5644489999951929,
+                "config": {
+                  "BLOCK_SIZE": 1024,
+                  "num_warps": 4
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.45311999320983887,
+                "p20_ms": 0.4485119879245758,
+                "p80_ms": 0.4556800127029419,
+                "min_ms": 0.4423680007457733,
+                "gbps": 222.15593553247393,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0,
+                "max_rel_err": 0.0
+              },
+              "diagnostics": {
+                "grid": [
+                  16384
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 21,
+                "shared_bytes_per_block": 0,
+                "compile": {
+                  "wall_ms": 24.657899999994015,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.1814570000060485,
+                    "raw_ttir": 3.931356999999025,
+                    "compet_ir_parse": 1.5521910000018124,
+                    "inline": 0.01879600000620485,
+                    "ptx_codegen": 0.2899549999995088,
+                    "assembly": 16.029244999998582
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 0.29897100000653154,
+                    "fast_math": 0.006067000015264057,
+                    "scalar_opt#2": 0.06790000000478358,
+                    "code_motion": 0.008250000007592462,
+                    "contiguity_analysis": 0.0852459999975963,
+                    "layout_assign": 0.07178399999929752,
+                    "reduction_opt": 0.005349999980808207,
+                    "cache_hint": 0.005369999996673869,
+                    "reg_budget": 0.008483000016212827
+                  },
+                  "ptxas_process_ms": 15.35694199998261
+                },
+                "first_call_host_ms": 0.5692510000017137,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": null,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_SIZE": 1024
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": null
+          },
+          {
+            "name": "fused_silu_mul",
+            "shape": "N=16M, B=1024",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.9982623673575898,
+            "atol": 0.0001,
+            "rtol": 0.001,
+            "logical_bytes": 268435456,
+            "effective_flops": null,
+            "output_dtype": "float32",
+            "triton": {
+              "timing": {
+                "median_ms": 1.176576018333435,
+                "p20_ms": 1.1735807657241821,
+                "p80_ms": 1.1776000261306763,
+                "min_ms": 1.1683839559555054,
+                "gbps": 228.14969183225938,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 2.86102294921875e-06,
+                "max_rel_err": 5.498042696672201e-07
+              },
+              "diagnostics": {
+                "grid": [
+                  16384
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 36,
+                "shared_bytes_per_block": 0,
+                "compile": {
+                  "wall_ms": 62.48462900001073,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 8.924,
+                    "ttir": 2.533,
+                    "ttgir": 8.294,
+                    "llir": 12.292,
+                    "ptx": 5.449,
+                    "cubin": 23.019,
+                    "store_metadata": 0.455
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 253.99506900001256,
+                "config": {
+                  "BLOCK_SIZE": 1024,
+                  "num_warps": 4
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 1.1786240339279175,
+                "p20_ms": 1.1755520105361938,
+                "p80_ms": 1.1816960573196411,
+                "min_ms": 1.171455979347229,
+                "gbps": 227.75325148037587,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 2.86102294921875e-06,
+                "max_rel_err": 5.216020895204565e-07
+              },
+              "diagnostics": {
+                "grid": [
+                  16384
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 40,
+                "shared_bytes_per_block": 0,
+                "compile": {
+                  "wall_ms": 43.45162499998878,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.247366000005968,
+                    "raw_ttir": 7.799605999991854,
+                    "compet_ir_parse": 1.9152369999915209,
+                    "inline": 0.020054000003710826,
+                    "ptx_codegen": 0.43908799997893766,
+                    "assembly": 30.165054999997665
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 0.39990199999806464,
+                    "fast_math": 0.04552600000806706,
+                    "scalar_opt#2": 0.1280070000007072,
+                    "code_motion": 0.008710000003020468,
+                    "contiguity_analysis": 0.10006000002249493,
+                    "layout_assign": 0.09005200001865887,
+                    "reduction_opt": 0.005760999982840076,
+                    "cache_hint": 0.00630299999215822,
+                    "reg_budget": 0.005874000009953306
+                  },
+                  "ptxas_process_ms": 29.520391000005475
+                },
+                "first_call_host_ms": 1.3377200000093126,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": null,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_SIZE": 1024
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": null
+          },
+          {
+            "name": "softmax",
+            "shape": "4096x1024 (B=1024)",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 1.0070422044470242,
+            "atol": 0.0001,
+            "rtol": 0.001,
+            "logical_bytes": 33554432,
+            "effective_flops": null,
+            "output_dtype": "float32",
+            "triton": {
+              "timing": {
+                "median_ms": 0.14643199741840363,
+                "p20_ms": 0.1443839967250824,
+                "p80_ms": 0.14766080379486085,
+                "min_ms": 0.14131200313568115,
+                "gbps": 229.14685718671257,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 7.450580596923828e-09,
+                "max_rel_err": 6.561168106600235e-07
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 22,
+                "shared_bytes_per_block": 16,
+                "compile": {
+                  "wall_ms": 72.45655400001283,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 13.668,
+                    "ttir": 2.685,
+                    "ttgir": 6.764,
+                    "llir": 13.902,
+                    "ptx": 6.624,
+                    "cubin": 26.632,
+                    "store_metadata": 0.667
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 233.801040000003,
+                "config": {
+                  "BLOCK_SIZE": 1024,
+                  "num_warps": 4
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.1454080045223236,
+                "p20_ms": 0.14336000382900238,
+                "p80_ms": 0.14643199741840363,
+                "min_ms": 0.14131200313568115,
+                "gbps": 230.76055620341444,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 1.1175870895385742e-08,
+                "max_rel_err": 8.55349128414673e-07
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 26,
+                "shared_bytes_per_block": 32,
+                "compile": {
+                  "wall_ms": 42.21628300001612,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.173334999980625,
+                    "raw_ttir": 11.344941000004383,
+                    "compet_ir_parse": 3.2397530000025654,
+                    "inline": 0.1569899999935842,
+                    "ptx_codegen": 0.3839659999869127,
+                    "assembly": 23.985416000016357
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 0.3223399999967569,
+                    "fast_math": 0.06906000001549728,
+                    "scalar_opt#2": 0.24264000001039676,
+                    "code_motion": 0.028366999998752362,
+                    "contiguity_analysis": 0.10306800001558258,
+                    "layout_assign": 0.06694500001458437,
+                    "reduction_opt": 0.010070000001860535,
+                    "cache_hint": 0.007398000008151939,
+                    "reg_budget": 0.006436000006715403
+                  },
+                  "ptxas_process_ms": 23.36127400002397
+                },
+                "first_call_host_ms": 0.2942739999980404,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": null,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_SIZE": 1024
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": null
+          },
+          {
+            "name": "softmax",
+            "shape": "4096x4096 (B=4096)",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 1.0017699249976253,
+            "atol": 0.0001,
+            "rtol": 0.001,
+            "logical_bytes": 134217728,
+            "effective_flops": null,
+            "output_dtype": "float32",
+            "triton": {
+              "timing": {
+                "median_ms": 0.579584002494812,
+                "p20_ms": 0.5765119791030884,
+                "p80_ms": 0.5836799740791321,
+                "min_ms": 0.5703679919242859,
+                "gbps": 231.5759707346329,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 1.862645149230957e-09,
+                "max_rel_err": 6.689451765851118e-07
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 256,
+                "registers_per_thread": 34,
+                "shared_bytes_per_block": 32,
+                "compile": {
+                  "wall_ms": 83.73957399999199,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 12.414,
+                    "ttir": 2.735,
+                    "ttgir": 7.141,
+                    "llir": 17.271,
+                    "ptx": 7.897,
+                    "cubin": 34.577,
+                    "store_metadata": 0.581
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.6180260000121507,
+                "config": {
+                  "BLOCK_SIZE": 4096,
+                  "num_warps": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.5785599946975708,
+                "p20_ms": 0.5754879713058472,
+                "p80_ms": 0.5806080102920532,
+                "min_ms": 0.5713919997215271,
+                "gbps": 231.9858428340855,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 3.725290298461914e-09,
+                "max_rel_err": 9.809568837226834e-07
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 256,
+                "registers_per_thread": 39,
+                "shared_bytes_per_block": 64,
+                "compile": {
+                  "wall_ms": 45.49442199999021,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.248964999978398,
+                    "raw_ttir": 11.627951000008352,
+                    "compet_ir_parse": 2.2152299999902425,
+                    "inline": 0.13372899999808396,
+                    "ptx_codegen": 0.4474620000110008,
+                    "assembly": 27.896026999997048
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 0.3187140000022737,
+                    "fast_math": 0.06716099997561287,
+                    "scalar_opt#2": 0.22930599999426704,
+                    "code_motion": 0.025512999997090446,
+                    "contiguity_analysis": 0.10587500000269756,
+                    "layout_assign": 0.07862100000011196,
+                    "reduction_opt": 0.010632999988047231,
+                    "cache_hint": 0.007638999989012518,
+                    "reg_budget": 0.002376999987063755
+                  },
+                  "ptxas_process_ms": 27.20723499999167
+                },
+                "first_call_host_ms": 0.7232649999764362,
+                "config": {
+                  "num_warps": 8,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": null,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_SIZE": 4096
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": null
+          },
+          {
+            "name": "softmax",
+            "shape": "4096x1536 (B=2048)",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 1.0,
+            "atol": 0.0001,
+            "rtol": 0.001,
+            "logical_bytes": 50331648,
+            "effective_flops": null,
+            "output_dtype": "float32",
+            "triton": {
+              "timing": {
+                "median_ms": 0.2181120067834854,
+                "p20_ms": 0.21606400609016418,
+                "p80_ms": 0.22015999257564545,
+                "min_ms": 0.21299199759960175,
+                "gbps": 230.76055620341447,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 7.450580596923828e-09,
+                "max_rel_err": 6.684531399514526e-07
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 33,
+                "shared_bytes_per_block": 16,
+                "compile": {
+                  "wall_ms": 84.14581899998552,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 13.213,
+                    "ttir": 2.753,
+                    "ttgir": 7.22,
+                    "llir": 17.215,
+                    "ptx": 7.772,
+                    "cubin": 34.079,
+                    "store_metadata": 0.721
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.6388799999967887,
+                "config": {
+                  "BLOCK_SIZE": 2048,
+                  "num_warps": 4
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.2181120067834854,
+                "p20_ms": 0.2170879989862442,
+                "p80_ms": 0.21913599967956543,
+                "min_ms": 0.21299199759960175,
+                "gbps": 230.76055620341447,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 1.4901161193847656e-08,
+                "max_rel_err": 9.451482014810608e-07
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 37,
+                "shared_bytes_per_block": 32,
+                "compile": {
+                  "wall_ms": 42.35437600002001,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.2455239999885634,
+                    "raw_ttir": 9.767522000004192,
+                    "compet_ir_parse": 2.19283199999154,
+                    "inline": 0.13881700002116304,
+                    "ptx_codegen": 0.4593170000077862,
+                    "assembly": 26.602347999983067
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 0.357720000010886,
+                    "fast_math": 0.06448499999578416,
+                    "scalar_opt#2": 0.23711000000048443,
+                    "code_motion": 0.02356999999619802,
+                    "contiguity_analysis": 0.09994100000199069,
+                    "layout_assign": 0.06901400001879665,
+                    "reduction_opt": 0.009214000016299906,
+                    "cache_hint": 0.007500999998910629,
+                    "reg_budget": 0.0018679999982396112
+                  },
+                  "ptxas_process_ms": 26.00436500000569
+                },
+                "first_call_host_ms": 0.3014500000233511,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": null,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_SIZE": 2048
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": null
+          },
+          {
+            "name": "rmsnorm",
+            "shape": "4096x1024 (B=1024)",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 1.0209790793318534,
+            "atol": 0.0001,
+            "rtol": 0.001,
+            "logical_bytes": 33558528,
+            "effective_flops": null,
+            "output_dtype": "float32",
+            "triton": {
+              "timing": {
+                "median_ms": 0.14950400590896606,
+                "p20_ms": 0.14748159945011138,
+                "p80_ms": 0.1515520066022873,
+                "min_ms": 0.1443839967250824,
+                "gbps": 224.46574455291855,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 1.9073486328125e-06,
+                "max_rel_err": 4.00594387883757e-07
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 30,
+                "shared_bytes_per_block": 16,
+                "compile": {
+                  "wall_ms": 114.04619300000718,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 13.472,
+                    "ttir": 2.634,
+                    "ttgir": 7.933,
+                    "llir": 60.719,
+                    "ptx": 6.104,
+                    "cubin": 21.093,
+                    "store_metadata": 0.53
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 247.57579800001395,
+                "config": {
+                  "BLOCK_SIZE": 1024,
+                  "num_warps": 4
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.14643199741840363,
+                "p20_ms": 0.1454080045223236,
+                "p80_ms": 0.14847999811172485,
+                "min_ms": 0.14131200313568115,
+                "gbps": 229.17482921517774,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 1.9073486328125e-06,
+                "max_rel_err": 3.434319069128833e-07
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 30,
+                "shared_bytes_per_block": 16,
+                "compile": {
+                  "wall_ms": 39.82761700001447,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.2323399999777394,
+                    "raw_ttir": 7.734046000024364,
+                    "compet_ir_parse": 2.1166100000016286,
+                    "inline": 0.09367099997348305,
+                    "ptx_codegen": 0.34008000000085303,
+                    "assembly": 26.337665999989213
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 0.3788189999909264,
+                    "fast_math": 0.026873999985355113,
+                    "scalar_opt#2": 0.21765700000742072,
+                    "code_motion": 0.053997999998500745,
+                    "contiguity_analysis": 0.09306500001571294,
+                    "layout_assign": 0.0993450000237317,
+                    "reduction_opt": 0.008600999990449054,
+                    "cache_hint": 0.007141999986970404,
+                    "reg_budget": 0.007791000001589055
+                  },
+                  "ptxas_process_ms": 25.7307830000002
+                },
+                "first_call_host_ms": 0.28660200001695557,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": null,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_SIZE": 1024
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": null
+          },
+          {
+            "name": "layernorm",
+            "shape": "4096x1024 (B=1024)",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 1.0035806805142282,
+            "atol": 0.0001,
+            "rtol": 0.001,
+            "logical_bytes": 33562624,
+            "effective_flops": null,
+            "output_dtype": "float32",
+            "triton": {
+              "timing": {
+                "median_ms": 0.14798399806022644,
+                "p20_ms": 0.14643199741840363,
+                "p80_ms": 0.15052799880504608,
+                "min_ms": 0.14336000382900238,
+                "gbps": 226.79900827075033,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 2.86102294921875e-06,
+                "max_rel_err": 0.02365224063396454
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 40,
+                "shared_bytes_per_block": 16,
+                "compile": {
+                  "wall_ms": 135.26531400000863,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 22.33,
+                    "ttir": 3.045,
+                    "ttgir": 10.142,
+                    "llir": 64.278,
+                    "ptx": 7.457,
+                    "cubin": 25.773,
+                    "store_metadata": 0.617
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 255.6922340000085,
+                "config": {
+                  "BLOCK_SIZE": 1024,
+                  "num_warps": 4
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.14745600521564484,
+                "p20_ms": 0.1454080045223236,
+                "p80_ms": 0.14950400590896606,
+                "min_ms": 0.14131200313568115,
+                "gbps": 227.61110306031173,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 2.86102294921875e-06,
+                "max_rel_err": 0.006852065213024616
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 40,
+                "shared_bytes_per_block": 32,
+                "compile": {
+                  "wall_ms": 47.39748000000077,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.3492459999943094,
+                    "raw_ttir": 9.497858000003134,
+                    "compet_ir_parse": 2.9343539999899804,
+                    "inline": 0.1401780000094277,
+                    "ptx_codegen": 0.47825199999351753,
+                    "assembly": 30.78873999999132
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 0.5024339999977201,
+                    "fast_math": 0.029399999988299896,
+                    "scalar_opt#2": 0.29630599999563856,
+                    "code_motion": 0.06948399999373578,
+                    "contiguity_analysis": 0.11546100000714432,
+                    "layout_assign": 0.089782999992849,
+                    "reduction_opt": 0.009264999988545242,
+                    "cache_hint": 0.008516000008285118,
+                    "reg_budget": 0.006233000021893531
+                  },
+                  "ptxas_process_ms": 30.157576999982894
+                },
+                "first_call_host_ms": 0.2834440000185623,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": null,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_SIZE": 1024
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": null
+          },
+          {
+            "name": "rmsnorm",
+            "shape": "4096x4096 (B=4096)",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 1.0035461263729628,
+            "atol": 0.0001,
+            "rtol": 0.001,
+            "logical_bytes": 134234112,
+            "effective_flops": null,
+            "output_dtype": "float32",
+            "triton": {
+              "timing": {
+                "median_ms": 0.579584002494812,
+                "p20_ms": 0.5765119791030884,
+                "p80_ms": 0.5818368196487427,
+                "min_ms": 0.5713279843330383,
+                "gbps": 231.60423928574798,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 1.9073486328125e-06,
+                "max_rel_err": 4.2639737785066245e-07
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 256,
+                "registers_per_thread": 48,
+                "shared_bytes_per_block": 32,
+                "compile": {
+                  "wall_ms": 119.12563899997508,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 12.067,
+                    "ttir": 2.776,
+                    "ttgir": 8.311,
+                    "llir": 62.279,
+                    "ptx": 7.313,
+                    "cubin": 24.621,
+                    "store_metadata": 0.54
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.6162679999874854,
+                "config": {
+                  "BLOCK_SIZE": 4096,
+                  "num_warps": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.5775359869003296,
+                "p20_ms": 0.5744640231132507,
+                "p80_ms": 0.579584002494812,
+                "min_ms": 0.5693439841270447,
+                "gbps": 232.4255371867692,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 1.9073486328125e-06,
+                "max_rel_err": 3.438014744006068e-07
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 256,
+                "registers_per_thread": 48,
+                "shared_bytes_per_block": 32,
+                "compile": {
+                  "wall_ms": 44.258334999994986,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.378654000011693,
+                    "raw_ttir": 7.800635999984706,
+                    "compet_ir_parse": 2.1200280000073235,
+                    "inline": 0.09262099999318707,
+                    "ptx_codegen": 0.4311470000004647,
+                    "assembly": 30.510493999997834
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 0.37036800000578296,
+                    "fast_math": 0.022235000017190032,
+                    "scalar_opt#2": 0.222922000006065,
+                    "code_motion": 0.044013000007225855,
+                    "contiguity_analysis": 0.10312099999509883,
+                    "layout_assign": 0.06776900002591901,
+                    "reduction_opt": 0.0076110000009066425,
+                    "cache_hint": 0.007098999986965282,
+                    "reg_budget": 0.002004999998916901
+                  },
+                  "ptxas_process_ms": 29.863416000011966
+                },
+                "first_call_host_ms": 0.7205830000032165,
+                "config": {
+                  "num_warps": 8,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": null,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_SIZE": 4096
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": null
+          },
+          {
+            "name": "layernorm",
+            "shape": "4096x4096 (B=4096)",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 1.0,
+            "atol": 0.0001,
+            "rtol": 0.001,
+            "logical_bytes": 134250496,
+            "effective_flops": null,
+            "output_dtype": "float32",
+            "triton": {
+              "timing": {
+                "median_ms": 0.5806080102920532,
+                "p20_ms": 0.5775359869003296,
+                "p80_ms": 0.5847039818763733,
+                "min_ms": 0.5703679919242859,
+                "gbps": 231.22398179189827,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 2.86102294921875e-06,
+                "max_rel_err": 0.26177680492401123
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 256,
+                "registers_per_thread": 64,
+                "shared_bytes_per_block": 32,
+                "compile": {
+                  "wall_ms": 141.22774999998455,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 13.806,
+                    "ttir": 3.062,
+                    "ttgir": 10.982,
+                    "llir": 68.884,
+                    "ptx": 9.52,
+                    "cubin": 33.184,
+                    "store_metadata": 0.588
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.6792879999863999,
+                "config": {
+                  "BLOCK_SIZE": 4096,
+                  "num_warps": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.5806080102920532,
+                "p20_ms": 0.5765119791030884,
+                "p80_ms": 0.5828480243682861,
+                "min_ms": 0.5713919997215271,
+                "gbps": 231.22398179189827,
+                "tflops": null,
+                "samples": 100,
+                "warmup": 25
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 1.9073486328125e-06,
+                "max_rel_err": 0.17665986716747284
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 256,
+                "registers_per_thread": 64,
+                "shared_bytes_per_block": 64,
+                "compile": {
+                  "wall_ms": 55.011394000018754,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.4120089999826178,
+                    "raw_ttir": 9.574202000010246,
+                    "compet_ir_parse": 2.6096199999869896,
+                    "inline": 0.1474210000083076,
+                    "ptx_codegen": 0.6801529999904687,
+                    "assembly": 38.298827999994955
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 0.5504700000074081,
+                    "fast_math": 0.05758400001809605,
+                    "scalar_opt#2": 0.28996800000413714,
+                    "code_motion": 0.06813099997771133,
+                    "contiguity_analysis": 0.12039300000310504,
+                    "layout_assign": 0.09276100001898158,
+                    "reduction_opt": 0.009476999991875346,
+                    "cache_hint": 0.008800000017572529,
+                    "reg_budget": 0.0021230000015748374
+                  },
+                  "ptxas_process_ms": 37.61803900002292
+                },
+                "first_call_host_ms": 0.747009999997772,
+                "config": {
+                  "num_warps": 8,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": null,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_SIZE": 4096
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": null
+          }
+        ],
+        "stage2": [
+          {
+            "name": "gemm_f32acc",
+            "shape": "1024x1024x1024",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.9642857019116367,
+            "atol": 0.05,
+            "rtol": 0.05,
+            "logical_bytes": null,
+            "effective_flops": 2147483648,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.08294399827718735,
+                "p20_ms": 0.08191999793052673,
+                "p80_ms": 0.08294399827718735,
+                "min_ms": 0.08191999793052673,
+                "gbps": null,
+                "tflops": 25.890765969870504,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0009765625,
+                "max_rel_err": 0.47058823704719543
+              },
+              "diagnostics": {
+                "grid": [
+                  256
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 80,
+                "shared_bytes_per_block": 8192,
+                "compile": {
+                  "wall_ms": 1407.6411550000216,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 1191.761,
+                    "ttir": 5.189,
+                    "ttgir": 29.799,
+                    "llir": 73.028,
+                    "ptx": 22.367,
+                    "cubin": 40.369,
+                    "store_metadata": 0.608
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 257.00623899999187,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8,
+                  "num_warps": 4,
+                  "num_stages": 2
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.08601599931716919,
+                "p20_ms": 0.08499199897050858,
+                "p80_ms": 0.08601599931716919,
+                "min_ms": 0.08294399827718735,
+                "gbps": null,
+                "tflops": 24.966095436286498,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0009765625,
+                "max_rel_err": 0.47058823704719543
+              },
+              "diagnostics": {
+                "grid": [
+                  256
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 96,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 119.64409800000908,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.4618159999931777,
+                    "raw_ttir": 23.338582000008046,
+                    "compet_ir_parse": 15.63190100000611,
+                    "inline": 0.7356939999851875,
+                    "ptx_codegen": 0.54525400000216,
+                    "assembly": 56.67901399999664
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.6878300000134914,
+                    "gemm_pattern_match": 0.10041600000931794,
+                    "gemm_schedule": 0.014889999988554337
+                  },
+                  "ptxas_process_ms": 55.81531400000017
+                },
+                "first_call_host_ms": 0.5123299999922892,
+                "config": {
+                  "num_warps": null,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 2,
+                  "use_xor_swizzle": true,
+                  "warps_m": 2,
+                  "warps_n": 2,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 0.0655359998345375,
+              "p20_ms": 0.06451199948787689,
+              "p80_ms": 0.06656000018119812,
+              "min_ms": 0.06348799914121628,
+              "gbps": null,
+              "tflops": 32.76800008273125,
+              "samples": 50,
+              "warmup": 15
+            }
+          },
+          {
+            "name": "gemm_f32acc",
+            "shape": "1024x1024x1024",
+            "mode": "tuned",
+            "passed": true,
+            "speedup": 0.6144578276287049,
+            "atol": 0.05,
+            "rtol": 0.05,
+            "logical_bytes": null,
+            "effective_flops": 2147483648,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.05222399905323982,
+                "p20_ms": 0.05119999870657921,
+                "p80_ms": 0.05427199974656105,
+                "min_ms": 0.050175998359918594,
+                "gbps": null,
+                "tflops": 41.12062819644939,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0009765625,
+                "max_rel_err": 0.47058823704719543
+              },
+              "diagnostics": {
+                "grid": [
+                  128
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 168,
+                "shared_bytes_per_block": 24576,
+                "compile": {
+                  "wall_ms": 347.7161179999939,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 26.343,
+                    "ttir": 5.154,
+                    "ttgir": 32.242,
+                    "llir": 167.769,
+                    "ptx": 37.96,
+                    "cubin": 76.38,
+                    "store_metadata": 0.6
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.6254150000017944,
+                "config": {
+                  "BLOCK_M": 128,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 64,
+                  "GROUP_M": 8,
+                  "num_warps": 4,
+                  "num_stages": 2
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": {
+                "wall_ms": 2160.4073040000176,
+                "candidates": 7,
+                "measured_candidates": 7
+              }
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.08499199897050858,
+                "p20_ms": 0.08499199897050858,
+                "p80_ms": 0.08601599931716919,
+                "min_ms": 0.08294399827718735,
+                "gbps": null,
+                "tflops": 25.266891872317967,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0009765625,
+                "max_rel_err": 0.47058823704719543
+              },
+              "diagnostics": {
+                "grid": [
+                  256
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 96,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 41.57611900001257,
+                  "cache_status": "assembly_hit",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.442612999999483,
+                    "raw_ttir": 22.850416000011364,
+                    "compet_ir_parse": 11.263961999986805,
+                    "inline": 0.7074480000142103,
+                    "ptx_codegen": 0.48915300001795003,
+                    "assembly": 0.1142920000063441
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.619852999998784,
+                    "gemm_pattern_match": 0.08796800000254734,
+                    "gemm_schedule": 0.01566099999195103
+                  },
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.3831089999835058,
+                "config": {
+                  "num_warps": null,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 2,
+                  "use_xor_swizzle": true,
+                  "warps_m": 2,
+                  "warps_n": 2,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": {
+                "wall_ms": 1027.7350460000036,
+                "candidates": 8,
+                "measured_candidates": 8
+              }
+            },
+            "reference_timing": {
+              "median_ms": 0.0655359998345375,
+              "p20_ms": 0.06451199948787689,
+              "p80_ms": 0.06656000018119812,
+              "min_ms": 0.06143999844789505,
+              "gbps": null,
+              "tflops": 32.76800008273125,
+              "samples": 50,
+              "warmup": 15
+            }
+          },
+          {
+            "name": "gemm_f32acc",
+            "shape": "2048x2048x2048",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.8766755965232079,
+            "atol": 0.05,
+            "rtol": 0.05,
+            "logical_bytes": null,
+            "effective_flops": 17179869184,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.33484798669815063,
+                "p20_ms": 0.3328256070613861,
+                "p80_ms": 0.34119680523872375,
+                "min_ms": 0.3307519853115082,
+                "gbps": null,
+                "tflops": 51.3064729861638,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0009765625,
+                "max_rel_err": 1.8571428060531616
+              },
+              "diagnostics": {
+                "grid": [
+                  1024
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 80,
+                "shared_bytes_per_block": 8192,
+                "compile": {
+                  "wall_ms": 0.04653599998505342,
+                  "cache_status": "jit_hit",
+                  "stages_ms": {},
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.1122900000041227,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8,
+                  "num_warps": 4,
+                  "num_stages": 2
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.3819519877433777,
+                "p20_ms": 0.3796992003917694,
+                "p80_ms": 0.3911679983139038,
+                "min_ms": 0.37068799138069153,
+                "gbps": null,
+                "tflops": 44.979132810647,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0009765625,
+                "max_rel_err": 1.8571428060531616
+              },
+              "diagnostics": {
+                "grid": [
+                  1024
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 96,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 41.13282500000537,
+                  "cache_status": "assembly_hit",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.8610900000103356,
+                    "raw_ttir": 23.097285999995165,
+                    "compet_ir_parse": 10.794656000001623,
+                    "inline": 0.725772999999208,
+                    "ptx_codegen": 0.5052200000079665,
+                    "assembly": 0.10871599999973114
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.7888319999931355,
+                    "gemm_pattern_match": 0.08455700000808974,
+                    "gemm_schedule": 0.012884999989637436
+                  },
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.4918780000195966,
+                "config": {
+                  "num_warps": null,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 2,
+                  "use_xor_swizzle": true,
+                  "warps_m": 2,
+                  "warps_n": 2,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 0.3123199939727783,
+              "p20_ms": 0.30003198981285095,
+              "p80_ms": 0.3135488033294678,
+              "min_ms": 0.2959359884262085,
+              "gbps": null,
+              "tflops": 55.00726663531311,
+              "samples": 50,
+              "warmup": 15
+            }
+          },
+          {
+            "name": "gemm_f32acc",
+            "shape": "2048x2048x2048",
+            "mode": "tuned",
+            "passed": true,
+            "speedup": 0.8600000089550247,
+            "atol": 0.05,
+            "rtol": 0.05,
+            "logical_bytes": null,
+            "effective_flops": 17179869184,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.28620800375938416,
+                "p20_ms": 0.2815999984741211,
+                "p80_ms": 0.289792001247406,
+                "min_ms": 0.27955201268196106,
+                "gbps": null,
+                "tflops": 60.02581674285798,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0009765625,
+                "max_rel_err": 1.8571428060531616
+              },
+              "diagnostics": {
+                "grid": [
+                  512
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 168,
+                "shared_bytes_per_block": 24576,
+                "compile": {
+                  "wall_ms": 0.030736999974578794,
+                  "cache_status": "jit_hit",
+                  "stages_ms": {},
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.04622200000881094,
+                "config": {
+                  "BLOCK_M": 128,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 64,
+                  "GROUP_M": 8,
+                  "num_warps": 4,
+                  "num_stages": 2
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": {
+                "wall_ms": 120.91930099998649,
+                "candidates": 7,
+                "measured_candidates": 7
+              }
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.3328000009059906,
+                "p20_ms": 0.3317759931087494,
+                "p80_ms": 0.3338240087032318,
+                "min_ms": 0.32972800731658936,
+                "gbps": null,
+                "tflops": 51.62220293639053,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0009765625,
+                "max_rel_err": 1.8571428060531616
+              },
+              "diagnostics": {
+                "grid": [
+                  256
+                ],
+                "threads_per_block": 256,
+                "registers_per_thread": 128,
+                "shared_bytes_per_block": 32768,
+                "compile": {
+                  "wall_ms": 41.64169599999923,
+                  "cache_status": "assembly_hit",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.6018139999735013,
+                    "raw_ttir": 22.847788000007085,
+                    "compet_ir_parse": 11.331140999999434,
+                    "inline": 0.7617140000206746,
+                    "ptx_codegen": 0.7234329999903366,
+                    "assembly": 0.1666560000046502
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.968594999998686,
+                    "gemm_pattern_match": 0.0832780000052935,
+                    "gemm_schedule": 0.013937000005626032
+                  },
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.3737910000154443,
+                "config": {
+                  "num_warps": null,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 2,
+                  "use_xor_swizzle": true,
+                  "warps_m": 2,
+                  "warps_n": 4,
+                  "backend": "direct",
+                  "BLOCK_M": 128,
+                  "BLOCK_N": 128,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": {
+                "wall_ms": 488.47971199998597,
+                "candidates": 8,
+                "measured_candidates": 8
+              }
+            },
+            "reference_timing": {
+              "median_ms": 0.28672000765800476,
+              "p20_ms": 0.28467199206352234,
+              "p80_ms": 0.2908160090446472,
+              "min_ms": 0.2805759906768799,
+              "gbps": null,
+              "tflops": 59.9186269710619,
+              "samples": 50,
+              "warmup": 15
+            }
+          },
+          {
+            "name": "gemm_f32acc",
+            "shape": "4096x4096x4096",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.8656202676722163,
+            "atol": 0.05,
+            "rtol": 0.05,
+            "logical_bytes": null,
+            "effective_flops": 137438953472,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 3.218943953514099,
+                "p20_ms": 3.205120086669922,
+                "p80_ms": 3.33516788482666,
+                "min_ms": 2.939903974533081,
+                "gbps": null,
+                "tflops": 42.696907885568756,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.001953125,
+                "max_rel_err": 8.940696716308594
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 80,
+                "shared_bytes_per_block": 8192,
+                "compile": {
+                  "wall_ms": 0.05221600000027138,
+                  "cache_status": "jit_hit",
+                  "stages_ms": {},
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.10613899999611931,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8,
+                  "num_warps": 4,
+                  "num_stages": 2
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 3.7186559438705444,
+                "p20_ms": 3.7150719165802,
+                "p80_ms": 3.7756927013397217,
+                "min_ms": 3.655679941177368,
+                "gbps": null,
+                "tflops": 36.95930883268199,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.001953125,
+                "max_rel_err": 8.940696716308594
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 96,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 41.16578599999343,
+                  "cache_status": "assembly_hit",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.695443999982672,
+                    "raw_ttir": 23.050568999991583,
+                    "compet_ir_parse": 11.037396000006083,
+                    "inline": 0.7331520000093406,
+                    "ptx_codegen": 0.46455000000378277,
+                    "assembly": 0.10702899999159854
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.8530080000166436,
+                    "gemm_pattern_match": 0.07658299998070106,
+                    "gemm_schedule": 0.012907000012774006
+                  },
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 2.5764720000154284,
+                "config": {
+                  "num_warps": null,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 2,
+                  "use_xor_swizzle": true,
+                  "warps_m": 2,
+                  "warps_n": 2,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 2.620416045188904,
+              "p20_ms": 2.559999942779541,
+              "p80_ms": 2.8149759769439697,
+              "min_ms": 2.5569279193878174,
+              "gbps": null,
+              "tflops": 52.44928709864167,
+              "samples": 50,
+              "warmup": 15
+            }
+          },
+          {
+            "name": "gemm_f32acc",
+            "shape": "4096x4096x4096",
+            "mode": "tuned",
+            "passed": true,
+            "speedup": 0.831539981507439,
+            "atol": 0.05,
+            "rtol": 0.05,
+            "logical_bytes": null,
+            "effective_flops": 137438953472,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 2.4135680198669434,
+                "p20_ms": 2.412339210510254,
+                "p80_ms": 2.417664051055908,
+                "min_ms": 2.3511040210723877,
+                "gbps": null,
+                "tflops": 56.94430500432999,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.001953125,
+                "max_rel_err": 8.940696716308594
+              },
+              "diagnostics": {
+                "grid": [
+                  1024
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 222,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 0.03794700000980811,
+                  "cache_status": "jit_hit",
+                  "stages_ms": {},
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.051308999985621995,
+                "config": {
+                  "BLOCK_M": 128,
+                  "BLOCK_N": 128,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8,
+                  "num_warps": 4,
+                  "num_stages": 2
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": {
+                "wall_ms": 670.0690210000175,
+                "candidates": 7,
+                "measured_candidates": 7
+              }
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 2.902527928352356,
+                "p20_ms": 2.8989439010620117,
+                "p80_ms": 2.9409279823303223,
+                "min_ms": 2.8579840660095215,
+                "gbps": null,
+                "tflops": 47.351466330254524,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.001953125,
+                "max_rel_err": 8.940696716308594
+              },
+              "diagnostics": {
+                "grid": [
+                  1024
+                ],
+                "threads_per_block": 256,
+                "registers_per_thread": 128,
+                "shared_bytes_per_block": 32768,
+                "compile": {
+                  "wall_ms": 41.16668099999288,
+                  "cache_status": "assembly_hit",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.4530309999875044,
+                    "raw_ttir": 22.9575440000076,
+                    "compet_ir_parse": 11.156867000011061,
+                    "inline": 0.7349420000082318,
+                    "ptx_codegen": 0.6505770000160283,
+                    "assembly": 0.15672300000346695
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.8274299999964114,
+                    "gemm_pattern_match": 0.07745900001054906,
+                    "gemm_schedule": 0.012643999980355147
+                  },
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.3365110000004279,
+                "config": {
+                  "num_warps": null,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": 128,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 2,
+                  "use_xor_swizzle": true,
+                  "warps_m": 2,
+                  "warps_n": 4,
+                  "backend": "direct",
+                  "BLOCK_M": 128,
+                  "BLOCK_N": 128,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": {
+                "wall_ms": 1092.1717059999878,
+                "candidates": 8,
+                "measured_candidates": 8
+              }
+            },
+            "reference_timing": {
+              "median_ms": 2.5968639850616455,
+              "p20_ms": 2.5589759349823,
+              "p80_ms": 2.637824058532715,
+              "min_ms": 2.5569279193878174,
+              "gbps": null,
+              "tflops": 52.92497191328155,
+              "samples": 50,
+              "warmup": 15
+            }
+          },
+          {
+            "name": "gemm_f32acc",
+            "shape": "512x4096x4096",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.9823232442011351,
+            "atol": 0.05,
+            "rtol": 0.05,
+            "logical_bytes": null,
+            "effective_flops": 17179869184,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.3983359932899475,
+                "p20_ms": 0.39423999190330505,
+                "p80_ms": 0.4036608040332794,
+                "min_ms": 0.3911679983139038,
+                "gbps": null,
+                "tflops": 43.12909070081153,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.001953125,
+                "max_rel_err": 4.800000190734863
+              },
+              "diagnostics": {
+                "grid": [
+                  512
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 80,
+                "shared_bytes_per_block": 8192,
+                "compile": {
+                  "wall_ms": 0.05703700000481149,
+                  "cache_status": "jit_hit",
+                  "stages_ms": {},
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.14292400001636452,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8,
+                  "num_warps": 4,
+                  "num_stages": 2
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.4055039882659912,
+                "p20_ms": 0.40140798687934875,
+                "p80_ms": 0.4280320107936859,
+                "min_ms": 0.3911679983139038,
+                "gbps": null,
+                "tflops": 42.3667082966662,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.001953125,
+                "max_rel_err": 4.800000190734863
+              },
+              "diagnostics": {
+                "grid": [
+                  512
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 96,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 42.01195299998517,
+                  "cache_status": "assembly_hit",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.755182000015566,
+                    "raw_ttir": 23.684143999986418,
+                    "compet_ir_parse": 11.002372999996624,
+                    "inline": 0.7688980000182255,
+                    "ptx_codegen": 0.4958309999949506,
+                    "assembly": 0.12248100000533668
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.9479799999876377,
+                    "gemm_pattern_match": 0.07848900000340109,
+                    "gemm_schedule": 0.014574000005040944
+                  },
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.5621560000008685,
+                "config": {
+                  "num_warps": null,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 2,
+                  "use_xor_swizzle": true,
+                  "warps_m": 2,
+                  "warps_n": 2,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 0.35020801424980164,
+              "p20_ms": 0.3491840064525604,
+              "p80_ms": 0.35225600004196167,
+              "min_ms": 0.3461120128631592,
+              "gbps": null,
+              "tflops": 49.05618513842942,
+              "samples": 50,
+              "warmup": 15
+            }
+          },
+          {
+            "name": "gemm_f32acc",
+            "shape": "512x4096x4096",
+            "mode": "tuned",
+            "passed": true,
+            "speedup": 0.8810126393880032,
+            "atol": 0.05,
+            "rtol": 0.05,
+            "logical_bytes": null,
+            "effective_flops": 17179869184,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.3563520014286041,
+                "p20_ms": 0.34590721130371094,
+                "p80_ms": 0.35839998722076416,
+                "min_ms": 0.3420160114765167,
+                "gbps": null,
+                "tflops": 48.21039061132373,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.001953125,
+                "max_rel_err": 4.800000190734863
+              },
+              "diagnostics": {
+                "grid": [
+                  256
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 168,
+                "shared_bytes_per_block": 24576,
+                "compile": {
+                  "wall_ms": 0.04066799999691284,
+                  "cache_status": "jit_hit",
+                  "stages_ms": {},
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.06329000001414897,
+                "config": {
+                  "BLOCK_M": 128,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 64,
+                  "GROUP_M": 8,
+                  "num_warps": 4,
+                  "num_stages": 2
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": {
+                "wall_ms": 128.42793500001903,
+                "candidates": 7,
+                "measured_candidates": 7
+              }
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.4044800102710724,
+                "p20_ms": 0.39403519630432127,
+                "p80_ms": 0.40673279762268066,
+                "min_ms": 0.392192006111145,
+                "gbps": null,
+                "tflops": 42.47396347840894,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.001953125,
+                "max_rel_err": 4.800000190734863
+              },
+              "diagnostics": {
+                "grid": [
+                  512
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 96,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 41.978559999989784,
+                  "cache_status": "assembly_hit",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.5302000000237967,
+                    "raw_ttir": 23.6092809999775,
+                    "compet_ir_parse": 11.342530999996825,
+                    "inline": 0.7435140000211504,
+                    "ptx_codegen": 0.4677980000167281,
+                    "assembly": 0.10924899999054105
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.943285000014839,
+                    "gemm_pattern_match": 0.07938100000615123,
+                    "gemm_schedule": 0.013229999979103013
+                  },
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.3646790000004785,
+                "config": {
+                  "num_warps": null,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 2,
+                  "use_xor_swizzle": true,
+                  "warps_m": 2,
+                  "warps_n": 2,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": {
+                "wall_ms": 504.58822599998143,
+                "candidates": 8,
+                "measured_candidates": 8
+              }
+            },
+            "reference_timing": {
+              "median_ms": 0.3491840064525604,
+              "p20_ms": 0.347135990858078,
+              "p80_ms": 0.3504128098487854,
+              "min_ms": 0.34508800506591797,
+              "gbps": null,
+              "tflops": 49.20004601165497,
+              "samples": 50,
+              "warmup": 15
+            }
+          },
+          {
+            "name": "gemm_f16acc",
+            "shape": "2048x2048x2048",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.9018567858361766,
+            "atol": 0.05,
+            "rtol": 0.05,
+            "logical_bytes": null,
+            "effective_flops": 17179869184,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.3481599986553192,
+                "p20_ms": 0.3461120128631592,
+                "p80_ms": 0.3502208113670349,
+                "min_ms": 0.3389439880847931,
+                "gbps": null,
+                "tflops": 49.34475313175822,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.013671875,
+                "max_rel_err": 1835.2857666015625
+              },
+              "diagnostics": {
+                "grid": [
+                  1024
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 67,
+                "shared_bytes_per_block": 8192,
+                "compile": {
+                  "wall_ms": 195.14550900001382,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 28.499,
+                    "ttir": 4.987,
+                    "ttgir": 29.946,
+                    "llir": 69.979,
+                    "ptx": 20.815,
+                    "cubin": 38.549,
+                    "store_metadata": 0.541
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.7225429999948574,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8,
+                  "num_warps": 4,
+                  "num_stages": 2
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.38604798913002014,
+                "p20_ms": 0.38379520177841187,
+                "p80_ms": 0.39423999190330505,
+                "min_ms": 0.37171199917793274,
+                "gbps": null,
+                "tflops": 44.50190045728707,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.013671875,
+                "max_rel_err": 1835.2857666015625
+              },
+              "diagnostics": {
+                "grid": [
+                  1024
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 78,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 93.65899099998387,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.509153999994851,
+                    "raw_ttir": 22.79014499998766,
+                    "compet_ir_parse": 11.442497000018648,
+                    "inline": 0.7408939999891118,
+                    "ptx_codegen": 0.4561549999948511,
+                    "assembly": 51.80567599998653
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.7817109999830336,
+                    "gemm_pattern_match": 0.07784100000662875,
+                    "gemm_schedule": 0.014211000006980612
+                  },
+                  "ptxas_process_ms": 51.02975699998069
+                },
+                "first_call_host_ms": 0.47280200001864614,
+                "config": {
+                  "num_warps": null,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 2,
+                  "use_xor_swizzle": true,
+                  "warps_m": 2,
+                  "warps_n": 2,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 0.3031040132045746,
+              "p20_ms": 0.3020800054073334,
+              "p80_ms": 0.3041279911994934,
+              "min_ms": 0.2949120104312897,
+              "gbps": null,
+              "tflops": 56.67978131455738,
+              "samples": 50,
+              "warmup": 15
+            }
+          },
+          {
+            "name": "gemm_f16acc",
+            "shape": "2048x2048x2048",
+            "mode": "tuned",
+            "passed": true,
+            "speedup": 0.8658146961885511,
+            "atol": 0.05,
+            "rtol": 0.05,
+            "logical_bytes": null,
+            "effective_flops": 17179869184,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.27750399708747864,
+                "p20_ms": 0.2721791923046112,
+                "p80_ms": 0.2805759906768799,
+                "min_ms": 0.2672640085220337,
+                "gbps": null,
+                "tflops": 61.90854677521753,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.013671875,
+                "max_rel_err": 1835.2857666015625
+              },
+              "diagnostics": {
+                "grid": [
+                  512
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 91,
+                "shared_bytes_per_block": 12288,
+                "compile": {
+                  "wall_ms": 246.5617889999976,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 26.809,
+                    "ttir": 5.215,
+                    "ttgir": 32.002,
+                    "llir": 103.034,
+                    "ptx": 26.942,
+                    "cubin": 50.63,
+                    "store_metadata": 0.678
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.6291070000088439,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 128,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8,
+                  "num_warps": 4,
+                  "num_stages": 2
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": {
+                "wall_ms": 1818.7190769999972,
+                "candidates": 7,
+                "measured_candidates": 7
+              }
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.32051199674606323,
+                "p20_ms": 0.31334400177001953,
+                "p80_ms": 0.32256001234054565,
+                "min_ms": 0.3102720081806183,
+                "gbps": null,
+                "tflops": 53.60132961765967,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.013671875,
+                "max_rel_err": 1835.2857666015625
+              },
+              "diagnostics": {
+                "grid": [
+                  512
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 124,
+                "shared_bytes_per_block": 24576,
+                "compile": {
+                  "wall_ms": 115.83335500000658,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.536227999996754,
+                    "raw_ttir": 23.81943299999989,
+                    "compet_ir_parse": 11.681119999991552,
+                    "inline": 0.7238720000088961,
+                    "ptx_codegen": 0.600697999999511,
+                    "assembly": 73.44947100000354
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.7725060000136637,
+                    "gemm_pattern_match": 0.07770599998480066,
+                    "gemm_schedule": 0.014695000004394387
+                  },
+                  "ptxas_process_ms": 72.51765899999896
+                },
+                "first_call_host_ms": 0.4435339999986354,
+                "config": {
+                  "num_warps": null,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 2,
+                  "use_xor_swizzle": true,
+                  "warps_m": 2,
+                  "warps_n": 2,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 128,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": {
+                "wall_ms": 956.0614039999962,
+                "candidates": 8,
+                "measured_candidates": 8
+              }
+            },
+            "reference_timing": {
+              "median_ms": 0.3020800054073334,
+              "p20_ms": 0.29388800263404846,
+              "p80_ms": 0.3051519989967346,
+              "min_ms": 0.2908160090446472,
+              "gbps": null,
+              "tflops": 56.87191762604139,
+              "samples": 50,
+              "warmup": 15
+            }
+          },
+          {
+            "name": "gemm_f16acc",
+            "shape": "4096x4096x4096",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.8918265522580684,
+            "atol": 0.05,
+            "rtol": 0.05,
+            "logical_bytes": null,
+            "effective_flops": 137438953472,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 3.2122879028320312,
+                "p20_ms": 3.2071681022644043,
+                "p80_ms": 3.3294336795806885,
+                "min_ms": 3.1600639820098877,
+                "gbps": null,
+                "tflops": 42.78537840609818,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.03125,
+                "max_rel_err": 7992.38671875
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 67,
+                "shared_bytes_per_block": 8192,
+                "compile": {
+                  "wall_ms": 0.05090000001928274,
+                  "cache_status": "jit_hit",
+                  "stages_ms": {},
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.1351129999989098,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8,
+                  "num_warps": 4,
+                  "num_stages": 2
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 3.601920008659363,
+                "p20_ms": 3.5983359813690186,
+                "p80_ms": 3.605504035949707,
+                "min_ms": 3.595263957977295,
+                "gbps": null,
+                "tflops": 38.15713651096734,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.03125,
+                "max_rel_err": 7992.38671875
+              },
+              "diagnostics": {
+                "grid": [
+                  4096
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 78,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 42.11192799999708,
+                  "cache_status": "assembly_hit",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.919259999998758,
+                    "raw_ttir": 23.850723000009566,
+                    "compet_ir_parse": 10.983734999996386,
+                    "inline": 0.7099519999940185,
+                    "ptx_codegen": 0.4822559999979603,
+                    "assembly": 0.10099400000740388
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.833360000010998,
+                    "gemm_pattern_match": 0.07745899998212735,
+                    "gemm_schedule": 0.013834000014867343
+                  },
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 2.6114399999812576,
+                "config": {
+                  "num_warps": null,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 2,
+                  "use_xor_swizzle": true,
+                  "warps_m": 2,
+                  "warps_n": 2,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 2.559999942779541,
+              "p20_ms": 2.5589759349823,
+              "p80_ms": 2.638848066329956,
+              "min_ms": 2.5579519271850586,
+              "gbps": null,
+              "tflops": 53.68709240000003,
+              "samples": 50,
+              "warmup": 15
+            }
+          },
+          {
+            "name": "gemm_f16acc",
+            "shape": "4096x4096x4096",
+            "mode": "tuned",
+            "passed": true,
+            "speedup": 0.8872604451798894,
+            "atol": 0.05,
+            "rtol": 0.05,
+            "logical_bytes": null,
+            "effective_flops": 137438953472,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 2.417664051055908,
+                "p20_ms": 2.391040086746216,
+                "p80_ms": 2.4197120666503906,
+                "min_ms": 2.386944055557251,
+                "gbps": null,
+                "tflops": 56.84782937975767,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.03125,
+                "max_rel_err": 7992.38671875
+              },
+              "diagnostics": {
+                "grid": [
+                  1024
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 157,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 0.053985999983297006,
+                  "cache_status": "jit_hit",
+                  "stages_ms": {},
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.0699459999964347,
+                "config": {
+                  "BLOCK_M": 128,
+                  "BLOCK_N": 128,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8,
+                  "num_warps": 4,
+                  "num_stages": 2
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": {
+                "wall_ms": 668.721722000015,
+                "candidates": 7,
+                "measured_candidates": 7
+              }
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 2.7248640060424805,
+                "p20_ms": 2.7148287773132322,
+                "p80_ms": 2.7639808654785156,
+                "min_ms": 2.6849279403686523,
+                "gbps": null,
+                "tflops": 50.438830402994185,
+                "samples": 50,
+                "warmup": 15
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.03125,
+                "max_rel_err": 7992.38671875
+              },
+              "diagnostics": {
+                "grid": [
+                  1024
+                ],
+                "threads_per_block": 256,
+                "registers_per_thread": 124,
+                "shared_bytes_per_block": 32768,
+                "compile": {
+                  "wall_ms": 49.5008880000114,
+                  "cache_status": "assembly_hit",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.5389070000017,
+                    "raw_ttir": 23.306629999979123,
+                    "compet_ir_parse": 11.067837000013014,
+                    "inline": 0.7279019999941738,
+                    "ptx_codegen": 0.5605439999953887,
+                    "assembly": 0.15330499999777203
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 10.916228000013461,
+                    "gemm_pattern_match": 0.07531299999641305,
+                    "gemm_schedule": 0.012564999991582226
+                  },
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.3506590000199594,
+                "config": {
+                  "num_warps": null,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": 128,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 2,
+                  "use_xor_swizzle": true,
+                  "warps_m": 4,
+                  "warps_n": 2,
+                  "backend": "direct",
+                  "BLOCK_M": 128,
+                  "BLOCK_N": 128,
+                  "BLOCK_K": 32,
+                  "GROUP_M": 8
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": {
+                "wall_ms": 1035.389264999992,
+                "candidates": 8,
+                "measured_candidates": 8
+              }
+            },
+            "reference_timing": {
+              "median_ms": 2.5978879928588867,
+              "p20_ms": 2.559999942779541,
+              "p80_ms": 2.598912000656128,
+              "min_ms": 2.5589759349823,
+              "gbps": null,
+              "tflops": 52.904110511998304,
+              "samples": 50,
+              "warmup": 15
+            }
+          }
+        ],
+        "stage3": [
+          {
+            "name": "flash_attn (full)",
+            "shape": "B=4,H=8,L=512,D=64",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.6758497440745783,
+            "atol": 0.02,
+            "rtol": 0.02,
+            "logical_bytes": null,
+            "effective_flops": 2147483648,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.07889599725604057,
+                "p20_ms": 0.07884799689054489,
+                "p80_ms": 0.0798719972372055,
+                "min_ms": 0.07884799689054489,
+                "gbps": null,
+                "tflops": 27.219171094710774,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 6.103515625e-05,
+                "max_rel_err": 45.5
+              },
+              "diagnostics": {
+                "grid": [
+                  8,
+                  32
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 167,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 1620.890940999999,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 1217.445,
+                    "ttir": 6.469,
+                    "ttgir": 38.194,
+                    "llir": 138.369,
+                    "ptx": 47.876,
+                    "cubin": 127.195,
+                    "store_metadata": 0.722
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 267.7921730000037,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 64,
+                  "IS_CAUSAL": false,
+                  "num_warps": 4,
+                  "num_stages": 1
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.11673600226640701,
+                "p20_ms": 0.1157120019197464,
+                "p80_ms": 0.11776000261306763,
+                "min_ms": 0.11468800157308578,
+                "gbps": null,
+                "tflops": 18.396069818282434,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 6.103515625e-05,
+                "max_rel_err": 45.5
+              },
+              "diagnostics": {
+                "grid": [
+                  8,
+                  32
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 162,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 211.43228200000408,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.816433999981882,
+                    "raw_ttir": 39.38313700001572,
+                    "compet_ir_parse": 19.382605000004105,
+                    "inline": 0.45624899999552326,
+                    "ptx_codegen": 0.8479090000150791,
+                    "assembly": 129.5963099999824
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.845409000002519,
+                    "attention_pattern_match": 0.12214100001983752,
+                    "attention_schedule": 0.005518999984133188
+                  },
+                  "ptxas_process_ms": 128.67730199999983
+                },
+                "first_call_host_ms": 0.5650690000038594,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 1,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 64,
+                  "IS_CAUSAL": false
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 0.09113600105047226,
+              "p20_ms": 0.08908800035715103,
+              "p80_ms": 0.0942080020904541,
+              "min_ms": 0.0870399996638298,
+              "gbps": null,
+              "tflops": 23.56350534637455,
+              "samples": 30,
+              "warmup": 10
+            }
+          },
+          {
+            "name": "flash_attn (full)",
+            "shape": "B=4,H=8,L=1024,D=64",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.6872428151116907,
+            "atol": 0.02,
+            "rtol": 0.02,
+            "logical_bytes": null,
+            "effective_flops": 8589934592,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.17100800573825836,
+                "p20_ms": 0.16998399794101715,
+                "p80_ms": 0.17203199863433838,
+                "min_ms": 0.16896000504493713,
+                "gbps": null,
+                "tflops": 50.2311839432102,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 6.103515625e-05,
+                "max_rel_err": 100.73184967041016
+              },
+              "diagnostics": {
+                "grid": [
+                  16,
+                  32
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 167,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 0.061737999999422755,
+                  "cache_status": "jit_hit",
+                  "stages_ms": {},
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.15793000000030588,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 64,
+                  "IS_CAUSAL": false,
+                  "num_warps": 4,
+                  "num_stages": 1
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.24883200228214264,
+                "p20_ms": 0.2476031959056854,
+                "p80_ms": 0.24985599517822266,
+                "min_ms": 0.2457599937915802,
+                "gbps": null,
+                "tflops": 34.52102025952493,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 6.103515625e-05,
+                "max_rel_err": 100.73184967041016
+              },
+              "diagnostics": {
+                "grid": [
+                  16,
+                  32
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 162,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 66.93275199998538,
+                  "cache_status": "assembly_hit",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.947876999996879,
+                    "raw_ttir": 45.785555000009026,
+                    "compet_ir_parse": 13.59352000000058,
+                    "inline": 0.3952000000140288,
+                    "ptx_codegen": 0.7978730000104406,
+                    "assembly": 0.20985599999789883
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.9178670000078455,
+                    "attention_pattern_match": 0.10550600001124621,
+                    "attention_schedule": 0.006295999980920897
+                  },
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.3716079999946942,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 1,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 64,
+                  "IS_CAUSAL": false
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 0.17510400712490082,
+              "p20_ms": 0.1740799993276596,
+              "p80_ms": 0.17817600071430206,
+              "min_ms": 0.17203199863433838,
+              "gbps": null,
+              "tflops": 49.05618513842942,
+              "samples": 30,
+              "warmup": 10
+            }
+          },
+          {
+            "name": "flash_attn (full)",
+            "shape": "B=4,H=8,L=2048,D=64",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.6270557108137234,
+            "atol": 0.02,
+            "rtol": 0.02,
+            "logical_bytes": null,
+            "effective_flops": 34359738368,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.605184018611908,
+                "p20_ms": 0.6039552092552185,
+                "p80_ms": 0.6215680241584778,
+                "min_ms": 0.6010879874229431,
+                "gbps": null,
+                "tflops": 56.775686917195664,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 3.0517578125e-05,
+                "max_rel_err": 76.8899917602539
+              },
+              "diagnostics": {
+                "grid": [
+                  32,
+                  32
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 167,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 0.07169499997417006,
+                  "cache_status": "jit_hit",
+                  "stages_ms": {},
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.16874100001018633,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 64,
+                  "IS_CAUSAL": false,
+                  "num_warps": 4,
+                  "num_stages": 1
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.9651200175285339,
+                "p20_ms": 0.9605119824409485,
+                "p80_ms": 0.9699327945709229,
+                "min_ms": 0.9482240080833435,
+                "gbps": null,
+                "tflops": 35.60151871679954,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 3.0517578125e-05,
+                "max_rel_err": 76.8899917602539
+              },
+              "diagnostics": {
+                "grid": [
+                  32,
+                  32
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 162,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 60.40711100001772,
+                  "cache_status": "assembly_hit",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.7999410000063563,
+                    "raw_ttir": 39.042341999987684,
+                    "compet_ir_parse": 13.965675999997984,
+                    "inline": 0.40213200000494,
+                    "ptx_codegen": 0.8076309999864861,
+                    "assembly": 0.19428799998877366
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.937945000013542,
+                    "attention_pattern_match": 0.08965600000010454,
+                    "attention_schedule": 0.0059170000099584286
+                  },
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.790260000002263,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 1,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 64,
+                  "IS_CAUSAL": false
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 0.567296028137207,
+              "p20_ms": 0.5660672187805176,
+              "p80_ms": 0.5724160075187683,
+              "min_ms": 0.5642240047454834,
+              "gbps": null,
+              "tflops": 60.56756378292446,
+              "samples": 30,
+              "warmup": 10
+            }
+          },
+          {
+            "name": "flash_attn (causal)",
+            "shape": "B=4,H=8,L=1024,D=64",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.7243243447331466,
+            "atol": 0.02,
+            "rtol": 0.02,
+            "logical_bytes": null,
+            "effective_flops": 4299161600,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.1372160017490387,
+                "p20_ms": 0.13619199395179749,
+                "p80_ms": 0.13926400244235992,
+                "min_ms": 0.13516800105571747,
+                "gbps": null,
+                "tflops": 31.331342884213715,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.000244140625,
+                "max_rel_err": 110.86463928222656
+              },
+              "diagnostics": {
+                "grid": [
+                  16,
+                  32
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 164,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 430.3170069999851,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 44.588,
+                    "ttir": 6.66,
+                    "ttgir": 40.333,
+                    "llir": 149.964,
+                    "ptx": 50.146,
+                    "cubin": 136.352,
+                    "store_metadata": 0.764
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.8240550000095936,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 64,
+                  "IS_CAUSAL": true,
+                  "num_warps": 4,
+                  "num_stages": 1
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.18943999707698822,
+                "p20_ms": 0.1884160041809082,
+                "p80_ms": 0.19066880345344545,
+                "min_ms": 0.187391996383667,
+                "gbps": null,
+                "tflops": 22.69405440421763,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0001220703125,
+                "max_rel_err": 110.86463928222656
+              },
+              "diagnostics": {
+                "grid": [
+                  16,
+                  32
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 164,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 195.2468700000054,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.7265359999830707,
+                    "raw_ttir": 42.45449500001541,
+                    "compet_ir_parse": 14.899362999983623,
+                    "inline": 0.5101290000197878,
+                    "ptx_codegen": 0.8014590000016142,
+                    "assembly": 130.58033699999783
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.9951809999886336,
+                    "attention_pattern_match": 0.09591799999952855,
+                    "attention_schedule": 0.006298000016613514
+                  },
+                  "ptxas_process_ms": 129.59993399999803
+                },
+                "first_call_host_ms": 0.3359490000036658,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 1,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 64,
+                  "IS_CAUSAL": true
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 0.14284799993038177,
+              "p20_ms": 0.14028799533843994,
+              "p80_ms": 0.14561280310153962,
+              "min_ms": 0.13619199395179749,
+              "gbps": null,
+              "tflops": 30.096057362337827,
+              "samples": 30,
+              "warmup": 10
+            }
+          },
+          {
+            "name": "flash_attn (causal)",
+            "shape": "B=4,H=8,L=2048,D=64",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.7240704515467917,
+            "atol": 0.02,
+            "rtol": 0.02,
+            "logical_bytes": null,
+            "effective_flops": 17188257792,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.37887999415397644,
+                "p20_ms": 0.3733504116535187,
+                "p80_ms": 0.38318079710006714,
+                "min_ms": 0.3686400055885315,
+                "gbps": null,
+                "tflops": 45.3659682675531,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0001220703125,
+                "max_rel_err": 80.25
+              },
+              "diagnostics": {
+                "grid": [
+                  32,
+                  32
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 164,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 0.06726200001594407,
+                  "cache_status": "jit_hit",
+                  "stages_ms": {},
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.17913799999291768,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 64,
+                  "IS_CAUSAL": true,
+                  "num_warps": 4,
+                  "num_stages": 1
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 0,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.5232639908790588,
+                "p20_ms": 0.5099520087242126,
+                "p80_ms": 0.5355520248413086,
+                "min_ms": 0.506879985332489,
+                "gbps": null,
+                "tflops": 32.848157128344596,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0001220703125,
+                "max_rel_err": 80.25
+              },
+              "diagnostics": {
+                "grid": [
+                  32,
+                  32
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 164,
+                "shared_bytes_per_block": 16384,
+                "compile": {
+                  "wall_ms": 72.34131299998126,
+                  "cache_status": "assembly_hit",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.696162999995977,
+                    "raw_ttir": 41.91149099997915,
+                    "compet_ir_parse": 21.91384000002472,
+                    "inline": 0.40964799998732815,
+                    "ptx_codegen": 0.7964030000096045,
+                    "assembly": 0.20191100000488404
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 3.2671870000058334,
+                    "attention_pattern_match": 0.09588800000415176,
+                    "attention_schedule": 0.006279999979597051
+                  },
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.5627080000181195,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 1,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 64,
+                  "IS_CAUSAL": true
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0,
+                "stack_frame_bytes": 0
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 0.35737600922584534,
+              "p20_ms": 0.3532800078392029,
+              "p80_ms": 0.3606528043746948,
+              "min_ms": 0.3491840064525604,
+              "gbps": null,
+              "tflops": 48.09572368675091,
+              "samples": 30,
+              "warmup": 10
+            }
+          },
+          {
+            "name": "flash_attn (full)",
+            "shape": "B=2,H=8,L=1024,D=128",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.7291361548736216,
+            "atol": 0.02,
+            "rtol": 0.02,
+            "logical_bytes": null,
+            "effective_flops": 8589934592,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.2549760043621063,
+                "p20_ms": 0.24985599517822266,
+                "p80_ms": 0.2572287917137146,
+                "min_ms": 0.24780799448490143,
+                "gbps": null,
+                "tflops": 33.689188178668495,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 6.103515625e-05,
+                "max_rel_err": 72.0
+              },
+              "diagnostics": {
+                "grid": [
+                  16,
+                  16
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 255,
+                "shared_bytes_per_block": 40960,
+                "compile": {
+                  "wall_ms": 710.9237280000116,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 41.753,
+                    "ttir": 6.6,
+                    "ttgir": 41.095,
+                    "llir": 249.391,
+                    "ptx": 87.281,
+                    "cubin": 282.355,
+                    "store_metadata": 0.844
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.8210720000079164,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 128,
+                  "IS_CAUSAL": false,
+                  "num_warps": 4,
+                  "num_stages": 1
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 2,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.34969601035118103,
+                "p20_ms": 0.34508800506591797,
+                "p80_ms": 0.3524608016014099,
+                "min_ms": 0.3420160114765167,
+                "gbps": null,
+                "tflops": 24.564005129408216,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 6.103515625e-05,
+                "max_rel_err": 72.0
+              },
+              "diagnostics": {
+                "grid": [
+                  16,
+                  16
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 255,
+                "shared_bytes_per_block": 32768,
+                "compile": {
+                  "wall_ms": 369.38372000000186,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.8417759999967984,
+                    "raw_ttir": 39.77919700000143,
+                    "compet_ir_parse": 13.778712000004134,
+                    "inline": 0.39012700000284894,
+                    "ptx_codegen": 1.0866289999853507,
+                    "assembly": 308.29774900001894
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 2.946979000000738,
+                    "attention_pattern_match": 0.08822399999530717,
+                    "attention_schedule": 0.005997000016577658
+                  },
+                  "ptxas_process_ms": 307.24111300000345
+                },
+                "first_call_host_ms": 0.4082890000063344,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 1,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 128,
+                  "IS_CAUSAL": false
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 8,
+                "spill_load_bytes": 8,
+                "stack_frame_bytes": 8
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 0.1802240014076233,
+              "p20_ms": 0.17919999361038208,
+              "p80_ms": 0.1812479943037033,
+              "min_ms": 0.17919999361038208,
+              "gbps": null,
+              "tflops": 47.66254508228145,
+              "samples": 30,
+              "warmup": 10
+            }
+          },
+          {
+            "name": "flash_attn (causal)",
+            "shape": "B=2,H=8,L=1024,D=128",
+            "mode": "fixed",
+            "passed": true,
+            "speedup": 0.6377952291261954,
+            "atol": 0.02,
+            "rtol": 0.02,
+            "logical_bytes": null,
+            "effective_flops": 4299161600,
+            "output_dtype": "float16",
+            "triton": {
+              "timing": {
+                "median_ms": 0.1658879965543747,
+                "p20_ms": 0.16486400365829468,
+                "p80_ms": 0.16793599724769592,
+                "min_ms": 0.16281600296497345,
+                "gbps": null,
+                "tflops": 25.916049921012956,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.000244140625,
+                "max_rel_err": 128.74603271484375
+              },
+              "diagnostics": {
+                "grid": [
+                  16,
+                  16
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 255,
+                "shared_bytes_per_block": 40960,
+                "compile": {
+                  "wall_ms": 742.3985109999762,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "ir_initialization": 43.701,
+                    "ttir": 6.793,
+                    "ttgir": 43.186,
+                    "llir": 261.789,
+                    "ptx": 92.026,
+                    "cubin": 292.582,
+                    "store_metadata": 0.751
+                  },
+                  "passes_ms": {},
+                  "ptxas_process_ms": null
+                },
+                "first_call_host_ms": 0.823614000012185,
+                "config": {
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 128,
+                  "IS_CAUSAL": true,
+                  "num_warps": 4,
+                  "num_stages": 1
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": 2,
+                "spill_store_bytes": null,
+                "spill_load_bytes": null,
+                "stack_frame_bytes": null
+              },
+              "tuning": null
+            },
+            "ctriton": {
+              "timing": {
+                "median_ms": 0.26009601354599,
+                "p20_ms": 0.25804799795150757,
+                "p80_ms": 0.2611199915409088,
+                "min_ms": 0.25702399015426636,
+                "gbps": null,
+                "tflops": 16.529132997418376,
+                "samples": 30,
+                "warmup": 10
+              },
+              "correctness": {
+                "passed": true,
+                "max_abs_err": 0.0001220703125,
+                "max_rel_err": 128.74603271484375
+              },
+              "diagnostics": {
+                "grid": [
+                  16,
+                  16
+                ],
+                "threads_per_block": 128,
+                "registers_per_thread": 255,
+                "shared_bytes_per_block": 32768,
+                "compile": {
+                  "wall_ms": 378.4712060000004,
+                  "cache_status": "miss",
+                  "stages_ms": {
+                    "specialization_and_setup": 2.818330000025071,
+                    "raw_ttir": 42.03987999997594,
+                    "compet_ir_parse": 14.784165999998322,
+                    "inline": 0.5322650000039175,
+                    "ptx_codegen": 1.1260349999986374,
+                    "assembly": 313.7989779999941
+                  },
+                  "passes_ms": {
+                    "scalar_opt": 3.087061999991647,
+                    "attention_pattern_match": 0.09258700001169018,
+                    "attention_schedule": 0.005705000006628325
+                  },
+                  "ptxas_process_ms": 312.68267400000127
+                },
+                "first_call_host_ms": 0.3768480000019281,
+                "config": {
+                  "num_warps": 4,
+                  "vec_width": null,
+                  "maxnreg": null,
+                  "maxrregcount": null,
+                  "enable_fast_exp": true,
+                  "enable_hoist_rcp": true,
+                  "streaming_stores": false,
+                  "streaming_loads": false,
+                  "verify_ir": false,
+                  "trace_passes": false,
+                  "num_stages": 1,
+                  "use_xor_swizzle": true,
+                  "warps_m": null,
+                  "warps_n": null,
+                  "backend": "direct",
+                  "BLOCK_M": 64,
+                  "BLOCK_N": 64,
+                  "HEAD_DIM": 128,
+                  "IS_CAUSAL": true
+                },
+                "estimated_occupancy": null,
+                "local_words_per_thread": null,
+                "spill_store_bytes": 16,
+                "spill_load_bytes": 16,
+                "stack_frame_bytes": 16
+              },
+              "tuning": null
+            },
+            "reference_timing": {
+              "median_ms": 0.12083200365304947,
+              "p20_ms": 0.11673600226640701,
+              "p80_ms": 0.12307839691638947,
+              "min_ms": 0.11468800157308578,
+              "gbps": null,
+              "tflops": 35.57965994128825,
+              "samples": 30,
+              "warmup": 10
+            }
+          }
+        ]
+      },
+      "failures": []
+    }
+  }
+}
