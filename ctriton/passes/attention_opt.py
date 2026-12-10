@@ -225,9 +225,10 @@ def compile_attention_kernel(
     fn_ir = extracted.module.kernel
     t_p0 = time.perf_counter()
     ScalarOptPass().run(fn_ir, target)
-    pass_ms = (time.perf_counter() - t_p0) * 1000.0
+    t_match = time.perf_counter()
 
     pat = match_attention_pattern(fn_ir, extracted.constexpr_values)
+    t_schedule = time.perf_counter()
     sched = AttentionSchedule(
         block_m=pat.block_m,
         block_n=pat.block_n,
@@ -272,7 +273,8 @@ def compile_attention_kernel(
     )
     emit_sm75_attention_body(ptx_builder, sched, rregs)
     ptx_src = ptx_builder.build()
-    cg_ms = (time.perf_counter() - t_cg) * 1000.0
+    t_asm = time.perf_counter()
+    cg_ms = (t_asm - t_cg) * 1000.0
 
     cubin = assemble_ptx(
         ptx_src,
@@ -280,7 +282,7 @@ def compile_attention_kernel(
         target=target,
         maxrregcount=opts.maxrregcount,
     )
-    total_ms = (time.perf_counter() - t_start) * 1000.0
+    t_assembled = time.perf_counter()
 
     param_types: list[str] = []
     for p in fn_ir.params:
@@ -298,14 +300,20 @@ def compile_attention_kernel(
         param_types=param_types,
         block_dim=(sched.num_threads, 1, 1),
         shared_mem_bytes=smem_bytes if use_dynamic_smem else 0,
-        compile_time_ms=total_ms,
         ttir=extracted.raw_ttir,
         constexpr_indices=elided_indices,
     )
+    total_ms = (time.perf_counter() - t_start) * 1000.0
+    compiled_kernel.compile_time_ms = total_ms
     return CompileArtifacts(
         kernel=compiled_kernel,
         extracted=extracted,
-        pass_timings_ms={"attention_opt": pass_ms},
+        pass_timings_ms={
+            "scalar_opt": (t_match - t_p0) * 1000.0,
+            "attention_pattern_match": (t_schedule - t_match) * 1000.0,
+            "attention_schedule": (t_cg - t_schedule) * 1000.0,
+        },
         codegen_time_ms=cg_ms,
         total_compile_ms=total_ms,
+        assembly_time_ms=(t_assembled - t_asm) * 1000.0,
     )

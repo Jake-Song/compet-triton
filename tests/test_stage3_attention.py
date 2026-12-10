@@ -106,7 +106,7 @@ def test_flash_attention_correctness(Z: int, H: int, N_CTX: int, D: int, causal:
         out.stride(0), out.stride(1), out.stride(2), out.stride(3),
         Z, H, N_CTX,
         BLOCK_M=BM, BLOCK_N=BN, HEAD_DIM=D, IS_CAUSAL=causal,
-        options=CompileOptions(),
+        options=CompileOptions(backend="direct"),
     )
     assert "mma.sync.aligned.m16n8k8" in art.kernel.ptx
     assert "ex2.approx.ftz.f32" in art.kernel.ptx

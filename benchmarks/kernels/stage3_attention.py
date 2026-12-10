@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import math
 import os
-import time
+from functools import partial
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from benchmarks.harness import ComparisonResult, benchmark_fn, check_correctness, format_results_table
-from ctriton import CompileOptions, compile_triton_kernel
+from benchmarks.diagnostics import compare_fixed
+from benchmarks.harness import ComparisonResult, format_results_table
+from ctriton import CompileOptions
+from ctriton.compiler import CompilerBackend
 
 
 @triton.jit
@@ -85,7 +87,9 @@ def flash_attn_fwd_kernel(
     tl.store(o_ptrs, acc.to(tl.float16), mask=offs_m[:, None] < N_CTX)
 
 
-def run_stage3_benchmarks() -> tuple[list[ComparisonResult], list[str]]:
+def run_stage3_benchmarks(
+    *, flush_l2: bool = True, backend: CompilerBackend = "triton",
+) -> tuple[list[ComparisonResult], list[str]]:
     os.environ.setdefault("TRITON_CACHE_DIR", os.path.abspath(".ctriton_cache/triton"))
     results: list[ComparisonResult] = []
     notes: list[str] = []
@@ -112,115 +116,28 @@ def run_stage3_benchmarks() -> tuple[list[ComparisonResult], list[str]]:
         BM, BN = 64, 64
         grid = (triton.cdiv(N_CTX, BM), Z * H)
 
-        # Standard FlashAttention FLOPs: 4 * Z * H * N_CTX^2 * D (halved for causal)
-        flops = 4 * Z * H * N_CTX * N_CTX * D
-        if causal:
-            flops //= 2
-
-        t0 = time.perf_counter()
-        t_comp = flash_attn_fwd_kernel[grid](
-            q, k, v, out_t,
-            sm_scale,
-            q.stride(0), q.stride(1), q.stride(2), q.stride(3),
-            k.stride(0), k.stride(1), k.stride(2), k.stride(3),
-            v.stride(0), v.stride(1), v.stride(2), v.stride(3),
-            out_t.stride(0), out_t.stride(1), out_t.stride(2), out_t.stride(3),
-            Z, H, N_CTX,
-            BLOCK_M=BM, BLOCK_N=BN, HEAD_DIM=D, IS_CAUSAL=causal,
-            num_warps=4, num_stages=1,
-        )
-        t_comp_ms = (time.perf_counter() - t0) * 1000.0
-
-        art = compile_triton_kernel(
-            flash_attn_fwd_kernel,
-            q, k, v, out_c,
-            sm_scale,
-            q.stride(0), q.stride(1), q.stride(2), q.stride(3),
-            k.stride(0), k.stride(1), k.stride(2), k.stride(3),
-            v.stride(0), v.stride(1), v.stride(2), v.stride(3),
-            out_c.stride(0), out_c.stride(1), out_c.stride(2), out_c.stride(3),
-            Z, H, N_CTX,
-            BLOCK_M=BM, BLOCK_N=BN, HEAD_DIM=D, IS_CAUSAL=causal,
-            options=CompileOptions(),
-        )
-        art.kernel[grid](
-            q, k, v, out_c,
-            sm_scale,
-            q.stride(0), q.stride(1), q.stride(2), q.stride(3),
-            k.stride(0), k.stride(1), k.stride(2), k.stride(3),
-            v.stride(0), v.stride(1), v.stride(2), v.stride(3),
-            out_c.stride(0), out_c.stride(1), out_c.stride(2), out_c.stride(3),
-            Z, H, N_CTX,
-            BM, BN, D, causal,
-        )
-        torch.cuda.synchronize()
-        ref = F.scaled_dot_product_attention(q, k, v, is_causal=causal, scale=sm_scale)
-        ok, max_abs, max_rel = check_correctness(out_c, ref, atol=2e-2, rtol=2e-2)
-
-        t_bench = benchmark_fn(
-            lambda: flash_attn_fwd_kernel[grid](
-                q, k, v, out_t,
-                sm_scale,
-                q.stride(0), q.stride(1), q.stride(2), q.stride(3),
-                k.stride(0), k.stride(1), k.stride(2), k.stride(3),
-                v.stride(0), v.stride(1), v.stride(2), v.stride(3),
-                out_t.stride(0), out_t.stride(1), out_t.stride(2), out_t.stride(3),
-                Z, H, N_CTX,
-                BLOCK_M=BM, BLOCK_N=BN, HEAD_DIM=D, IS_CAUSAL=causal,
-                num_warps=4, num_stages=1,
-            ),
-            warmup=10,
-            rep=30,
-            flops=flops,
-        )
-        c_bench = benchmark_fn(
-            lambda: art.kernel[grid](
-                q, k, v, out_c,
-                sm_scale,
-                q.stride(0), q.stride(1), q.stride(2), q.stride(3),
-                k.stride(0), k.stride(1), k.stride(2), k.stride(3),
-                v.stride(0), v.stride(1), v.stride(2), v.stride(3),
-                out_c.stride(0), out_c.stride(1), out_c.stride(2), out_c.stride(3),
-                Z, H, N_CTX,
-                BM, BN, D, causal,
-            ),
-            warmup=10,
-            rep=30,
-            flops=flops,
-        )
-        sdpa_bench = benchmark_fn(
-            lambda: F.scaled_dot_product_attention(q, k, v, is_causal=causal, scale=sm_scale),
-            warmup=10,
-            rep=30,
-            flops=flops,
-        )
-
+        # Useful GEMM work in QK and PV, counting valid query/key pairs.
+        pairs = N_CTX * (N_CTX + 1) // 2 if causal else N_CTX * N_CTX
+        flops = 4 * Z * H * pairs * D
+        strides = (*q.stride(), *k.stride(), *v.stride())
+        triton_args = (q, k, v, out_t, sm_scale, *strides, *out_t.stride(), Z, H, N_CTX)
+        ctriton_args = (q, k, v, out_c, sm_scale, *strides, *out_c.stride(), Z, H, N_CTX)
+        sdpa = partial(F.scaled_dot_product_attention, q, k, v, is_causal=causal, scale=sm_scale)
         tag = "causal" if causal else "full"
-        results.append(
-            ComparisonResult(
-                name=f"flash_attn ({tag})",
-                shape_desc=f"B={Z},H={H},L={N_CTX},D={D}",
-                triton=t_bench,
-                ctriton=c_bench,
-                max_abs_err=max_abs,
-                max_rel_err=max_rel,
-                passed=ok,
-                triton_regs=getattr(t_comp, "n_regs", None),
-                ctriton_regs=art.kernel.stats.registers,
-                triton_spills=getattr(t_comp, "n_spills", None),
-                ctriton_spills=art.kernel.stats.spill_stores,
-                ctriton_smem=art.kernel.stats.smem_bytes,
-                triton_compile_ms=t_comp_ms,
-                ctriton_compile_ms=art.total_compile_ms,
-                ref_timing=sdpa_bench,
-            )
+        result = compare_fixed(
+            f"flash_attn ({tag})", f"B={Z},H={H},L={N_CTX},D={D}",
+            flash_attn_fwd_kernel, grid, triton_args, ctriton_args,
+            {"BLOCK_M": BM, "BLOCK_N": BN, "HEAD_DIM": D, "IS_CAUSAL": causal},
+            {"num_warps": 4, "num_stages": 1}, CompileOptions(num_warps=4, num_stages=1, backend=backend),
+            out_t, out_c, sdpa(), atol=2e-2, rtol=2e-2,
+            warmup=10, rep=30, flops=flops, flush_l2=flush_l2, reference_launch=sdpa,
         )
+        results.append(result)
         notes.append(
-            f"flash_attn({tag}) L={N_CTX},D={D}: PyTorch SDPA={sdpa_bench.tflops:.2f} TFLOPS ({sdpa_bench.median_ms:.3f}ms) | "
-            f"ctriton={c_bench.tflops:.2f} TFLOPS ({c_bench.median_ms:.3f}ms) | "
-            f"spills(T/C)={getattr(t_comp,'n_spills',0)}/{art.kernel.stats.spill_stores} | "
-            f"smem={art.kernel.stats.smem_bytes}B"
+            f"flash_attn({tag}) L={N_CTX},D={D} | "
+            f"PyTorch SDPA {result.ref_timing.median_ms:.3f} ms"
         )
+
     return results, notes
 
 

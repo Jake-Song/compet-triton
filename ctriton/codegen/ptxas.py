@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ctriton.target.sm75 import SM75, SM75Target
@@ -34,6 +34,7 @@ class CompiledCubin:
     kernel_name: str
     stats: PtxasStats
     arch: str = "sm_75"
+    cache_hit: bool = False
 
 
 _RE_REGS = re.compile(r"Used\s+(\d+)\s+registers")
@@ -101,7 +102,7 @@ def assemble_ptx(
         f"{target.arch}|{maxrregcount}|{opt_level}|{extra_flags}|{ptx}".encode("utf-8")
     ).hexdigest()
     if use_cache and cache_key in _MEM_CACHE:
-        return _MEM_CACHE[cache_key]
+        return replace(_MEM_CACHE[cache_key], cache_hit=True)
 
     ptxas_bin = find_ptxas()
     with tempfile.TemporaryDirectory(prefix="ctriton_ptxas_") as tmpdir:

@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import os
-import time
 
 import torch
 import triton
 import triton.language as tl
 
-from benchmarks.harness import ComparisonResult, benchmark_fn, check_correctness, format_results_table
-from ctriton import CompileOptions, compile_triton_kernel
+from benchmarks.diagnostics import compare_fixed
+from benchmarks.harness import ComparisonResult, format_results_table
+from ctriton import CompileOptions
+from ctriton.compiler import CompilerBackend
 
 
 @triton.jit
@@ -78,201 +79,76 @@ def layernorm_kernel(x_ptr, w_ptr, b_ptr, y_ptr, row_stride, n_cols, eps, BLOCK_
     tl.store(y_ptr + row_idx * row_stride + cols, y, mask=mask)
 
 
-def _triton_regs(compiled) -> int | None:
-    try:
-        return int(compiled.n_regs)
-    except Exception:
-        return None
-
-
-def _triton_spills(compiled) -> int | None:
-    try:
-        return int(compiled.n_spills)
-    except Exception:
-        return None
-
-
-def run_stage1_benchmarks(same_config: bool = True) -> list[ComparisonResult]:
+def run_stage1_benchmarks(
+    same_config: bool = True, *, flush_l2: bool = True, backend: CompilerBackend = "triton",
+) -> list[ComparisonResult]:
     os.environ.setdefault("TRITON_CACHE_DIR", os.path.abspath(".ctriton_cache/triton"))
+    torch.manual_seed(0)
     results: list[ComparisonResult] = []
 
-    # 1. Vector Add (FP32 & FP16)
+    def measure(name, shape, fn, grid, args_t, args_c, out_t, out_c, ref, block, warps, logical_bytes):
+        options = CompileOptions(num_warps=warps if same_config else None, backend=backend)
+        results.append(compare_fixed(
+            name, shape, fn, grid, args_t, args_c,
+            {"BLOCK_SIZE": block}, {"num_warps": warps}, options,
+            out_t, out_c, ref, atol=1e-4, rtol=1e-3,
+            bytes_moved=logical_bytes, flush_l2=flush_l2,
+            mode="fixed" if same_config else "ctriton-default-warps",
+        ))
+
     for dtype, tag in [(torch.float32, "fp32"), (torch.float16, "fp16")]:
-        n = 16 * 1024 * 1024  # 16M elements (192MB fp32 / 96MB fp16)
-        BLOCK_SIZE = 1024
-        num_warps = 4
+        n, block, warps = 16 * 1024 * 1024, 1024, 4
         x = torch.randn(n, device="cuda", dtype=dtype)
-        y = torch.randn(n, device="cuda", dtype=dtype)
-        out_t = torch.empty_like(x)
-        out_c = torch.empty_like(x)
-        grid = ((n + BLOCK_SIZE - 1) // BLOCK_SIZE,)
-
-        t0 = time.perf_counter()
-        triton_compiled = vec_add_kernel[grid](x, y, out_t, n, BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps)
-        triton_compile_ms = (time.perf_counter() - t0) * 1000.0
-
-        opts = CompileOptions(num_warps=num_warps if same_config else None)
-        art = compile_triton_kernel(vec_add_kernel, x, y, out_c, n, BLOCK_SIZE=BLOCK_SIZE, options=opts)
-        art.kernel[grid](x, y, out_c, n, BLOCK_SIZE)
-        torch.cuda.synchronize()
-
-        ok, max_abs, max_rel = check_correctness(out_c, x + y, atol=1e-4, rtol=1e-3)
-        bytes_moved = 3 * n * x.element_size()
-        t_bench = benchmark_fn(lambda: vec_add_kernel[grid](x, y, out_t, n, BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps), bytes_moved=bytes_moved)
-        c_bench = benchmark_fn(lambda: art.kernel[grid](x, y, out_c, n, BLOCK_SIZE), bytes_moved=bytes_moved)
-        results.append(
-            ComparisonResult(
-                name=f"vec_add ({tag})",
-                shape_desc=f"N={n//1024//1024}M, B={BLOCK_SIZE}",
-                triton=t_bench,
-                ctriton=c_bench,
-                max_abs_err=max_abs,
-                max_rel_err=max_rel,
-                passed=ok,
-                triton_regs=_triton_regs(triton_compiled),
-                ctriton_regs=art.kernel.stats.registers,
-                triton_spills=_triton_spills(triton_compiled),
-                ctriton_spills=art.kernel.stats.spill_stores,
-                ctriton_smem=art.kernel.stats.smem_bytes,
-                triton_compile_ms=triton_compile_ms,
-                ctriton_compile_ms=art.total_compile_ms,
-            )
+        y = torch.randn_like(x)
+        out_t, out_c = torch.empty_like(x), torch.empty_like(x)
+        measure(
+            f"vec_add ({tag})", f"N={n // (1024 * 1024)}M, B={block}",
+            vec_add_kernel, (triton.cdiv(n, block),),
+            (x, y, out_t, n), (x, y, out_c, n), out_t, out_c, x + y,
+            block, warps, 3 * n * x.element_size(),
         )
 
-    # 2. Fused Elementwise (SiLU(a+b)*c)
-    n = 16 * 1024 * 1024
-    BLOCK_SIZE = 1024
-    num_warps = 4
+    n, block, warps = 16 * 1024 * 1024, 1024, 4
     a = torch.randn(n, device="cuda", dtype=torch.float32)
-    b = torch.randn(n, device="cuda", dtype=torch.float32)
-    c = torch.randn(n, device="cuda", dtype=torch.float32)
-    out_t = torch.empty_like(a)
-    out_c = torch.empty_like(a)
-    grid = ((n + BLOCK_SIZE - 1) // BLOCK_SIZE,)
-
-    triton_compiled = fused_silu_mul_kernel[grid](a, b, c, out_t, n, BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps)
-    opts = CompileOptions(num_warps=num_warps if same_config else None)
-    art = compile_triton_kernel(fused_silu_mul_kernel, a, b, c, out_c, n, BLOCK_SIZE=BLOCK_SIZE, options=opts)
-    art.kernel[grid](a, b, c, out_c, n, BLOCK_SIZE)
-    torch.cuda.synchronize()
-    ref = torch.nn.functional.silu(a + b) * c
-    ok, max_abs, max_rel = check_correctness(out_c, ref, atol=1e-4, rtol=1e-3)
-    bytes_moved = 4 * n * 4
-    t_bench = benchmark_fn(lambda: fused_silu_mul_kernel[grid](a, b, c, out_t, n, BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps), bytes_moved=bytes_moved)
-    c_bench = benchmark_fn(lambda: art.kernel[grid](a, b, c, out_c, n, BLOCK_SIZE), bytes_moved=bytes_moved)
-    results.append(
-        ComparisonResult(
-            name="fused_silu_mul",
-            shape_desc=f"N=16M, B={BLOCK_SIZE}",
-            triton=t_bench,
-            ctriton=c_bench,
-            max_abs_err=max_abs,
-            max_rel_err=max_rel,
-            passed=ok,
-            triton_regs=_triton_regs(triton_compiled),
-            ctriton_regs=art.kernel.stats.registers,
-            triton_spills=_triton_spills(triton_compiled),
-            ctriton_spills=art.kernel.stats.spill_stores,
-        )
+    b, c = torch.randn_like(a), torch.randn_like(a)
+    out_t, out_c = torch.empty_like(a), torch.empty_like(a)
+    measure(
+        "fused_silu_mul", f"N=16M, B={block}", fused_silu_mul_kernel, (triton.cdiv(n, block),),
+        (a, b, c, out_t, n), (a, b, c, out_c, n), out_t, out_c,
+        torch.nn.functional.silu(a + b) * c, block, warps, 4 * n * a.element_size(),
     )
+    del a, b, c, out_t, out_c
 
-    # 3. Fused Softmax
-    for rows, cols, nw in [(4096, 1024, 4), (4096, 4096, 8), (4096, 1536, 4)]:
-        BLOCK_SIZE = triton.next_power_of_2(cols)
+    for rows, cols, warps in [(4096, 1024, 4), (4096, 4096, 8), (4096, 1536, 4)]:
+        block = triton.next_power_of_2(cols)
         x = torch.randn(rows, cols, device="cuda", dtype=torch.float32)
-        out_t = torch.empty_like(x)
-        out_c = torch.empty_like(x)
-        grid = (rows,)
-
-        triton_compiled = softmax_kernel[grid](out_t, x, x.stride(0), out_t.stride(0), cols, BLOCK_SIZE=BLOCK_SIZE, num_warps=nw)
-        opts = CompileOptions(num_warps=nw if same_config else None)
-        art = compile_triton_kernel(softmax_kernel, out_c, x, x.stride(0), out_c.stride(0), cols, BLOCK_SIZE=BLOCK_SIZE, options=opts)
-        art.kernel[grid](out_c, x, x.stride(0), out_c.stride(0), cols, BLOCK_SIZE)
-        torch.cuda.synchronize()
-        ref = torch.softmax(x, dim=-1)
-        ok, max_abs, max_rel = check_correctness(out_c, ref, atol=1e-4, rtol=1e-3)
-        bytes_moved = 2 * rows * cols * 4
-        t_bench = benchmark_fn(lambda: softmax_kernel[grid](out_t, x, x.stride(0), out_t.stride(0), cols, BLOCK_SIZE=BLOCK_SIZE, num_warps=nw), bytes_moved=bytes_moved)
-        c_bench = benchmark_fn(lambda: art.kernel[grid](out_c, x, x.stride(0), out_c.stride(0), cols, BLOCK_SIZE), bytes_moved=bytes_moved)
-        results.append(
-            ComparisonResult(
-                name="softmax",
-                shape_desc=f"{rows}x{cols} (B={BLOCK_SIZE})",
-                triton=t_bench,
-                ctriton=c_bench,
-                max_abs_err=max_abs,
-                max_rel_err=max_rel,
-                passed=ok,
-                triton_regs=_triton_regs(triton_compiled),
-                ctriton_regs=art.kernel.stats.registers,
-                triton_spills=_triton_spills(triton_compiled),
-                ctriton_spills=art.kernel.stats.spill_stores,
-            )
+        out_t, out_c = torch.empty_like(x), torch.empty_like(x)
+        measure(
+            "softmax", f"{rows}x{cols} (B={block})", softmax_kernel, (rows,),
+            (out_t, x, x.stride(0), out_t.stride(0), cols), (out_c, x, x.stride(0), out_c.stride(0), cols),
+            out_t, out_c, torch.softmax(x, dim=-1), block, warps, 2 * x.numel() * x.element_size(),
         )
 
-    # 4. RMSNorm & LayerNorm
-    for rows, cols, nw in [(4096, 1024, 4), (4096, 4096, 8)]:
-        BLOCK_SIZE = triton.next_power_of_2(cols)
+    for rows, cols, warps in [(4096, 1024, 4), (4096, 4096, 8)]:
+        block = triton.next_power_of_2(cols)
         x = torch.randn(rows, cols, device="cuda", dtype=torch.float32)
-        w = torch.randn(cols, device="cuda", dtype=torch.float32)
-        b_vec = torch.randn(cols, device="cuda", dtype=torch.float32)
+        w = torch.randn(cols, device="cuda", dtype=x.dtype)
+        b = torch.randn_like(w)
         eps = 1e-5
-        grid = (rows,)
-
-        # RMSNorm
-        y_t = torch.empty_like(x)
-        y_c = torch.empty_like(x)
-        triton_compiled = rmsnorm_kernel[grid](x, w, y_t, x.stride(0), cols, eps, BLOCK_SIZE=BLOCK_SIZE, num_warps=nw)
-        art = compile_triton_kernel(rmsnorm_kernel, x, w, y_c, x.stride(0), cols, eps, BLOCK_SIZE=BLOCK_SIZE, options=CompileOptions(num_warps=nw if same_config else None))
-        art.kernel[grid](x, w, y_c, x.stride(0), cols, eps, BLOCK_SIZE)
-        torch.cuda.synchronize()
-        ref = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps) * w
-        ok, max_abs, max_rel = check_correctness(y_c, ref, atol=1e-4, rtol=1e-3)
-        bytes_moved = (2 * rows * cols + cols) * 4
-        t_bench = benchmark_fn(lambda: rmsnorm_kernel[grid](x, w, y_t, x.stride(0), cols, eps, BLOCK_SIZE=BLOCK_SIZE, num_warps=nw), bytes_moved=bytes_moved)
-        c_bench = benchmark_fn(lambda: art.kernel[grid](x, w, y_c, x.stride(0), cols, eps, BLOCK_SIZE), bytes_moved=bytes_moved)
-        results.append(
-            ComparisonResult(
-                name="rmsnorm",
-                shape_desc=f"{rows}x{cols} (B={BLOCK_SIZE})",
-                triton=t_bench,
-                ctriton=c_bench,
-                max_abs_err=max_abs,
-                max_rel_err=max_rel,
-                passed=ok,
-                triton_regs=_triton_regs(triton_compiled),
-                ctriton_regs=art.kernel.stats.registers,
-                triton_spills=_triton_spills(triton_compiled),
-                ctriton_spills=art.kernel.stats.spill_stores,
-            )
+        out_t, out_c = torch.empty_like(x), torch.empty_like(x)
+        shape = f"{rows}x{cols} (B={block})"
+        rms_ref = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps) * w
+        measure(
+            "rmsnorm", shape, rmsnorm_kernel, (rows,),
+            (x, w, out_t, x.stride(0), cols, eps), (x, w, out_c, x.stride(0), cols, eps),
+            out_t, out_c, rms_ref, block, warps, (2 * x.numel() + cols) * x.element_size(),
         )
-
-        # LayerNorm
-        y_t = torch.empty_like(x)
-        y_c = torch.empty_like(x)
-        triton_compiled = layernorm_kernel[grid](x, w, b_vec, y_t, x.stride(0), cols, eps, BLOCK_SIZE=BLOCK_SIZE, num_warps=nw)
-        art = compile_triton_kernel(layernorm_kernel, x, w, b_vec, y_c, x.stride(0), cols, eps, BLOCK_SIZE=BLOCK_SIZE, options=CompileOptions(num_warps=nw if same_config else None))
-        art.kernel[grid](x, w, b_vec, y_c, x.stride(0), cols, eps, BLOCK_SIZE)
-        torch.cuda.synchronize()
-        ref = torch.nn.functional.layer_norm(x, (cols,), w, b_vec, eps)
-        ok, max_abs, max_rel = check_correctness(y_c, ref, atol=1e-4, rtol=1e-3)
-        bytes_moved = (2 * rows * cols + 2 * cols) * 4
-        t_bench = benchmark_fn(lambda: layernorm_kernel[grid](x, w, b_vec, y_t, x.stride(0), cols, eps, BLOCK_SIZE=BLOCK_SIZE, num_warps=nw), bytes_moved=bytes_moved)
-        c_bench = benchmark_fn(lambda: art.kernel[grid](x, w, b_vec, y_c, x.stride(0), cols, eps, BLOCK_SIZE), bytes_moved=bytes_moved)
-        results.append(
-            ComparisonResult(
-                name="layernorm",
-                shape_desc=f"{rows}x{cols} (B={BLOCK_SIZE})",
-                triton=t_bench,
-                ctriton=c_bench,
-                max_abs_err=max_abs,
-                max_rel_err=max_rel,
-                passed=ok,
-                triton_regs=_triton_regs(triton_compiled),
-                ctriton_regs=art.kernel.stats.registers,
-                triton_spills=_triton_spills(triton_compiled),
-                ctriton_spills=art.kernel.stats.spill_stores,
-            )
+        del rms_ref
+        measure(
+            "layernorm", shape, layernorm_kernel, (rows,),
+            (x, w, b, out_t, x.stride(0), cols, eps), (x, w, b, out_c, x.stride(0), cols, eps),
+            out_t, out_c, torch.nn.functional.layer_norm(x, (cols,), w, b, eps),
+            block, warps, (2 * x.numel() + 2 * cols) * x.element_size(),
         )
 
     return results

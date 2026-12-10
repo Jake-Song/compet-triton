@@ -1,4 +1,4 @@
-"""Triton-compatible CompiledKernel launcher backed by CudaDriver."""
+"""Launchers for Triton and directly emitted kernels."""
 
 from __future__ import annotations
 
@@ -7,9 +7,44 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
 import torch
+from triton.compiler import CompiledKernel as TritonCompiledKernel
 
 from ctriton.codegen.ptxas import CompiledCubin, PtxasStats
 from ctriton.runtime.cuda_driver import CudaDriver
+
+
+@dataclass
+class TritonKernel:
+    """Adapt Triton's compiled kernel to the ctriton launch interface."""
+
+    compiled: TritonCompiledKernel
+    compile_time_ms: float
+
+    @property
+    def asm(self) -> dict[str, str | bytes]:
+        return self.compiled.asm
+
+    @property
+    def ptx(self) -> str:
+        return self.compiled.asm["ptx"]
+
+    @property
+    def ttir(self) -> str:
+        return self.compiled.asm["ttir"]
+
+    def launch(self, grid: tuple[int, ...], *args: Any, stream: int | None = None) -> None:
+        grid = (*grid, 1, 1, 1)[:3]
+        if all(grid):
+            self.compiled[grid](*args, stream=stream)
+
+    def __getitem__(self, grid: int | tuple[int, ...] | Callable[..., tuple[int, ...]]) -> Callable[..., None]:
+        def runner(*args: Any, stream: int | None = None, **meta: Any) -> None:
+            resolved = grid(meta) if callable(grid) else grid
+            if isinstance(resolved, int):
+                resolved = (resolved,)
+            self.launch(tuple(resolved), *args, stream=stream)
+
+        return runner
 
 
 def _box_arg(val: Any, param_type: str) -> Any:

@@ -123,7 +123,7 @@ def test_gemm_2d_correctness(M: int, N: int, K: int, BM: int, BN: int, BK: int, 
         a, b, c, M, N, K,
         a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1),
         BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK,
-        options=CompileOptions(num_stages=num_stages),
+        options=CompileOptions(backend="direct", num_stages=num_stages),
     )
     assert "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32" in art.kernel.ptx
     assert "ldmatrix.sync.aligned.m8n8.x4" in art.kernel.ptx
@@ -153,7 +153,7 @@ def test_gemm_group_m_swizzle() -> None:
         a, b, c, M, N, K,
         a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1),
         BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, GROUP_M=GM,
-        options=CompileOptions(num_stages=2),
+        options=CompileOptions(backend="direct", num_stages=2),
     )
     grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN),)
     art.kernel[grid](
@@ -179,7 +179,7 @@ def test_gemm_fp16_accumulate() -> None:
         a, b, c, M, N, K,
         a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1),
         BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK,
-        options=CompileOptions(num_stages=2),
+        options=CompileOptions(backend="direct", num_stages=2),
     )
     assert "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16" in art.kernel.ptx
     grid = (triton.cdiv(M, BM), triton.cdiv(N, BN))

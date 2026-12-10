@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import statistics
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 import torch
@@ -19,6 +19,47 @@ class BenchTiming:
     min_ms: float
     gbps: float | None = None
     tflops: float | None = None
+    samples: int = 0
+    warmup: int = 0
+
+
+@dataclass
+class Correctness:
+    passed: bool
+    max_abs_err: float | None
+    max_rel_err: float | None
+
+
+@dataclass
+class CompileTiming:
+    wall_ms: float
+    cache_status: str
+    stages_ms: dict[str, float] = field(default_factory=dict)
+    passes_ms: dict[str, float] = field(default_factory=dict)
+    ptxas_process_ms: float | None = None
+
+
+@dataclass
+class KernelDiagnostics:
+    grid: tuple[int, ...]
+    threads_per_block: int
+    registers_per_thread: int | None
+    shared_bytes_per_block: int | None
+    compile: CompileTiming
+    first_call_host_ms: float
+    config: dict[str, int | float | str | bool | None]
+    estimated_occupancy: float | None = None
+    local_words_per_thread: int | None = None
+    spill_store_bytes: int | None = None
+    spill_load_bytes: int | None = None
+    stack_frame_bytes: int | None = None
+
+
+@dataclass
+class TuningTiming:
+    wall_ms: float
+    candidates: int
+    measured_candidates: int
 
 
 @dataclass
@@ -27,8 +68,8 @@ class ComparisonResult:
     shape_desc: str
     triton: BenchTiming
     ctriton: BenchTiming
-    max_abs_err: float
-    max_rel_err: float
+    max_abs_err: float | None
+    max_rel_err: float | None
     passed: bool
     triton_regs: int | None = None
     ctriton_regs: int | None = None
@@ -38,21 +79,36 @@ class ComparisonResult:
     triton_compile_ms: float | None = None
     ctriton_compile_ms: float | None = None
     ref_timing: BenchTiming | None = None  # e.g., PyTorch/cuBLAS ceiling
+    mode: str = "fixed"
+    triton_correctness: Correctness | None = None
+    ctriton_correctness: Correctness | None = None
+    atol: float | None = None
+    rtol: float | None = None
+    triton_diagnostics: KernelDiagnostics | None = None
+    ctriton_diagnostics: KernelDiagnostics | None = None
+    triton_tuning: TuningTiming | None = None
+    ctriton_tuning: TuningTiming | None = None
+    logical_bytes: int | None = None
+    effective_flops: int | None = None
+    output_dtype: str | None = None
 
     @property
-    def speedup(self) -> float:
-        return self.triton.median_ms / self.ctriton.median_ms if self.ctriton.median_ms > 0 else 0.0
+    def speedup(self) -> float | None:
+        if self.passed and min(self.triton.median_ms, self.ctriton.median_ms) > 0:
+            return self.triton.median_ms / self.ctriton.median_ms
+        return None
 
 
-# 16 MiB buffer (4x Turing's 4 MiB L2) to guarantee full L2 eviction between timed runs
-_L2_FLUSH_BUF: torch.Tensor | None = None
+# Touch 16 MiB before each measured invocation to evict prior workload data.
+L2_FLUSH_BYTES = 16 * 1024 * 1024
+_L2_FLUSH_BUFFERS: dict[int, torch.Tensor] = {}
 
 
 def flush_l2_cache() -> None:
-    global _L2_FLUSH_BUF
-    if _L2_FLUSH_BUF is None:
-        _L2_FLUSH_BUF = torch.empty(4 * 1024 * 1024, dtype=torch.int32, device="cuda")
-    _L2_FLUSH_BUF.zero_()
+    device = torch.cuda.current_device()
+    if device not in _L2_FLUSH_BUFFERS:
+        _L2_FLUSH_BUFFERS[device] = torch.empty(L2_FLUSH_BYTES // 4, dtype=torch.int32, device="cuda")
+    _L2_FLUSH_BUFFERS[device].zero_()
 
 
 def benchmark_fn(
@@ -65,6 +121,8 @@ def benchmark_fn(
     flush_l2: bool = True,
 ) -> BenchTiming:
     """Measure GPU kernel latency using CUDA Events with L2 cache flush between iterations."""
+    if rep < 1:
+        raise ValueError("rep must be positive")
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
@@ -82,13 +140,18 @@ def benchmark_fn(
     torch.cuda.synchronize()
     times = sorted(s.elapsed_time(e) for s, e in zip(start_events, end_events))
     med = statistics.median(times)
-    p20 = times[int(0.2 * len(times))]
-    p80 = times[int(0.8 * len(times))]
+    if len(times) == 1:
+        p20 = p80 = med
+    else:
+        p20, _, _, p80 = statistics.quantiles(times, n=5, method="inclusive")
     mn = times[0]
 
     gbps = (bytes_moved / (med * 1e-3)) / 1e9 if bytes_moved is not None and med > 0 else None
     tflops = (flops / (med * 1e-3)) / 1e12 if flops is not None and med > 0 else None
-    return BenchTiming(median_ms=med, p20_ms=p20, p80_ms=p80, min_ms=mn, gbps=gbps, tflops=tflops)
+    return BenchTiming(
+        median_ms=med, p20_ms=p20, p80_ms=p80, min_ms=mn, gbps=gbps,
+        tflops=tflops, samples=rep, warmup=warmup,
+    )
 
 
 def check_correctness(
@@ -107,13 +170,13 @@ def check_correctness(
     return ok, max_abs, max_rel
 
 
-def format_results_table(results: list[ComparisonResult]) -> str:
+def format_results_table(results: list[ComparisonResult], device_name: str | None = None) -> str:
     """Format a Markdown comparison table."""
     lines = [
-        f"### Benchmark Results on {SM75.name} (`{SM75.arch}`, Peak {SM75.peak_bandwidth_gbps:.0f} GB/s)",
+        f"### Benchmark Results on {device_name or torch.cuda.get_device_name()} (`{SM75.arch}`)",
         "",
-        "| Kernel | Shape | Triton (ms) | ctriton (ms) | Speedup | Throughput (Triton / ctriton) | Regs (T/C) | MaxAbsErr | Status |",
-        "|---|---|---:|---:|---:|---|---:|---:|:---:|",
+        "| Kernel | Shape | Mode | Triton µs p50 [p20–p80] | ctriton µs p50 [p20–p80] | Speedup | Effective throughput (T/C) | Regs (T/C) | Correct (T/C) |",
+        "|---|---|---|---:|---:|---:|---|---:|:---:|",
     ]
     for r in results:
         if r.triton.tflops is not None and r.ctriton.tflops is not None:
@@ -122,10 +185,18 @@ def format_results_table(results: list[ComparisonResult]) -> str:
             tput = f"{r.triton.gbps:.1f} / {r.ctriton.gbps:.1f} GB/s"
         else:
             tput = "-"
-        regs_str = f"{r.triton_regs or '-'} / {r.ctriton_regs or '-'}"
-        status = "PASS" if r.passed else "FAIL"
+        regs_str = " / ".join("-" if value is None else str(value) for value in (r.triton_regs, r.ctriton_regs))
+        status = " / ".join(
+            "-" if check is None else "PASS" if check.passed else "FAIL"
+            for check in (r.triton_correctness, r.ctriton_correctness)
+        )
+        speedup = f"**{r.speedup:.2f}x**" if r.speedup is not None else "-"
+        latency = [
+            f"{t.median_ms * 1000:.2f} [{t.p20_ms * 1000:.2f}–{t.p80_ms * 1000:.2f}]"
+            for t in (r.triton, r.ctriton)
+        ]
         lines.append(
-            f"| {r.name} | {r.shape_desc} | {r.triton.median_ms:.4f} | {r.ctriton.median_ms:.4f} "
-            f"| **{r.speedup:.2f}x** | {tput} | {regs_str} | {r.max_abs_err:.2e} | {status} |"
+            f"| {r.name} | {r.shape_desc} | {r.mode} | {latency[0]} | {latency[1]} "
+            f"| {speedup} | {tput} | {regs_str} | {status} |"
         )
     return "\n".join(lines)

@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import os
+import time
+from functools import partial
 
 import torch
 import triton
 import triton.language as tl
 
-from benchmarks.harness import ComparisonResult, benchmark_fn, check_correctness, format_results_table
-from ctriton import CompileOptions, compile_triton_kernel
+from benchmarks.diagnostics import (
+    compare, compare_fixed, compile_triton, ctriton_diagnostics, first_call_ms, triton_diagnostics,
+)
+from benchmarks.harness import ComparisonResult, TuningTiming, benchmark_fn, format_results_table
+from ctriton import CompileOptions
 from ctriton.autotune import autotune_gemm
+from ctriton.compiler import CompilerBackend
 
 
 @triton.jit
@@ -102,56 +108,64 @@ TRITON_SM75_CONFIGS = [
 ]
 
 CTRITON_SM75_CONFIGS = [
-    ({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(num_stages=2, warps_m=2, warps_n=2)),
-    ({"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(num_stages=2, warps_m=2, warps_n=2)),
-    ({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(num_stages=2, warps_m=2, warps_n=2)),
-    ({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(num_stages=2, warps_m=2, warps_n=4)),
-    ({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(num_stages=2, warps_m=4, warps_n=2)),
-    ({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(num_stages=2, warps_m=2, warps_n=4, maxrregcount=128)),
-    ({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(num_stages=2, warps_m=4, warps_n=2, maxrregcount=128)),
-    ({"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(num_stages=2, warps_m=4, warps_n=2)),
+    ({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(backend="direct", num_stages=2, warps_m=2, warps_n=2)),
+    ({"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(backend="direct", num_stages=2, warps_m=2, warps_n=2)),
+    ({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(backend="direct", num_stages=2, warps_m=2, warps_n=2)),
+    ({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(backend="direct", num_stages=2, warps_m=2, warps_n=4)),
+    ({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(backend="direct", num_stages=2, warps_m=4, warps_n=2)),
+    ({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(backend="direct", num_stages=2, warps_m=2, warps_n=4, maxrregcount=128)),
+    ({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(backend="direct", num_stages=2, warps_m=4, warps_n=2, maxrregcount=128)),
+    ({"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8}, CompileOptions(backend="direct", num_stages=2, warps_m=4, warps_n=2)),
 ]
 
 
-def _tune_triton(kfn, a, b, c, M, N, K):
+def _tune_triton(kfn, args, validate, flush_l2):
+    _, _, _, M, N, _ = args[:6]
+    start = time.perf_counter()
     best_ms = float("inf")
-    best_cfg = None
-    best_compiled = None
+    best = None
+    measured = 0
     for BM, BN, BK, GM, nw, st in TRITON_SM75_CONFIGS:
         grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN),)
+        config = dict(BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, GROUP_M=GM, num_warps=nw, num_stages=st)
         try:
-            comp = kfn[grid](
-                a, b, c, M, N, K,
-                a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1),
-                BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, GROUP_M=GM,
-                num_warps=nw, num_stages=st,
-            )
-            # Skip catastrophically slow spilling configs during search
-            if getattr(comp, "n_spills", 0) > 128:
+            compiled, compile_timing = compile_triton(kfn, grid, args, config)
+            launch = partial(kfn[grid], *args, **config)
+            host_ms = first_call_ms(launch)
+            if not validate():
                 continue
-            t = benchmark_fn(
-                lambda BM=BM, BN=BN, BK=BK, GM=GM, nw=nw, st=st, grid=grid: kfn[grid](
-                    a, b, c, M, N, K,
-                    a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1),
-                    BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, GROUP_M=GM,
-                    num_warps=nw, num_stages=st,
-                ),
-                warmup=8,
-                rep=20,
-            )
-            if t.median_ms < best_ms:
-                best_ms = t.median_ms
-                best_cfg = (BM, BN, BK, GM, nw, st)
-                best_compiled = comp
+            timing = benchmark_fn(launch, warmup=8, rep=20, flush_l2=flush_l2)
+            measured += 1
+            if timing.median_ms < best_ms:
+                best_ms = timing.median_ms
+                best = launch, triton_diagnostics(compiled, compile_timing, grid, config, host_ms)
         except Exception:
             continue
-    return best_cfg, best_compiled
+    if best is None:
+        raise RuntimeError("All Triton GEMM tuning configurations failed")
+    launch, diagnostics = best
+    tuning = TuningTiming((time.perf_counter() - start) * 1000, len(TRITON_SM75_CONFIGS), measured)
+    return launch, diagnostics, tuning
 
 
-def run_stage2_benchmarks() -> tuple[list[ComparisonResult], list[str]]:
+def run_stage2_benchmarks(
+    *, mode: str = "tuned", flush_l2: bool = True, backend: CompilerBackend = "triton",
+) -> tuple[list[ComparisonResult], list[str]]:
+    if mode not in ("fixed", "tuned", "both"):
+        raise ValueError(f"Unsupported GEMM comparison mode: {mode}")
     os.environ.setdefault("TRITON_CACHE_DIR", os.path.abspath(".ctriton_cache/triton"))
     results: list[ComparisonResult] = []
     notes: list[str] = []
+    if backend == "triton":
+        ctriton_configs = [
+            (
+                {"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk, "GROUP_M": gm},
+                CompileOptions(num_warps=warps, num_stages=stages),
+            )
+            for bm, bn, bk, gm, warps, stages in TRITON_SM75_CONFIGS
+        ]
+    else:
+        ctriton_configs = CTRITON_SM75_CONFIGS
 
     cases = [
         ("gemm_f32acc", matmul_swizzle_f32acc, 1024, 1024, 1024),
@@ -166,84 +180,64 @@ def run_stage2_benchmarks() -> tuple[list[ComparisonResult], list[str]]:
         torch.manual_seed(0)
         a = torch.randn((M, K), device="cuda", dtype=torch.float16) * 0.1
         b = torch.randn((K, N), device="cuda", dtype=torch.float16) * 0.1
-        c_t = torch.empty((M, N), device="cuda", dtype=torch.float16)
-        c_c = torch.empty((M, N), device="cuda", dtype=torch.float16)
-        flops = 2 * M * N * K
+        out_t = torch.empty((M, N), device="cuda", dtype=torch.float16)
+        out_c = torch.empty_like(out_t)
+        ref = (a.float() @ b.float()).to(out_t.dtype)
+        ref_buffer = torch.empty_like(out_t)
+        atol, rtol = 5e-2, 5e-2
+        shape = f"{M}x{N}x{K}"
+        args_t = (a, b, out_t, M, N, K, *a.stride(), *b.stride(), *out_t.stride())
+        args_c = (a, b, out_c, M, N, K, *a.stride(), *b.stride(), *out_c.stride())
 
-        # 1. Tune Triton best config on sm_75
-        t_cfg, t_comp = _tune_triton(kfn, a, b, c_t, M, N, K)
-        assert t_cfg is not None
-        BM_t, BN_t, BK_t, GM_t, nw_t, st_t = t_cfg
-        grid_t = (triton.cdiv(M, BM_t) * triton.cdiv(N, BN_t),)
+        def grid_fn(config):
+            return (triton.cdiv(M, config["BLOCK_M"]) * triton.cdiv(N, config["BLOCK_N"]),)
 
-        # 2. Tune ctriton best config on sm_75
-        tune_c = autotune_gemm(
-            kfn, a, b, c_c,
-            grid_fn=lambda kw: (triton.cdiv(M, kw["BLOCK_M"]) * triton.cdiv(N, kw["BLOCK_N"]),),
-            configs=CTRITON_SM75_CONFIGS,
-            warmup=8,
-            rep=20,
+        bench_options = dict(
+            atol=atol, rtol=rtol, flops=2 * M * N * K, warmup=15, rep=50, flush_l2=flush_l2,
+            reference_launch=partial(torch.matmul, a, b, out=ref_buffer),
         )
-        art = tune_c.best_artifacts
-        kw_c = tune_c.best_kwargs
-        grid_c = (triton.cdiv(M, kw_c["BLOCK_M"]) * triton.cdiv(N, kw_c["BLOCK_N"]),)
 
-        # Verify correctness of ctriton winner
-        art.kernel[grid_c](
-            a, b, c_c, M, N, K,
-            a.stride(0), a.stride(1), b.stride(0), b.stride(1), c_c.stride(0), c_c.stride(1),
-            kw_c["BLOCK_M"], kw_c["BLOCK_N"], kw_c["BLOCK_K"], kw_c["GROUP_M"],
-        )
-        torch.cuda.synchronize()
-        ref = torch.matmul(a, b)
-        ok, max_abs, max_rel = check_correctness(c_c, ref, atol=5e-2, rtol=5e-2)
-
-        # Final high-rep fair timing
-        t_bench = benchmark_fn(
-            lambda: kfn[grid_t](
-                a, b, c_t, M, N, K,
-                a.stride(0), a.stride(1), b.stride(0), b.stride(1), c_t.stride(0), c_t.stride(1),
-                BLOCK_M=BM_t, BLOCK_N=BN_t, BLOCK_K=BK_t, GROUP_M=GM_t,
-                num_warps=nw_t, num_stages=st_t,
-            ),
-            warmup=15,
-            rep=50,
-            flops=flops,
-        )
-        c_bench = benchmark_fn(
-            lambda: art.kernel[grid_c](
-                a, b, c_c, M, N, K,
-                a.stride(0), a.stride(1), b.stride(0), b.stride(1), c_c.stride(0), c_c.stride(1),
-                kw_c["BLOCK_M"], kw_c["BLOCK_N"], kw_c["BLOCK_K"], kw_c["GROUP_M"],
-            ),
-            warmup=15,
-            rep=50,
-            flops=flops,
-        )
-        ref_bench = benchmark_fn(lambda: torch.matmul(a, b), warmup=15, rep=50, flops=flops)
-
-        results.append(
-            ComparisonResult(
-                name=name,
-                shape_desc=f"{M}x{N}x{K}",
-                triton=t_bench,
-                ctriton=c_bench,
-                max_abs_err=max_abs,
-                max_rel_err=max_rel,
-                passed=ok,
-                triton_regs=getattr(t_comp, "n_regs", None),
-                ctriton_regs=art.kernel.stats.registers,
-                triton_spills=getattr(t_comp, "n_spills", None),
-                ctriton_spills=art.kernel.stats.spill_stores,
-                ctriton_smem=art.kernel.stats.smem_bytes,
-                ctriton_compile_ms=art.total_compile_ms,
-                ref_timing=ref_bench,
+        if mode in ("fixed", "both"):
+            constexprs, opts = ctriton_configs[0]
+            warps = opts.num_warps if opts.num_warps is not None else opts.warps_m * opts.warps_n
+            result = compare_fixed(
+                name, shape, kfn, grid_fn(constexprs), args_t, args_c, constexprs,
+                {"num_warps": warps, "num_stages": opts.num_stages}, opts,
+                out_t, out_c, ref, **bench_options,
             )
+            results.append(result)
+            notes.append(f"{name} {shape} (fixed) | cuBLAS {result.ref_timing.median_ms:.3f} ms")
+
+        if mode not in ("tuned", "both"):
+            continue
+
+        launch_t, diag_t, tuning_t = _tune_triton(
+            kfn, args_t, lambda: torch.allclose(out_t, ref, atol=atol, rtol=rtol), flush_l2,
         )
+        start = time.perf_counter()
+        tune_c = autotune_gemm(
+            kfn, a, b, out_c, grid_fn, ctriton_configs, warmup=8, rep=20, flush_l2=flush_l2,
+            validate=lambda: torch.allclose(out_c, ref, atol=atol, rtol=rtol),
+        )
+        tuning_c = TuningTiming(
+            (time.perf_counter() - start) * 1000, len(ctriton_configs), len(tune_c.all_trials),
+        )
+        art, config_c = tune_c.best_artifacts, tune_c.best_kwargs
+        grid_c = grid_fn(config_c)
+        launch_c = partial(art.kernel[grid_c], *args_c, *config_c.values())
+        diag_c = ctriton_diagnostics(art, grid_c, config_c, tune_c.best_options, tune_c.first_call_host_ms)
+
+        # The last candidate may have overwritten the outputs of the winners.
+        launch_t()
+        launch_c()
+        result = compare(
+            name, shape, launch_t, launch_c, diag_t, diag_c, out_t, out_c, ref,
+            mode="tuned", triton_tuning=tuning_t, ctriton_tuning=tuning_c, **bench_options,
+        )
+        results.append(result)
         notes.append(
-            f"{name} {M}x{N}x{K}: TritonBest=({BM_t}x{BN_t}x{BK_t},w={nw_t},st={st_t},sp={getattr(t_comp,'n_spills',0)}) "
-            f"| ctritonBest=({kw_c['BLOCK_M']}x{kw_c['BLOCK_N']}x{kw_c['BLOCK_K']},wm={tune_c.best_options.warps_m}x{tune_c.best_options.warps_n},mr={tune_c.best_options.maxrregcount},sp={art.kernel.stats.spill_stores}) "
-            f"| cuBLAS={ref_bench.tflops:.2f} TFLOPS"
+            f"{name} {shape} (tuned) | Triton {diag_t.config} | ctriton {config_c} "
+            f"| cuBLAS {result.ref_timing.median_ms:.3f} ms"
         )
 
     return results, notes

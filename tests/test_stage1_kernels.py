@@ -81,7 +81,8 @@ def test_vector_add(n: int, dtype: torch.dtype) -> None:
     y = torch.randn(n, device="cuda", dtype=dtype)
     out = torch.empty_like(x)
 
-    art = compile_triton_kernel(vec_add_kernel, x, y, out, n, BLOCK_SIZE=BLOCK_SIZE, options=CompileOptions(verify_ir=True))
+    art = compile_triton_kernel(vec_add_kernel, x, y, out, n, BLOCK_SIZE=BLOCK_SIZE,
+                                options=CompileOptions(backend="direct", verify_ir=True))
     # Verify 128-bit vectorization was emitted!
     assert "ld.global" in art.kernel.ptx
     assert ".v4." in art.kernel.ptx
@@ -100,7 +101,8 @@ def test_fused_silu_mul() -> None:
     c = torch.randn(n, device="cuda", dtype=torch.float32)
     out = torch.empty_like(a)
 
-    art = compile_triton_kernel(fused_silu_mul_kernel, a, b, c, out, n, BLOCK_SIZE=BLOCK_SIZE)
+    art = compile_triton_kernel(fused_silu_mul_kernel, a, b, c, out, n, BLOCK_SIZE=BLOCK_SIZE,
+                                options=CompileOptions(backend="direct"))
     assert "ex2.approx.ftz.f32" in art.kernel.ptx
     assert ".v4.f32" in art.kernel.ptx
 
@@ -119,7 +121,7 @@ def test_softmax(rows: int, cols: int) -> None:
 
     art = compile_triton_kernel(
         softmax_kernel, out, x, x.stride(0), out.stride(0), cols, BLOCK_SIZE=BLOCK_SIZE,
-        options=CompileOptions(verify_ir=True),
+        options=CompileOptions(backend="direct", verify_ir=True),
     )
     # Verify fast exp2 + FMA fusion + hoisted rcp + warp shuffle!
     assert "ex2.approx.ftz.f32" in art.kernel.ptx
@@ -142,6 +144,7 @@ def test_rmsnorm(rows: int, cols: int) -> None:
 
     art = compile_triton_kernel(
         rmsnorm_kernel, x, w, y, x.stride(0), cols, eps, BLOCK_SIZE=BLOCK_SIZE,
+        options=CompileOptions(backend="direct"),
     )
     assert "rsqrt.approx.ftz.f32" in art.kernel.ptx
 
@@ -162,6 +165,7 @@ def test_layernorm(rows: int, cols: int) -> None:
 
     art = compile_triton_kernel(
         layernorm_kernel, x, w, b, y, x.stride(0), cols, eps, BLOCK_SIZE=BLOCK_SIZE,
+        options=CompileOptions(backend="direct"),
     )
     assert "rsqrt.approx.ftz.f32" in art.kernel.ptx
 
