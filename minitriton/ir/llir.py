@@ -41,9 +41,12 @@ class LLInst:
         if op in ("add", "sub", "mul", "shl", "and", "or"):
             a, b = self.operands
             return f"{prefix}{op} {a.ty} {a.name}, {b.name}"
-        if op in ("fadd", "fsub", "fmul", "fdiv"):
+        if op in ("fadd", "fsub", "fmul", "fdiv", "fmax"):
             a, b = self.operands
             return f"{prefix}{op} {a.ty} {a.name}, {b.name}"
+        if op == "fma":
+            a, b, c = self.operands
+            return f"{prefix}call {a.ty} @llvm.fma.f32({a.ty} {a.name}, {b.ty} {b.name}, {c.ty} {c.name})"
         if op == "icmp":
             pred = self.attrs["predicate"]
             a, b = self.operands

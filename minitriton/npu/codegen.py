@@ -13,6 +13,8 @@ _VPU_MNEMONIC = {
     "npu.vpu_sub": "VPU.VSUB.F32",
     "npu.vpu_mul": "VPU.VMUL.F32",
     "npu.vpu_div": "VPU.VDIV.F32",
+    "npu.vpu_max": "VPU.VMAX.F32",
+    "npu.vpu_fma": "VPU.VFMA.F32",
 }
 
 _BINARY_MAGIC = b"MNPU\x00\x01"
@@ -79,23 +81,35 @@ def emit_npu_assembly_and_binary(mod: NPUModule) -> NPUProgramArtifact:
 
         for op in bundle.vpu_ops:
             dst = slots[op.attrs["vmem_dst"]]
-            lhs = slots[op.attrs["vmem_lhs"]]
-            rhs = slots[op.attrs["vmem_rhs"]]
             n = int(op.attrs["tile_elems"])
             mnem = _VPU_MNEMONIC[op.opcode]
-            asm_lines.append(
-                f"    {mnem}.W{vpu_w}  vmem[0x{dst.offset_bytes:04x}], "
-                f"vmem[0x{lhs.offset_bytes:04x}], vmem[0x{rhs.offset_bytes:04x}], len={n} ;"
-            )
-            b_dict["vpu_ops"].append(
-                {
-                    "opcode": op.opcode,
-                    "dst_offset": dst.offset_bytes,
-                    "lhs_offset": lhs.offset_bytes,
-                    "rhs_offset": rhs.offset_bytes,
-                    "tile_elems": n,
-                }
-            )
+
+            def encode_arg(role: str) -> tuple[str, dict[str, Any]]:
+                if f"imm_{role}" in op.attrs:
+                    val = float(op.attrs[f"imm_{role}"])
+                    return f"#{val}", {f"imm_{role}": val}
+                s = slots[op.attrs[f"vmem_{role}"]]
+                return f"vmem[0x{s.offset_bytes:04x}]", {f"{role}_offset": s.offset_bytes}
+
+            if op.opcode == "npu.vpu_fma":
+                sa, da = encode_arg("a")
+                sb, db = encode_arg("b")
+                sc, dc = encode_arg("c")
+                asm_lines.append(
+                    f"    {mnem}.W{vpu_w}  vmem[0x{dst.offset_bytes:04x}], {sa}, {sb}, {sc}, len={n} ;"
+                )
+                b_dict["vpu_ops"].append(
+                    {"opcode": op.opcode, "dst_offset": dst.offset_bytes, **da, **db, **dc, "tile_elems": n}
+                )
+            else:
+                sl, dl = encode_arg("lhs")
+                sr, dr = encode_arg("rhs")
+                asm_lines.append(
+                    f"    {mnem}.W{vpu_w}  vmem[0x{dst.offset_bytes:04x}], {sl}, {sr}, len={n} ;"
+                )
+                b_dict["vpu_ops"].append(
+                    {"opcode": op.opcode, "dst_offset": dst.offset_bytes, **dl, **dr, "tile_elems": n}
+                )
 
         for op in bundle.dma_stores:
             src = slots[op.attrs["vmem_src"]]

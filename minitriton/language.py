@@ -40,4 +40,8 @@ def store(pointer: Any, value: Any, mask: Any = None) -> Any:
     return _not_in_kernel("store")
 
 
-__all__ = ["constexpr", "program_id", "arange", "load", "store"]
+def maximum(a: Any, b: Any) -> Any:
+    return _not_in_kernel("maximum")
+
+
+__all__ = ["constexpr", "program_id", "arange", "load", "store", "maximum"]

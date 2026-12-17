@@ -256,6 +256,16 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
             self.fn.add_op("tt.store", operands, result_ty=None)
             return None
 
+        if callee == "maximum":
+            lhs = pos_args[0] if len(pos_args) >= 1 else kw_args["a"]
+            rhs = pos_args[1] if len(pos_args) >= 2 else kw_args["b"]
+            lhs_v = self._materialize(lhs, hint_ty=rhs.ty if isinstance(rhs, Value) else None)
+            rhs_v = self._materialize(rhs, hint_ty=lhs_v.ty)
+            lhs_v, rhs_v = self._broadcast_pair(lhs_v, rhs_v)
+            op = self.fn.add_op("arith.maximumf", [lhs_v, rhs_v], result_ty=lhs_v.ty, name_hint="max")
+            assert op.result is not None
+            return op.result
+
         raise NotImplementedError(f"Unsupported DSL call: {callee}")
 
     def generic_visit(self, node: ast.AST) -> Any:

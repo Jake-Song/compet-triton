@@ -75,13 +75,28 @@ class NPUOp:
                 f" -> hbm={self.attrs['hbm_param']}"
                 f"[tile={self.attrs['tile_idx']}, off={self.attrs['tile_offset']}, len={self.attrs['tile_elems']}]"
             )
+        if self.opcode == "npu.vpu_fma":
+            return (
+                f"npu.vpu_fma %{self.attrs['vmem_dst']} = "
+                f"{_fmt_vpu_operand(self.attrs, 'a')}, "
+                f"{_fmt_vpu_operand(self.attrs, 'b')}, "
+                f"{_fmt_vpu_operand(self.attrs, 'c')} "
+                f"(tile={self.attrs['tile_idx']}, len={self.attrs['tile_elems']})"
+            )
         if self.opcode.startswith("npu.vpu_"):
             return (
                 f"{self.opcode} %{self.attrs['vmem_dst']} = "
-                f"%{self.attrs['vmem_lhs']}, %{self.attrs['vmem_rhs']} "
+                f"{_fmt_vpu_operand(self.attrs, 'lhs')}, "
+                f"{_fmt_vpu_operand(self.attrs, 'rhs')} "
                 f"(tile={self.attrs['tile_idx']}, len={self.attrs['tile_elems']})"
             )
         return f"{self.opcode} {self.attrs}"
+
+
+def _fmt_vpu_operand(attrs: dict[str, Any], key: str) -> str:
+    if f"imm_{key}" in attrs:
+        return f"#{attrs[f'imm_{key}']}"
+    return f"%{attrs[f'vmem_{key}']}"
 
 
 @dataclass

@@ -104,12 +104,12 @@ def emit_ptx(
             else:
                 body.append(f"\tmov.b32 {dst}, {int(val)};")
 
-        elif opc in ("add", "sub", "mul"):
+        elif opc in ("add", "sub", "mul", "shl"):
             assert inst.result is not None
             a = ra.reg_for_scalar(inst.operands[0])
             b = ra.reg_for_scalar(inst.operands[1])
             dst = ra.reg_for_scalar(inst.result)
-            ptx_op = {"add": "add.s32", "sub": "sub.s32", "mul": "mul.lo.s32"}[opc]
+            ptx_op = {"add": "add.s32", "sub": "sub.s32", "mul": "mul.lo.s32", "shl": "shl.b32"}[opc]
             body.append(f"\t{ptx_op} {dst}, {a}, {b};")
 
         elif opc == "and":
@@ -122,7 +122,7 @@ def emit_ptx(
             else:
                 body.append(f"\tand.b32 {dst}, {a}, {b};")
 
-        elif opc in ("fadd", "fsub", "fmul", "fdiv"):
+        elif opc in ("fadd", "fsub", "fmul", "fdiv", "fmax"):
             assert inst.result is not None
             a = ra.reg_for_scalar(inst.operands[0])
             b = ra.reg_for_scalar(inst.operands[1])
@@ -132,8 +132,17 @@ def emit_ptx(
                 "fsub": "sub.f32",
                 "fmul": "mul.f32",
                 "fdiv": "div.rn.f32",
+                "fmax": "max.f32",
             }[opc]
             body.append(f"\t{ptx_op} {dst}, {a}, {b};")
+
+        elif opc == "fma":
+            assert inst.result is not None
+            a = ra.reg_for_scalar(inst.operands[0])
+            b = ra.reg_for_scalar(inst.operands[1])
+            c = ra.reg_for_scalar(inst.operands[2])
+            dst = ra.reg_for_scalar(inst.result)
+            body.append(f"\tfma.rn.f32 {dst}, {a}, {b}, {c};")
 
         elif opc == "icmp":
             assert inst.result is not None

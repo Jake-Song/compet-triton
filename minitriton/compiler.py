@@ -135,6 +135,51 @@ class CompiledKernel:
             rt.synchronize()
 
 
+def compile_ttir_module_to_gpu(
+    ttir_mod: Any,
+    *,
+    arch: str = "sm_75",
+    num_warps: int = 4,
+    threads_per_warp: int = 32,
+) -> CompiledKernel:
+    """Compile an already-optimized TTIR Module (e.g., after Kernel Fusion) to GPU CUBIN/SASS."""
+    capability = arch.replace("sm_", "")
+    target_str = f"cuda:{capability}"
+    ttir_str = ttir_mod.dump()
+
+    ttgir_mod, ttgir_pm = run_ttgir_pipeline(
+        ttir_mod,
+        target=target_str,
+        num_warps=num_warps,
+        threads_per_warp=threads_per_warp,
+    )
+    llir_fn = lower_ttgir_to_llir(ttgir_mod)
+    ptx_str = emit_ptx(llir_fn, arch=arch)
+    cubin_art = assemble_ptx_to_cubin(ptx_str, arch=arch)
+    sass_str = disassemble_cubin_to_sass(cubin_art.cubin)
+
+    return CompiledKernel(
+        name=ttir_mod.function.name,
+        arch=arch,
+        num_warps=num_warps,
+        threads_per_warp=threads_per_warp,
+        runtime_param_names=[p.name.lstrip("%") for p in ttir_mod.function.params],
+        constexprs={},
+        python_source="",
+        python_ast="",
+        raw_ttir=ttir_str,
+        ttir=ttir_str,
+        ttir_pass_trace=[],
+        ttgir=ttgir_mod.dump(),
+        ttgir_pass_trace=list(ttgir_pm.history),
+        llir=llir_fn.dump(),
+        ptx=ptx_str,
+        cubin=cubin_art.cubin,
+        ptxas_stats=cubin_art.stats,
+        sass=sass_str,
+    )
+
+
 def compile_kernel(
     fn: Callable[..., Any],
     runtime_params: list[ParamSpec],

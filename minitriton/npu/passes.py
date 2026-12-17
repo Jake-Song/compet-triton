@@ -1,16 +1,16 @@
-"""Layer 3 (NPU): TTIR -> NPU-IR lowering, SRAM tiling, static VMEM allocation, and VLIW DMA double-buffering.
+"""Layer 3 (NPU): TTIR -> NPU-IR lowering, SRAM tiling, liveness VMEM reuse, and VLIW DMA double-buffering.
 
-Unlike the GPU backend (which lowers TTIR -> TTGIR with `#ttg.blocked` warp/thread layouts),
-the NPU backend skips TTGIR completely and runs 4 NPU-specific passes directly on TTIR:
-  1. `ttir.lower_to_npuir`          : TTIR block ops -> explicit HBM DMA + VPU ops
-  2. `npu.sram_tiling`              : split BLOCK_SIZE into sub-tiles fitting on-chip VMEM
-  3. `npu.static_sram_alloc`        : assign static byte offsets in VMEM (ping-pong double buffers)
-  4. `npu.dma_double_buffer_vliw`   : 3-stage software pipelining into concurrent VLIW bundles
+Passes:
+  1. `ttir.lower_to_npuir`        : TTIR block ops -> explicit HBM DMA + VPU ops (add/sub/mul/div/max/fma)
+  2. `npu.sram_tiling`            : split BLOCK_SIZE into sub-tiles fitting on-chip VMEM
+  3. `npu.static_sram_alloc`      : assign static 64B-aligned VMEM offsets with liveness-based intermediate buffer reuse
+  4. `npu.dma_double_buffer_vliw` : 3-stage software pipelining into concurrent VLIW bundles + static hazard verification
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from minitriton.ir.ops import Module, Value
 from minitriton.ir.types import PointerType, TensorType
@@ -22,6 +22,8 @@ _ARITH_TO_VPU = {
     "arith.subf": "npu.vpu_sub",
     "arith.mulf": "npu.vpu_mul",
     "arith.divf": "npu.vpu_div",
+    "arith.maximumf": "npu.vpu_max",
+    "arith.fma": "npu.vpu_fma",
 }
 
 
@@ -49,13 +51,28 @@ def _find_length_param(module: Module) -> str | None:
     return None
 
 
+def _const_float(v: Value) -> float | None:
+    if v.defining_op is not None and v.defining_op.opcode == "arith.constant":
+        return float(v.defining_op.attrs["value"])
+    if v.defining_op is not None and v.defining_op.opcode == "tt.splat":
+        return _const_float(v.defining_op.operands[0])
+    return None
+
+
+@dataclass
+class _VPUComputeSpec:
+    opcode: str
+    dst_buf: str
+    operands: dict[str, str | float]  # e.g. {"vmem_lhs": "vmem_x", "imm_rhs": 0.0}
+
+
 @dataclass
 class _ElementwiseKernelSpec:
     block_size: int
     hbm_params: list[str]
     length_param: str | None
     load_params: dict[int, tuple[str, str]]  # Value id -> (hbm_param_name, vmem_base_name)
-    compute_ops: list[tuple[str, str, str, str]]  # (vpu_opcode, dst_buf, lhs_buf, rhs_buf)
+    compute_ops: list[_VPUComputeSpec]
     store_spec: tuple[str, str]  # (hbm_param_name, src_vmem_buf)
 
 
@@ -67,8 +84,16 @@ def _extract_kernel_spec(ttir: Module) -> _ElementwiseKernelSpec:
     block_size: int | None = None
     val_to_buf: dict[int, str] = {}
     load_params: dict[int, tuple[str, str]] = {}
-    compute_ops: list[tuple[str, str, str, str]] = []
+    compute_ops: list[_VPUComputeSpec] = []
     store_spec: tuple[str, str] | None = None
+
+    def resolve_operand(val: Value, role: str) -> tuple[str, str | float]:
+        if id(val) in val_to_buf:
+            return f"vmem_{role}", val_to_buf[id(val)]
+        c = _const_float(val)
+        if c is not None:
+            return f"imm_{role}", c
+        raise ValueError(f"Unsupported NPU VPU operand: {val}")
 
     for idx, op in enumerate(fn.body.ops):
         if op.opcode == "tt.load" and op.result is not None and isinstance(op.result.ty, TensorType):
@@ -80,19 +105,23 @@ def _extract_kernel_spec(ttir: Module) -> _ElementwiseKernelSpec:
 
         elif op.opcode in _ARITH_TO_VPU and op.result is not None and isinstance(op.result.ty, TensorType):
             block_size = op.result.ty.numel
-            lhs_buf = val_to_buf[id(op.operands[0])]
-            rhs_buf = val_to_buf[id(op.operands[1])]
             dst_buf = f"vmem_tmp{idx}"
             val_to_buf[id(op.result)] = dst_buf
-            compute_ops.append((_ARITH_TO_VPU[op.opcode], dst_buf, lhs_buf, rhs_buf))
+            if op.opcode == "arith.fma":
+                k0, v0 = resolve_operand(op.operands[0], "a")
+                k1, v1 = resolve_operand(op.operands[1], "b")
+                k2, v2 = resolve_operand(op.operands[2], "c")
+                compute_ops.append(_VPUComputeSpec("npu.vpu_fma", dst_buf, {k0: v0, k1: v1, k2: v2}))
+            else:
+                k0, v0 = resolve_operand(op.operands[0], "lhs")
+                k1, v1 = resolve_operand(op.operands[1], "rhs")
+                compute_ops.append(_VPUComputeSpec(_ARITH_TO_VPU[op.opcode], dst_buf, {k0: v0, k1: v1}))
 
         elif op.opcode == "tt.store":
             hbm_name = _trace_root_param_name(op.operands[0])
             src_buf = val_to_buf[id(op.operands[1])]
-            # Rename final compute output buffer cleanly to `vmem_out`
-            if compute_ops and compute_ops[-1][1] == src_buf:
-                vpu_op, _, lhs_b, rhs_b = compute_ops[-1]
-                compute_ops[-1] = (vpu_op, "vmem_out", lhs_b, rhs_b)
+            if compute_ops and compute_ops[-1].dst_buf == src_buf:
+                compute_ops[-1].dst_buf = "vmem_out"
                 src_buf = "vmem_out"
             store_spec = (hbm_name, src_buf)
 
@@ -132,22 +161,17 @@ def _pass_lower_ttir_to_npuir(ttir: Module, target: NPUTargetConfig) -> tuple[NP
         if buf_name not in seen_bufs:
             seen_bufs.append(buf_name)
 
-    for vpu_opc, dst_b, lhs_b, rhs_b in spec.compute_ops:
-        ops.append(
-            NPUOp(
-                vpu_opc,
-                {
-                    "vmem_dst": dst_b,
-                    "vmem_lhs": lhs_b,
-                    "vmem_rhs": rhs_b,
-                    "tile_idx": 0,
-                    "tile_elems": spec.block_size,
-                    "slot_idx": 0,
-                },
-            )
-        )
-        if dst_b not in seen_bufs:
-            seen_bufs.append(dst_b)
+    for cspec in spec.compute_ops:
+        attrs: dict[str, Any] = {
+            "vmem_dst": cspec.dst_buf,
+            **cspec.operands,
+            "tile_idx": 0,
+            "tile_elems": spec.block_size,
+            "slot_idx": 0,
+        }
+        ops.append(NPUOp(cspec.opcode, attrs))
+        if cspec.dst_buf not in seen_bufs:
+            seen_bufs.append(cspec.dst_buf)
 
     out_hbm, out_buf = spec.store_spec
     ops.append(
@@ -203,20 +227,15 @@ def _pass_sram_tiling(mod: NPUModule, spec: _ElementwiseKernelSpec) -> NPUModule
                     },
                 )
             )
-        for vpu_opc, dst_b, lhs_b, rhs_b in spec.compute_ops:
-            tiled_ops.append(
-                NPUOp(
-                    vpu_opc,
-                    {
-                        "vmem_dst": dst_b,
-                        "vmem_lhs": lhs_b,
-                        "vmem_rhs": rhs_b,
-                        "tile_idx": t,
-                        "tile_elems": tile_elems,
-                        "slot_idx": 0,
-                    },
-                )
-            )
+        for cspec in spec.compute_ops:
+            attrs: dict[str, Any] = {
+                "vmem_dst": cspec.dst_buf,
+                **cspec.operands,
+                "tile_idx": t,
+                "tile_elems": tile_elems,
+                "slot_idx": 0,
+            }
+            tiled_ops.append(NPUOp(cspec.opcode, attrs))
         out_hbm, out_buf = spec.store_spec
         tiled_ops.append(
             NPUOp(
@@ -238,25 +257,55 @@ def _pass_sram_tiling(mod: NPUModule, spec: _ElementwiseKernelSpec) -> NPUModule
     return mod
 
 
-def _pass_static_sram_alloc(mod: NPUModule) -> NPUModule:
-    """Pass 3: Statically allocate non-overlapping ping-pong VMEM scratchpad addresses.
+def _pass_static_sram_alloc(mod: NPUModule, *, reuse_intermediate_buffers: bool = True) -> NPUModule:
+    """Pass 3: Statically allocate 64B-aligned ping-pong VMEM offsets with liveness buffer reuse.
 
-    When `num_subtiles >= 2`, allocates 2 ping-pong slots (`_s0`, `_s1`) per tensor
-    so `DMA_LD`, `VPU`, and `DMA_ST` operate on disjoint SRAM buffers simultaneously
-    with zero data hazards.
+    - DMA input/output buffers get 2 ping-pong slots (`_s0`, `_s1`) when `num_subtiles >= 2`
+      so `DMA_LD`, `VPU`, and `DMA_ST` run concurrently on disjoint SRAM banks.
+    - Pure intermediate VPU buffers (never touched by DMA) are only live during the VPU stage
+      of a single bundle; with `reuse_intermediate_buffers=True`, single-use intermediate chains
+      alias the tile's output slot in-place (saving 2x per intermediate tensor with zero hazards!).
     """
     double_buf = mod.num_subtiles >= 2
     n_slots = 2 if double_buf else 1
     tile_elems = mod.block_size // mod.num_subtiles
 
+    dma_in_bufs = {op.attrs["vmem_dst"] for op in mod.ops if op.opcode == "npu.dma_load"}
+    dma_out_bufs = {op.attrs["vmem_src"] for op in mod.ops if op.opcode == "npu.dma_store"}
+    primary_out = next(iter(dma_out_bufs))
+
+    # Identify pure intermediate VPU buffers
     base_names = [s.name for s in mod.vmem_slots]
+    intermediate_bufs = [b for b in base_names if b not in dma_in_bufs and b not in dma_out_bufs]
+
+    # Liveness reuse: if an intermediate buffer is produced and consumed sequentially within
+    # the VPU chain before writing `primary_out`, alias it in-place onto `primary_out`!
+    alias_map: dict[str, str] = {}
+    if reuse_intermediate_buffers and intermediate_bufs:
+        # Check whether each intermediate buffer is only read by the immediately following VPU op
+        # (safe for in-place execution in the same tile's output slot).
+        tile0_vpu = [op for op in mod.ops if op.unit == "VPU" and op.attrs["tile_idx"] == 0]
+        for ibuf in intermediate_bufs:
+            writers = [i for i, op in enumerate(tile0_vpu) if op.attrs.get("vmem_dst") == ibuf]
+            readers = [
+                i
+                for i, op in enumerate(tile0_vpu)
+                if any(op.attrs.get(k) == ibuf for k in ("vmem_lhs", "vmem_rhs", "vmem_a", "vmem_b", "vmem_c"))
+            ]
+            if len(writers) == 1 and readers and max(readers) == writers[0] + 1:
+                alias_map[ibuf] = primary_out
+
+    allocated_bases = [b for b in base_names if b not in alias_map]
+
     new_slots: list[VMEMSlot] = []
     cursor = 0
-    align = 64  # 64-byte SRAM bank / DMA alignment
+    align = 64
 
-    for base in base_names:
-        for slot_idx in range(n_slots):
-            slot_name = f"{base}_s{slot_idx}" if double_buf else base
+    for base in allocated_bases:
+        # Pure unaliased intermediates only need 1 slot (only 1 tile executes in VPU per bundle)
+        slots_for_buf = 1 if (reuse_intermediate_buffers and base in intermediate_bufs) else n_slots
+        for slot_idx in range(slots_for_buf):
+            slot_name = f"{base}_s{slot_idx}" if slots_for_buf > 1 else base
             aligned_off = ((cursor + align - 1) // align) * align
             slot = VMEMSlot(name=slot_name, num_elems=tile_elems, elem_bytes=4, offset_bytes=aligned_off)
             new_slots.append(slot)
@@ -268,15 +317,22 @@ def _pass_static_sram_alloc(mod: NPUModule) -> NPUModule:
             f"but target '{mod.target.name}' has only {mod.target.vmem_size_bytes} bytes VMEM"
         )
 
-    # Rewrite op buffer references to ping-pong slot names (`tile_idx % n_slots`)
+    slot_names_set = {s.name for s in new_slots}
+
+    def map_buf(name: str, slot_idx: int) -> str:
+        resolved = alias_map.get(name, name)
+        cand = f"{resolved}_s{slot_idx}" if double_buf else resolved
+        if cand in slot_names_set:
+            return cand
+        return resolved
+
     for op in mod.ops:
         t = int(op.attrs["tile_idx"])
         slot_idx = t % n_slots
         op.attrs["slot_idx"] = slot_idx
-        if double_buf:
-            for key in ("vmem_dst", "vmem_src", "vmem_lhs", "vmem_rhs"):
-                if key in op.attrs:
-                    op.attrs[key] = f"{op.attrs[key]}_s{slot_idx}"
+        for key in ("vmem_dst", "vmem_src", "vmem_lhs", "vmem_rhs", "vmem_a", "vmem_b", "vmem_c"):
+            if key in op.attrs:
+                op.attrs[key] = map_buf(op.attrs[key], slot_idx)
 
     mod.vmem_slots = new_slots
     mod.total_vmem_bytes = cursor
@@ -284,17 +340,43 @@ def _pass_static_sram_alloc(mod: NPUModule) -> NPUModule:
     return mod
 
 
+def verify_vliw_hazards(mod: NPUModule) -> None:
+    """Static VLIW verifier: ensure no two concurrent units access overlapping VMEM byte ranges."""
+    slots = mod.slot_map()
+
+    def byte_range(slot_name: str) -> tuple[int, int]:
+        s = slots[slot_name]
+        return (s.offset_bytes, s.offset_bytes + s.size_bytes)
+
+    def overlaps(r1: tuple[int, int], r2: tuple[int, int]) -> bool:
+        return r1[0] < r2[1] and r2[0] < r1[1]
+
+    for b in mod.vliw_bundles:
+        ld_ranges = [byte_range(op.attrs["vmem_dst"]) for op in b.dma_loads]
+        st_ranges = [byte_range(op.attrs["vmem_src"]) for op in b.dma_stores]
+        vpu_ranges: list[tuple[int, int]] = []
+        for op in b.vpu_ops:
+            for k in ("vmem_dst", "vmem_lhs", "vmem_rhs", "vmem_a", "vmem_b", "vmem_c"):
+                if k in op.attrs:
+                    vpu_ranges.append(byte_range(op.attrs[k]))
+
+        # Check all cross-unit pairs: DMA_LD vs VPU, DMA_LD vs DMA_ST, VPU vs DMA_ST
+        for a_name, a_list, b_name, b_list in (
+            ("DMA_LD", ld_ranges, "VPU", vpu_ranges),
+            ("DMA_LD", ld_ranges, "DMA_ST", st_ranges),
+            ("VPU", vpu_ranges, "DMA_ST", st_ranges),
+        ):
+            for r1 in a_list:
+                for r2 in b_list:
+                    if overlaps(r1, r2):
+                        raise RuntimeError(
+                            f"VLIW VMEM hazard in Bundle #{b.step_idx}: "
+                            f"{a_name} {r1} overlaps {b_name} {r2}"
+                        )
+
+
 def _pass_dma_double_buffer_vliw(mod: NPUModule) -> NPUModule:
-    """Pass 4: 3-stage software pipelining into static VLIW bundles.
-
-    Stage 0 (DMA_LD): load sub-tile `k`   into slot `k % 2`
-    Stage 1 (VPU)   : compute  `k - 1`    on slot   `(k - 1) % 2`
-    Stage 2 (DMA_ST): store    `k - 2`    from slot `(k - 2) % 2`
-
-    Because `k % 2 != (k - 1) % 2`, `DMA_LD` writes inputs for tile `k` into slot A
-    while `VPU` reads inputs & writes outputs for tile `k-1` in slot B and `DMA_ST`
-    drains outputs for tile `k-2` from slot A -> zero hazards!
-    """
+    """Pass 4: 3-stage software pipelining into static VLIW bundles + static hazard check."""
     n_tiles = mod.num_subtiles
 
     loads_by_tile: dict[int, list[NPUOp]] = {t: [] for t in range(n_tiles)}
@@ -339,12 +421,15 @@ def _pass_dma_double_buffer_vliw(mod: NPUModule) -> NPUModule:
             )
 
     mod.vliw_bundles = bundles
+    verify_vliw_hazards(mod)
     return mod
 
 
 def run_npu_pipeline(
     ttir: Module,
     target: NPUTargetConfig | None = None,
+    *,
+    reuse_intermediate_buffers: bool = True,
 ) -> tuple[NPUModule, list[PassSnapshot]]:
     """Run all Layer 3 NPU passes starting directly from hardware-agnostic TTIR."""
     cfg = target or NPUTargetConfig()
@@ -356,7 +441,7 @@ def run_npu_pipeline(
     mod = _pass_sram_tiling(mod, spec)
     trace.append(PassSnapshot("npu.sram_tiling", mod.dump()))
 
-    mod = _pass_static_sram_alloc(mod)
+    mod = _pass_static_sram_alloc(mod, reuse_intermediate_buffers=reuse_intermediate_buffers)
     trace.append(PassSnapshot("npu.static_sram_alloc", mod.dump()))
 
     mod = _pass_dma_double_buffer_vliw(mod)

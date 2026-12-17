@@ -139,6 +139,13 @@ class CoalescePass(Pass):
             d0 = self._infer_offset_contiguity_alignment(op.operands[0])
             d1 = self._infer_offset_contiguity_alignment(op.operands[1])
             return d0 * d1
+        if op.opcode == "arith.shli":
+            # e.g., strength-reduced pid << 10 -> divisible by 1024
+            base_div = self._infer_offset_contiguity_alignment(op.operands[0])
+            sh_op = op.operands[1].defining_op
+            if sh_op is not None and sh_op.opcode == "arith.constant":
+                return base_div * (1 << int(sh_op.attrs["value"]))
+            return base_div
         return 1
 
     def _infer_mask_divisibility(self, mask_val: Value) -> int:
@@ -233,10 +240,13 @@ class RemoveLayoutConversionsPass(Pass):
             "arith.addi",
             "arith.subi",
             "arith.muli",
+            "arith.shli",
             "arith.addf",
             "arith.subf",
             "arith.mulf",
             "arith.divf",
+            "arith.maximumf",
+            "arith.fma",
             "arith.cmpi",
             "tt.make_range",
             "tt.splat",

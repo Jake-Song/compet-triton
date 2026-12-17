@@ -107,9 +107,23 @@ class Op:
             lhs, rhs = self.operands
             return f"{prefix}arith.cmpi {pred}, {lhs.name}, {rhs.name} : {fmt_ty(lhs.ty)}"
 
-        if op in ("arith.addi", "arith.subi", "arith.muli", "arith.addf", "arith.subf", "arith.mulf", "arith.divf"):
+        if op in (
+            "arith.addi",
+            "arith.subi",
+            "arith.muli",
+            "arith.shli",
+            "arith.addf",
+            "arith.subf",
+            "arith.mulf",
+            "arith.divf",
+            "arith.maximumf",
+        ):
             lhs, rhs = self.operands
             return f"{prefix}{op} {lhs.name}, {rhs.name} : {fmt_ty(lhs.ty)}"
+
+        if op == "arith.fma":
+            a, b, c = self.operands
+            return f"{prefix}arith.fma {a.name}, {b.name}, {c.name} : {fmt_ty(a.ty)}"
 
         if op == "tt.return":
             return "tt.return"

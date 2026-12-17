@@ -1,7 +1,9 @@
 # MiniTriton
 
-Triton 컴파일러의 동작 원리를 처음부터 직접 구현하며 이해하기 위한 학습용 GPU 컴파일러입니다.  
-Triton 런타임에 의존하지 않고 **Python AST → TTIR → TTGIR → LLIR → PTX → CUBIN → SASS → GPU 실행**까지 레이어별로 분리해 구현했습니다.
+Triton 컴파일러의 동작 원리를 처음부터 직접 구현하며 이해하기 위한 학습용 GPU/NPU 컴파일러입니다.  
+Triton 런타임에 의존하지 않고 **Python AST → TTIR → (GPU: TTGIR → LLIR → PTX → CUBIN → SASS / NPU: NPU-IR → VLIW → Simulator)**까지 레이어별로 분리해 구현했습니다.
+
+> 개념 정리 및 실습 가이드는 [docs/MINITRITON_STUDY_GUIDE.md](docs/MINITRITON_STUDY_GUIDE.md)를 참고하세요.
 
 ---
 
@@ -56,12 +58,20 @@ PYTHONPATH=. .venv/bin/python examples/vector_add.py
 PYTHONPATH=. .venv/bin/python examples/vector_add_gpu_vs_npu.py
 ```
 
-### 3. 테스트 실행
+### 3. MLIR 기본 최적화 + 커널 융합 + VMEM 재사용 데모
 
-GPU 백엔드(128-bit/64-bit/스칼라/마스킹)와 NPU 백엔드(SRAM 타일링, VMEM 오버플로 검사, DMA 더블버퍼링 사이클 단축, GPU/NPU 동등성) 테스트를 모두 실행합니다.
+Constant Folding, Strength Reduction(`* 1024 → << 10`), Scalar Pointer Hoisting, FMA 패턴 융합(`FFMA`/`VPU.VFMA`), Producer-Consumer 커널 융합(`affine + relu`), NPU VMEM 수명 기반 버퍼 재사용의 전후 변화를 확인합니다.
 
 ```bash
-.venv/bin/pytest tests/test_minitriton_vector_add.py tests/test_minitriton_npu.py
+PYTHONPATH=. .venv/bin/python examples/mlir_optimizations_demo.py
+```
+
+### 4. 테스트 실행 (LLVM FileCheck + GPU + NPU)
+
+GPU 백엔드, NPU 백엔드, 그리고 **MLIR FileCheck IR 단위 테스트**를 포함한 전체 테스트를 실행합니다.
+
+```bash
+.venv/bin/pytest tests/test_minitriton_vector_add.py tests/test_minitriton_npu.py tests/test_minitriton_mlir_opts.py
 ```
 
 ---
@@ -151,9 +161,12 @@ minitriton/
 │   └── ast_to_ttir.py          # Layer 1: Python AST -> Raw TTIR
 ├── passes/
 │   ├── pass_manager.py         # MLIR 스타일 Pass / PassManager (패스별 스냅샷 기록)
-│   ├── ttir.py                 # Layer 2: Canonicalize, CSE, DCE
+│   ├── ttir.py                 # Layer 2: Canonicalize/StrengthReduce, HoistScalarAddPtr, FMAFusion, Commutative CSE, DCE
+│   ├── fusion.py               # Producer-Consumer 커널 융합 (중간 HBM 제거)
 │   ├── ttgir.py                # Layer 3: ConvertToTTGIR, Coalesce, RemoveLayoutConversions
 │   └── ttgir_to_llir.py        # Layer 4: TTGIR -> LLIR 로워링
+├── testing/
+│   └── filecheck.py            # MLIR FileCheck IR 단위 테스트 러너
 ├── backend/
 │   ├── llir_to_ptx.py          # Layer 5 (GPU): LLIR -> NVPTX
 │   ├── ptx_to_cubin.py         # Layer 6 (GPU): PTX -> CUBIN (ptxas)
@@ -169,9 +182,11 @@ minitriton/
 
 examples/
 ├── vector_add.py               # GPU 전체 레이어 출력 + 실행 스크립트
-└── vector_add_gpu_vs_npu.py    # 동일 커널의 GPU vs NPU 분기 비교 스크립트
+├── vector_add_gpu_vs_npu.py    # 동일 커널의 GPU vs NPU 분기 비교 스크립트
+└── mlir_optimizations_demo.py  # MLIR 최적화(FMA/호이스팅/커널 융합/VMEM 재사용) 데모
 
 tests/
 ├── test_minitriton_vector_add.py
-└── test_minitriton_npu.py
+├── test_minitriton_npu.py
+└── test_minitriton_mlir_opts.py
 ```

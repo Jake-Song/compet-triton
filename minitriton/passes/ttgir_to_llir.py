@@ -230,16 +230,28 @@ def lower_ttgir_to_llir(module: Module) -> LLFunction:
                     chunk_ptrs=new_chunk_ptrs,
                 )
 
-        elif opc in ("arith.addi", "arith.subi", "arith.muli", "arith.addf", "arith.subf", "arith.mulf", "arith.divf"):
+        elif opc in (
+            "arith.addi",
+            "arith.subi",
+            "arith.muli",
+            "arith.shli",
+            "arith.addf",
+            "arith.subf",
+            "arith.mulf",
+            "arith.divf",
+            "arith.maximumf",
+        ):
             assert op.result is not None
             ll_op = {
                 "arith.addi": "add",
                 "arith.subi": "sub",
                 "arith.muli": "mul",
+                "arith.shli": "shl",
                 "arith.addf": "fadd",
                 "arith.subf": "fsub",
                 "arith.mulf": "fmul",
                 "arith.divf": "fdiv",
+                "arith.maximumf": "fmax",
             }[opc]
             lhs = vmap[id(op.operands[0])]
             rhs = vmap[id(op.operands[1])]
@@ -262,6 +274,37 @@ def lower_ttgir_to_llir(module: Module) -> LLFunction:
             else:
                 assert isinstance(lhs, LLValue) and isinstance(rhs, LLValue)
                 res = llfn.emit(ll_op, [lhs, rhs], _scalar_to_llvm_ty(op.result.ty), hint="s")
+                assert res is not None
+                vmap[id(op.result)] = res
+
+        elif opc == "arith.fma":
+            assert op.result is not None
+            a = vmap[id(op.operands[0])]
+            b = vmap[id(op.operands[1])]
+            c = vmap[id(op.operands[2])]
+            if isinstance(op.result.ty, TensorType):
+                assert (
+                    isinstance(a, _TensorLowering)
+                    and isinstance(b, _TensorLowering)
+                    and isinstance(c, _TensorLowering)
+                )
+                elem_ll_ty = _scalar_to_llvm_ty(op.result.ty.elem_type)
+                out_chunks = []
+                for a_lanes, b_lanes, c_lanes in zip(a.chunks, b.chunks, c.chunks):
+                    out_lanes = []
+                    for av, bv, cv in zip(a_lanes, b_lanes, c_lanes):
+                        res = llfn.emit("fma", [av, bv, cv], elem_ll_ty, hint="fma")
+                        assert res is not None
+                        out_lanes.append(res)
+                    out_chunks.append(out_lanes)
+                vmap[id(op.result)] = _TensorLowering(
+                    layout=a.layout,
+                    block_size=a.block_size,
+                    chunks=out_chunks,
+                )
+            else:
+                assert isinstance(a, LLValue) and isinstance(b, LLValue) and isinstance(c, LLValue)
+                res = llfn.emit("fma", [a, b, c], _scalar_to_llvm_ty(op.result.ty), hint="fma")
                 assert res is not None
                 vmap[id(op.result)] = res
 

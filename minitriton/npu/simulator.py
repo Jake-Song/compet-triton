@@ -121,18 +121,26 @@ class NPURuntime:
                 # 1. Execute VPU ops on current slot
                 for vop in bundle["vpu_ops"]:
                     n = int(vop["tile_elems"])
-                    lhs = vmem_view(int(vop["lhs_offset"]), n).copy()
-                    rhs = vmem_view(int(vop["rhs_offset"]), n).copy()
                     dst = vmem_view(int(vop["dst_offset"]), n)
                     opc = vop["opcode"]
-                    if opc == "npu.vpu_add":
-                        dst[:] = lhs + rhs
+
+                    def read_arg(role: str) -> np.ndarray:
+                        if f"imm_{role}" in vop:
+                            return np.full(n, float(vop[f"imm_{role}"]), dtype=np.float32)
+                        return vmem_view(int(vop[f"{role}_offset"]), n).copy()
+
+                    if opc == "npu.vpu_fma":
+                        dst[:] = read_arg("a") * read_arg("b") + read_arg("c")
+                    elif opc == "npu.vpu_add":
+                        dst[:] = read_arg("lhs") + read_arg("rhs")
                     elif opc == "npu.vpu_sub":
-                        dst[:] = lhs - rhs
+                        dst[:] = read_arg("lhs") - read_arg("rhs")
                     elif opc == "npu.vpu_mul":
-                        dst[:] = lhs * rhs
+                        dst[:] = read_arg("lhs") * read_arg("rhs")
                     elif opc == "npu.vpu_div":
-                        dst[:] = lhs / rhs
+                        dst[:] = read_arg("lhs") / read_arg("rhs")
+                    elif opc == "npu.vpu_max":
+                        dst[:] = np.maximum(read_arg("lhs"), read_arg("rhs"))
                     else:
                         raise NotImplementedError(f"Unsupported VPU op: {opc}")
                     n_vec_insts = math.ceil(n / vpu_width)

@@ -55,12 +55,48 @@ class CompiledNPUKernel:
         return stats
 
 
+def compile_npu_ttir_module(
+    ttir_mod: Any,
+    *,
+    npu_config: NPUTargetConfig | None = None,
+    reuse_intermediate_buffers: bool = True,
+) -> CompiledNPUKernel:
+    """Compile an already-optimized TTIR Module (e.g., after Kernel Fusion) directly to NPU."""
+    cfg = npu_config or NPUTargetConfig()
+    ttir_str = ttir_mod.dump()
+    npu_mod, npu_trace = run_npu_pipeline(
+        ttir_mod,
+        target=cfg,
+        reuse_intermediate_buffers=reuse_intermediate_buffers,
+    )
+    art = emit_npu_assembly_and_binary(npu_mod)
+    return CompiledNPUKernel(
+        name=ttir_mod.function.name,
+        target=cfg,
+        runtime_param_names=[p.name.lstrip("%") for p in ttir_mod.function.params],
+        constexprs={},
+        python_source="",
+        python_ast="",
+        raw_ttir=ttir_str,
+        ttir=ttir_str,
+        ttir_pass_trace=[],
+        npuir=npu_mod.dump(),
+        npu_pass_trace=npu_trace,
+        npuasm=art.npuasm,
+        binary=art.binary,
+        total_vmem_bytes=art.total_vmem_bytes,
+        num_bundles=art.num_bundles,
+        double_buffered=npu_mod.double_buffered,
+    )
+
+
 def compile_npu_kernel(
     fn: Callable[..., Any],
     runtime_params: list[ParamSpec],
     constexprs: dict[str, Any],
     *,
     npu_config: NPUTargetConfig | None = None,
+    reuse_intermediate_buffers: bool = True,
 ) -> CompiledNPUKernel:
     """Compile a `@mt.jit` kernel to the NPU target (sharing Layers 0-2 with GPU, diverging after TTIR)."""
     cfg = npu_config or NPUTargetConfig()
@@ -74,7 +110,11 @@ def compile_npu_kernel(
     ttir_str = ttir_mod.dump()
 
     # Layer 3 (NPU): TTIR -> NPU-IR (SRAM Tiling -> Static VMEM Alloc -> DMA Double-Buffer VLIW)
-    npu_mod, npu_trace = run_npu_pipeline(ttir_mod, target=cfg)
+    npu_mod, npu_trace = run_npu_pipeline(
+        ttir_mod,
+        target=cfg,
+        reuse_intermediate_buffers=reuse_intermediate_buffers,
+    )
     npuir_str = npu_mod.dump()
 
     # Layer 4 & 5 (NPU): VLIW Schedule -> `.npuasm` Assembly + Binary (`bytes`)
