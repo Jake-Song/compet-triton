@@ -82,6 +82,35 @@ GPU 백엔드, NPU 백엔드, MLIR 최적화, 2D MatMul(타일링/스위즐/멀�
 .venv/bin/pytest tests/test_minitriton_vector_add.py tests/test_minitriton_npu.py tests/test_minitriton_mlir_opts.py tests/test_minitriton_matmul_opts.py
 ```
 
+### 6. Pallas로 NPU 최적화 재현하기
+
+[Pallas 커널](examples/pallas_npu.py)은 MiniTriton 패스를 호출하지 않고 같은 연산과 스케줄을 직접 표현합니다.
+기존 패스에서 MLIR이 제공하는 변환과 NPU별로 구현할 기능은 [NPU용 MLIR 최적화의 구현 범위](docs/NPU_MLIR.md)에 정리했습니다.
+CPU에서도 [TPU 해석 모드](https://docs.jax.dev/en/latest/pallas/tpu/pipelining.html)로 DMA와 세마포어 동작을 확인할 수 있습니다.
+아래 비교에는 CUDA 드라이버가 필요 없습니다.
+
+```bash
+uv sync --locked --extra dev --extra pallas
+.venv/bin/python -m examples.pallas_npu_demo
+.venv/bin/python -m pytest tests/test_minitriton_pallas.py
+```
+
+| MiniTriton 최적화 | Pallas에서 표현한 방식 |
+|---|---|
+| 2D 타일링 | 프로그램 하나가 `BlockSpec`으로 출력 타일 하나를 맡고 K축을 순회 |
+| XOR 스위즐 | DMA 이후 VMEM 슬롯의 열을 `col ^ (row % min(16, width))`로 재배열하고 dot 전에 복원 |
+| 멀티버퍼와 DMA | A/B별 VMEM 링과 슬롯별 DMA 세마포어를 할당. S−1개를 미리 읽고, 각 단계에서 다음 복사를 시작한 뒤 현재 복사를 대기 |
+| 벡터 덧셈 | 입력과 출력 DMA에 별도 핑퐁 버퍼를 사용하고 슬롯 재사용 전에 이전 쓰기 완료를 확인 |
+| affine + ReLU 융합 | 한 커널에서 출력 VMEM을 중간값에 재사용. FP32 256원소 × 2슬롯 기준 2,048바이트 절약 |
+
+기본 데모는 MiniTriton 시뮬레이터와 수치 결과를 비교합니다. VMEM 바이트와 사이클은 가상 NPU 모델 값입니다.
+타일 경계에서는 입력을 0으로 패딩하므로 원본의 부분 DMA와 전송량이 다를 수 있습니다.
+XOR은 가상 NPU의 주소 변환을 소프트웨어로 재현합니다. TPU에서의 뱅크 충돌 감소나 FMA 명령 선택을 보장하지 않습니다.
+
+TPU가 연결된 JAX 환경에서는 `python -m examples.pallas_tpu_benchmark`로 네이티브 실행을 비교합니다.
+이때는 FP32 1024² 행렬, 128×128×128 타일, 1 MiB 논리 VMEM 예산을 사용합니다.
+컴파일과 전송을 제외하고 3회 예열 후 20회 동기화한 호출의 중앙값과 p90을 출력합니다.
+
 ---
 
 ## Python 코드에서 직접 사용하기

@@ -9,6 +9,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+pallas = ["jax==0.10.2"]
 dev = [
     "pytest>=8.0.0",
 ]

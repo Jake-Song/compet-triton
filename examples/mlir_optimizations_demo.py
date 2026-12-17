@@ -54,11 +54,8 @@ def banner(title: str) -> None:
     print("=" * 78)
 
 
-def main() -> None:
-    n = 4096
-    block_size = 1024
-    grid = (n // block_size,)
-
+def build_affine_relu_ttir(block_size: int):
+    """Build both raw modules and their fused form without initializing CUDA."""
     p_specs = [
         ParamSpec("x_ptr", PointerType(F32), 16),
         ParamSpec("w_ptr", PointerType(F32), 16),
@@ -75,18 +72,26 @@ def main() -> None:
     prod_raw = parse_python_to_raw_ttir(affine_kernel.fn, p_specs, {"BLOCK_SIZE": block_size}).raw_ttir_module
     cons_raw = parse_python_to_raw_ttir(relu_kernel.fn, c_specs, {"BLOCK_SIZE": block_size}).raw_ttir_module
 
-    banner("1. BEFORE FUSION: Raw TTIR of Producer (`affine_kernel`)")
-    print(prod_raw.dump())
-
-    banner("2. BEFORE FUSION: Raw TTIR of Consumer (`relu_kernel`)")
-    print(cons_raw.dump())
-
-    fused_ttir, pm = fuse_ttir_kernels(
+    fused_ttir, _ = fuse_ttir_kernels(
         prod_raw,
         cons_raw,
         intermediate_param="tmp_ptr",
         fused_name="fused_affine_relu",
     )
+    return prod_raw, cons_raw, fused_ttir
+
+
+def main() -> None:
+    n = 4096
+    block_size = 1024
+    grid = (n // block_size,)
+    prod_raw, cons_raw, fused_ttir = build_affine_relu_ttir(block_size)
+
+    banner("1. BEFORE FUSION: Raw TTIR of Producer (`affine_kernel`)")
+    print(prod_raw.dump())
+
+    banner("2. BEFORE FUSION: Raw TTIR of Consumer (`relu_kernel`)")
+    print(cons_raw.dump())
 
     banner("3. AFTER MLIR KERNEL FUSION + PASSES (Canonicalize -> HoistAddPtr -> FMAFusion -> CSE -> DCE)")
     print(fused_ttir.dump())
