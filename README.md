@@ -1,0 +1,177 @@
+# MiniTriton
+
+Triton 컴파일러의 동작 원리를 처음부터 직접 구현하며 이해하기 위한 학습용 GPU 컴파일러입니다.  
+Triton 런타임에 의존하지 않고 **Python AST → TTIR → TTGIR → LLIR → PTX → CUBIN → SASS → GPU 실행**까지 레이어별로 분리해 구현했습니다.
+
+---
+
+## 컴파일 파이프라인 (Layers — GPU vs NPU 분기)
+
+```text
+Layer 0: Python DSL & AST     (minitriton/language.py, minitriton/compiler.py)
+   ▼
+Layer 1: AST -> Raw TTIR      (minitriton/frontend/ast_to_ttir.py)
+   ▼
+Layer 2: TTIR 최적화 패스      (minitriton/passes/ttir.py: Canonicalize -> CSE -> DCE)
+   │
+   ├────────────────────────── target="cuda" (GPU: SIMT/Warp) ──────────────────────────┐
+   │  Layer 3: TTIR -> TTGIR  (ConvertToTTGIR -> Coalesce -> RemoveLayoutConversions)   │
+   │  Layer 4: TTGIR -> LLIR  (minitriton/passes/ttgir_to_llir.py)                      │
+   │  Layer 5: LLIR -> PTX    (minitriton/backend/llir_to_ptx.py)                       │
+   │  Layer 6: PTX -> CUBIN   (minitriton/backend/ptx_to_cubin.py, ptxas)               │
+   │  Layer 7: CUBIN -> SASS  (minitriton/backend/cubin_to_sass.py, nvdisasm)           │
+   │  Layer 8: CUDA Driver    (minitriton/runtime/cuda_driver.py, libcuda.so.1)         │
+   │                                                                                    │
+   └────────────────────────── target="npu" (NPU: SRAM/DMA/VLIW) ───────────────────────┘
+      Layer 3: TTIR -> NPU-IR (lower_to_npuir -> sram_tiling -> static_sram_alloc -> dma_double_buffer_vliw)
+      Layer 4/5: VLIW -> .npuasm + Binary (`minitriton/npu/codegen.py`)
+      Layer 6: NPU Simulator  (HBM + VMEM SRAM + DMA + VPU 사이클 모델, `minitriton/npu/simulator.py`)
+```
+
+---
+
+## 사전 요구사항
+
+- 프로젝트 가상환경(`.venv`, Python 3.11 + CUDA 지원 PyTorch)
+- NVIDIA GPU 및 CUDA 드라이버 (`libcuda.so.1`)
+- NVIDIA 바이너리 도구 (`ptxas`, `nvdisasm` 또는 `cuobjdump`)
+
+---
+
+## 실행 방법
+
+### 1. Vector Add 전체 레이어 출력 및 GPU 검증
+
+Python AST부터 TTIR, TTGIR 패스별 변화, LLIR, PTX, CUBIN 리소스 통계, SASS 디스어셈블리, 그리고 실제 GPU 연산 결과 검증까지 한 번에 실행합니다.
+
+```bash
+PYTHONPATH=. .venv/bin/python examples/vector_add.py
+```
+
+### 2. GPU vs NPU 타깃 비교 실행 (같은 커널 → TTGIR/SASS vs NPU-IR/VLIW)
+
+동일한 `@mt.jit` 커널이 `TTIR` 이후 어떻게 **GPU(Warp/Coalesce/SASS)**와 **NPU(SRAM 타일링/정적 VMEM 할당/DMA 더블버퍼링 VLIW)**로 갈라지는지 한 번에 비교 실행합니다.
+
+```bash
+PYTHONPATH=. .venv/bin/python examples/vector_add_gpu_vs_npu.py
+```
+
+### 3. 테스트 실행
+
+GPU 백엔드(128-bit/64-bit/스칼라/마스킹)와 NPU 백엔드(SRAM 타일링, VMEM 오버플로 검사, DMA 더블버퍼링 사이클 단축, GPU/NPU 동등성) 테스트를 모두 실행합니다.
+
+```bash
+.venv/bin/pytest tests/test_minitriton_vector_add.py tests/test_minitriton_npu.py
+```
+
+---
+
+## Python 코드에서 직접 사용하기
+
+```python
+import torch
+import minitriton as mt
+import minitriton.language as tl
+
+
+@mt.jit
+def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    tl.store(output_ptr + offsets, x + y, mask=mask)
+
+
+n = 98432
+x = torch.rand(n, device="cuda", dtype=torch.float32)
+y = torch.rand(n, device="cuda", dtype=torch.float32)
+out = torch.empty_like(x)
+
+grid = ((n + 1023) // 1024,)
+compiled = add_kernel[grid](x, y, out, n, BLOCK_SIZE=1024, num_warps=4, arch="sm_75")
+
+# 각 레이어 중간 산출물 확인
+print(compiled.raw_ttir)   # Layer 1: Raw TTIR
+print(compiled.ttir)       # Layer 2: Optimized TTIR
+print(compiled.ttgir)      # Layer 3: TTGIR (#ttg.blocked 레이아웃 적용)
+print(compiled.llir)       # Layer 4: Thread-level LLVM/NVVM IR
+print(compiled.ptx)        # Layer 5: NVPTX
+print(compiled.sass)       # Layer 7: Disassembled SASS
+
+# TTGIR 패스별 변화 추적 (ConvertToTTGIR -> Coalesce -> RemoveLayoutConversions)
+for snap in compiled.ttgir_pass_trace:
+    print(f"=== {snap.pass_name} ===")
+    print(snap.ir_text)
+```
+
+> GPU를 실행하지 않고 컴파일 산출물만 확인하려면 `add_kernel.compile(x, y, out, n, BLOCK_SIZE=1024, num_warps=4, arch="sm_75")`를 호출하면 됩니다.
+
+### NPU 타깃 실행 및 하드웨어 설정 변경
+
+동일한 커널에 `target="npu"`만 넘기면 GPU 대신 NPU 파이프라인으로 컴파일·시뮬레이션됩니다. (NumPy 배열만으로도 실행 가능)
+
+```python
+import numpy as np
+from minitriton import NPUTargetConfig
+
+x_np = np.random.randn(4096).astype(np.float32)
+y_np = np.random.randn(4096).astype(np.float32)
+out_np = np.empty_like(x_np)
+
+cfg = NPUTargetConfig(vmem_size_bytes=32 * 1024, tile_elems=256, vpu_width=128)
+npu_compiled = add_kernel[(4,)](x_np, y_np, out_np, 4096, BLOCK_SIZE=1024, target="npu", npu_config=cfg)
+
+print(npu_compiled.npuasm)          # 정적 VMEM 주소 + VLIW 번들 어셈블리
+print(npu_compiled.last_sim_stats)  # VLIW 사이클 vs 비파이프라인 사이클 통계
+```
+
+### GPU 아키텍처 변경
+
+기본 타깃은 `arch="sm_75"`입니다. 다른 GPU에서 실행할 때는 커널 호출 시 `arch` 인자를 지정하세요.
+
+```python
+add_kernel[grid](x, y, out, n, BLOCK_SIZE=1024, num_warps=4, arch="sm_89")
+```
+
+---
+
+## 디렉터리 구조
+
+```text
+minitriton/
+├── language.py                 # Layer 0: DSL (@jit 커널 내부 심볼)
+├── compiler.py                 # @jit 데코레이터 및 전체 파이프라인 오케스트레이터
+├── ir/
+│   ├── types.py                # ScalarType, PointerType, TensorType, BlockedLayout
+│   ├── ops.py                  # Multi-dialect SSA IR (TTIR / TTGIR) & MLIR 프린터
+│   └── llir.py                 # Thread-level LLVM/NVVM IR
+├── frontend/
+│   └── ast_to_ttir.py          # Layer 1: Python AST -> Raw TTIR
+├── passes/
+│   ├── pass_manager.py         # MLIR 스타일 Pass / PassManager (패스별 스냅샷 기록)
+│   ├── ttir.py                 # Layer 2: Canonicalize, CSE, DCE
+│   ├── ttgir.py                # Layer 3: ConvertToTTGIR, Coalesce, RemoveLayoutConversions
+│   └── ttgir_to_llir.py        # Layer 4: TTGIR -> LLIR 로워링
+├── backend/
+│   ├── llir_to_ptx.py          # Layer 5 (GPU): LLIR -> NVPTX
+│   ├── ptx_to_cubin.py         # Layer 6 (GPU): PTX -> CUBIN (ptxas)
+│   └── cubin_to_sass.py        # Layer 7 (GPU): CUBIN -> SASS (nvdisasm / cuobjdump)
+├── npu/
+│   ├── ir.py                   # NPU-IR (VMEMSlot, NPUOp, VLIWBundle, NPUTargetConfig)
+│   ├── passes.py               # Layer 3 (NPU): lower_to_npuir, sram_tiling, static_sram_alloc, dma_double_buffer_vliw
+│   ├── codegen.py              # Layer 4/5 (NPU): VLIW -> .npuasm & 실행 바이너리
+│   ├── simulator.py            # Layer 6 (NPU): HBM + VMEM SRAM + DMA + VPU 시뮬레이터
+│   └── compiler.py             # NPU 백엔드 오케스트레이터 (`CompiledNPUKernel`)
+└── runtime/
+    └── cuda_driver.py          # Layer 8 (GPU): CUDA Driver API (libcuda.so.1)
+
+examples/
+├── vector_add.py               # GPU 전체 레이어 출력 + 실행 스크립트
+└── vector_add_gpu_vs_npu.py    # 동일 커널의 GPU vs NPU 분기 비교 스크립트
+
+tests/
+├── test_minitriton_vector_add.py
+└── test_minitriton_npu.py
+```

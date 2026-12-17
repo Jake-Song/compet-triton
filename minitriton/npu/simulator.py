@@ -1,0 +1,191 @@
+"""Layer 6 (NPU): Executable functional + cycle-model NPU simulator runtime.
+
+Simulates an explicit TPU/NPU core executing the compiled VLIW binary:
+- Allocates a real `bytearray` representing the on-chip VMEM SRAM scratchpad.
+- Executes `DMA.LD.ASYNC`, `VPU.V*.F32`, and `DMA.ST.ASYNC` at their statically compiled
+  VMEM byte offsets, verifying zero-overlap ping-pong double buffering.
+- Tracks both unpipelined (sequential) and VLIW-pipelined cycle counts so learners can
+  observe how DMA double-buffering hides HBM memory latency without GPU warp switching.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from minitriton.npu.codegen import _BINARY_MAGIC
+
+
+@dataclass(frozen=True)
+class NPUSimStats:
+    blocks_executed: int
+    vliw_cycles: int
+    unpipelined_cycles: int
+    dma_bytes_read: int
+    dma_bytes_written: int
+    vpu_vector_ops: int
+    vmem_used_bytes: int
+    vmem_capacity_bytes: int
+
+    @property
+    def pipeline_speedup(self) -> float:
+        return self.unpipelined_cycles / max(1, self.vliw_cycles)
+
+
+class NPURuntime:
+    """Executes compiled MiniTriton NPU binaries on a simulated HBM + VMEM + DMA + VPU core."""
+
+    @staticmethod
+    def _decode_binary(binary: bytes) -> dict[str, Any]:
+        if not binary.startswith(_BINARY_MAGIC):
+            raise ValueError("Invalid MiniTriton NPU binary header")
+        return json.loads(binary[len(_BINARY_MAGIC) :].decode("utf-8"))
+
+    @staticmethod
+    def _to_host_f32(arg: Any) -> tuple[np.ndarray, Any | None]:
+        """Return a writable host float32 numpy view/copy plus optional original torch tensor."""
+        if hasattr(arg, "detach") and hasattr(arg, "cpu") and hasattr(arg, "numpy"):
+            return arg.detach().cpu().numpy().astype(np.float32, copy=True), arg
+        if isinstance(arg, np.ndarray):
+            return arg, None
+        raise TypeError(f"Unsupported HBM tensor argument: {type(arg)}")
+
+    def execute(
+        self,
+        binary: bytes,
+        grid: tuple[int, int, int],
+        param_names: list[str],
+        runtime_args: list[Any],
+    ) -> NPUSimStats:
+        prog = self._decode_binary(binary)
+        target = prog["target"]
+        block_size = int(prog["block_size"])
+        vmem_cap = int(target["vmem_size_bytes"])
+        vpu_width = int(target["vpu_width"])
+        dma_bw = int(target["dma_bytes_per_cycle"])
+        dma_startup = int(target["dma_startup_cycles"])
+        vpu_lat = int(target["vpu_op_latency"])
+
+        # Bind HBM tensors and scalar args by parameter name
+        arg_map = dict(zip(param_names, runtime_args))
+        hbm: dict[str, np.ndarray] = {}
+        torch_outputs: dict[str, Any] = {}
+        written_params: set[str] = set()
+
+        for b in prog["bundles"]:
+            for st in b["dma_stores"]:
+                written_params.add(st["hbm_param"])
+
+        for pname in prog["hbm_params"]:
+            arr, orig_torch = self._to_host_f32(arg_map[pname])
+            hbm[pname] = arr
+            if orig_torch is not None and pname in written_params:
+                torch_outputs[pname] = orig_torch
+
+        length_param = prog["length_param"]
+        n_elements = int(arg_map[length_param]) if length_param is not None else None
+
+        # Allocate actual on-chip VMEM scratchpad memory (`bytearray`)
+        vmem = bytearray(vmem_cap)
+
+        def vmem_view(offset: int, n: int) -> np.ndarray:
+            end = offset + n * 4
+            if offset < 0 or end > vmem_cap:
+                raise MemoryError(f"VMEM out-of-bounds access: [{offset}, {end}) > {vmem_cap}")
+            return np.frombuffer(vmem, dtype=np.float32, count=n, offset=offset)
+
+        total_vliw_cycles = 0
+        total_seq_cycles = 0
+        dma_bytes_read = 0
+        dma_bytes_written = 0
+        vpu_vector_ops = 0
+
+        num_blocks = int(grid[0]) * int(grid[1]) * int(grid[2])
+
+        for pid in range(num_blocks):
+            block_base = pid * block_size
+
+            for bundle in prog["bundles"]:
+                # Cycle accounting for this VLIW bundle:
+                # DMA_LD, VPU, and DMA_ST execute in parallel inside the same bundle!
+                ld_cycles = 0
+                vpu_cycles = 0
+                st_cycles = 0
+
+                # Snapshot reads/writes within a VLIW bundle (in hardware, all units read
+                # their disjoint ping-pong VMEM slots concurrently before SYNC.BARRIER).
+                # 1. Execute VPU ops on current slot
+                for vop in bundle["vpu_ops"]:
+                    n = int(vop["tile_elems"])
+                    lhs = vmem_view(int(vop["lhs_offset"]), n).copy()
+                    rhs = vmem_view(int(vop["rhs_offset"]), n).copy()
+                    dst = vmem_view(int(vop["dst_offset"]), n)
+                    opc = vop["opcode"]
+                    if opc == "npu.vpu_add":
+                        dst[:] = lhs + rhs
+                    elif opc == "npu.vpu_sub":
+                        dst[:] = lhs - rhs
+                    elif opc == "npu.vpu_mul":
+                        dst[:] = lhs * rhs
+                    elif opc == "npu.vpu_div":
+                        dst[:] = lhs / rhs
+                    else:
+                        raise NotImplementedError(f"Unsupported VPU op: {opc}")
+                    n_vec_insts = math.ceil(n / vpu_width)
+                    vpu_vector_ops += n_vec_insts
+                    vpu_cycles += vpu_lat + n_vec_insts
+
+                # 2. Execute DMA_ST from previous completed slot -> HBM
+                for st in bundle["dma_stores"]:
+                    n = int(st["tile_elems"])
+                    g_start = block_base + int(st["tile_offset"])
+                    out_arr = hbm[st["hbm_param"]]
+                    limit = len(out_arr) if n_elements is None else min(len(out_arr), n_elements)
+                    valid = max(0, min(n, limit - g_start))
+                    if valid > 0:
+                        src = vmem_view(int(st["vmem_offset"]), valid)
+                        out_arr[g_start : g_start + valid] = src
+                        nbytes = valid * 4
+                        dma_bytes_written += nbytes
+                        st_cycles += dma_startup + math.ceil(nbytes / dma_bw)
+
+                # 3. Execute DMA_LD from HBM -> next ping-pong slot
+                for ld in bundle["dma_loads"]:
+                    n = int(ld["tile_elems"])
+                    g_start = block_base + int(ld["tile_offset"])
+                    in_arr = hbm[ld["hbm_param"]]
+                    limit = len(in_arr) if n_elements is None else min(len(in_arr), n_elements)
+                    valid = max(0, min(n, limit - g_start))
+                    dst = vmem_view(int(ld["vmem_offset"]), n)
+                    dst.fill(0.0)
+                    if valid > 0:
+                        dst[:valid] = in_arr[g_start : g_start + valid]
+                        nbytes = valid * 4
+                        dma_bytes_read += nbytes
+                        ld_cycles += dma_startup + math.ceil(nbytes / dma_bw)
+
+                # In VLIW, concurrent units overlap: bundle latency = max(units)
+                total_vliw_cycles += max(ld_cycles, vpu_cycles, st_cycles)
+                # Without VLIW / double-buffering, all three run sequentially
+                total_seq_cycles += ld_cycles + vpu_cycles + st_cycles
+
+        # Copy results back into original PyTorch tensors (CPU or CUDA) if applicable
+        for pname, orig_torch in torch_outputs.items():
+            import torch
+
+            orig_torch.copy_(torch.from_numpy(hbm[pname]).to(device=orig_torch.device, dtype=orig_torch.dtype))
+
+        return NPUSimStats(
+            blocks_executed=num_blocks,
+            vliw_cycles=total_vliw_cycles,
+            unpipelined_cycles=total_seq_cycles,
+            dma_bytes_read=dma_bytes_read,
+            dma_bytes_written=dma_bytes_written,
+            vpu_vector_ops=vpu_vector_ops,
+            vmem_used_bytes=int(prog["total_vmem_bytes"]),
+            vmem_capacity_bytes=vmem_cap,
+        )
