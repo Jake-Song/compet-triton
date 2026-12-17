@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -30,6 +30,15 @@ class NPUMatMulHWConfig:
     dma_startup_cycles: int = 100  # High HBM round-trip latency (hidden by multi-buffering!)
     dma_bytes_per_cycle: int = 64  # HBM burst transfer bandwidth
     bank_conflict_penalty: int = 4 # Extra stall cycles per bank conflict way per K-step
+    vpu_width: int = 128
+
+
+@dataclass(frozen=True)
+class MatMulEpilogue:
+    """Operations on the completed FP32 accumulator before its only HBM store."""
+
+    bias: Literal["none", "column", "matrix"] = "none"
+    activation: Literal["none", "relu", "maxnum"] = "none"
 
 
 @dataclass(frozen=True)
@@ -44,6 +53,7 @@ class NPUMatMulStats:
     vmem_capacity_bytes: int
     num_stages: int
     swizzled: bool
+    epilogue_cycles: int = 0
 
     @property
     def mxu_utilization(self) -> float:
@@ -60,10 +70,11 @@ class CompiledNPUMatMul:
     b_slot_offsets: list[int]
     c_acc_offset: int
     total_vmem_bytes: int
+    epilogue: MatMulEpilogue = MatMulEpilogue()
     last_stats: NPUMatMulStats | None = None
 
-    def run(self, a: Any, b: Any, c: Any) -> NPUMatMulStats:
-        stats = simulate_npu_matmul(self, a, b, c)
+    def run(self, a: Any, b: Any, c: Any, *, bias: Any = None) -> NPUMatMulStats:
+        stats = simulate_npu_matmul(self, a, b, c, bias=bias)
         self.last_stats = stats
         return stats
 
@@ -111,9 +122,16 @@ def compile_npu_matmul(
     swizzle: bool = True,
     num_stages: int = 2,
     hw: NPUMatMulHWConfig | None = None,
+    epilogue: MatMulEpilogue = MatMulEpilogue(),
 ) -> CompiledNPUMatMul:
     """Lower `MatMulIR` (shared with GPU!) into NPU VLIW MXU assembly + static VMEM layout."""
     cfg = hw or NPUMatMulHWConfig()
+    if min(m, n, k, block_m, block_n, block_k, cfg.vpu_width) < 1:
+        raise ValueError("Matrix dimensions, tile sizes and VPU width must be positive")
+    if swizzle and any(c % 16 and c & (c - 1) for c in (block_k, block_n)):
+        raise ValueError("XOR tile widths must be powers of two or multiples of 16")
+    if epilogue.bias not in ("none", "column", "matrix") or epilogue.activation not in ("none", "relu", "maxnum"):
+        raise ValueError("Unsupported matmul epilogue")
     # Reserve space for FP32 C accumulator inside VMEM budget
     c_bytes = block_m * block_n * 4
     ir, trace = run_matmul_mlir_pipeline(
@@ -141,6 +159,12 @@ def compile_npu_matmul(
     for _ in range(num_stages):
         b_offsets.append(cursor)
         cursor += b_bytes
+    # All K loads and MXU reads have completed when the bias DMA starts.
+    # Reuse the dead A/B rings, keeping the accumulator disjoint.
+    bias_bytes = {"none": 0, "column": block_n * 4, "matrix": c_bytes}[epilogue.bias]
+    cursor = max(cursor, bias_bytes)
+    if cursor + c_bytes > cfg.vmem_size_bytes:
+        raise MemoryError("NPU VMEM overflow in matmul epilogue")
     c_offset = cursor
     cursor += c_bytes
 
@@ -194,6 +218,13 @@ def compile_npu_matmul(
         lines.append(f"      [MXU   ] WAIT_DMA(t) ; MXU.MATMUL  %c_acc += %a_s[t%{num_stages}] @ %b_s[t%{num_stages}] ;")
         lines.append("    } ; SYNC.BARRIER")
 
+    if bias_bytes:
+        indices = "pid_n" if epilogue.bias == "column" else "pid_m, pid_n"
+        lines.append(f"  DMA.LD  vmem[0x0000], hbm[bias, {indices}] ; {bias_bytes}B after K loop")
+        lines.append(f"  VPU.VADD.F32 %c_acc, %c_acc, vmem[0x0000] ; {epilogue.bias}")
+    if epilogue.activation != "none":
+        op = "VMAXNUM" if epilogue.activation == "maxnum" else "VMAX"
+        lines.append(f"  VPU.{op}.F32 %c_acc, %c_acc, #0.0")
     lines.append(f"  DMA.ST.2D  hbm[C, pid_m, pid_n], vmem[0x{c_offset:04x}]")
     lines.append("  HALT")
 
@@ -206,6 +237,7 @@ def compile_npu_matmul(
         b_slot_offsets=b_offsets,
         c_acc_offset=c_offset,
         total_vmem_bytes=cursor,
+        epilogue=epilogue,
     )
 
 
@@ -242,7 +274,7 @@ def _read_2d_from_vmem(
     return out
 
 
-def simulate_npu_matmul(compiled: CompiledNPUMatMul, a_in: Any, b_in: Any, c_out: Any) -> NPUMatMulStats:
+def simulate_npu_matmul(compiled: CompiledNPUMatMul, a_in: Any, b_in: Any, c_out: Any, *, bias: Any = None) -> NPUMatMulStats:
     """Execute 2D MatMul through the actual XOR-swizzled VMEM `bytearray` and cycle model."""
     ir = compiled.ir
     hw = compiled.hw
@@ -259,6 +291,13 @@ def simulate_npu_matmul(compiled: CompiledNPUMatMul, a_in: Any, b_in: Any, c_out
     c_arr, c_torch = to_np(c_out)
     m, k = a_arr.shape
     _, n = b_arr.shape
+    ep = compiled.epilogue
+    bias_arr = None if bias is None else to_np(bias)[0]
+    expected = {"none": None, "column": (n,), "matrix": (m, n)}[ep.bias]
+    if (None if bias_arr is None else bias_arr.shape) != expected:
+        raise ValueError(f"Expected bias shape {expected}")
+    vpu_cycles = math.ceil(bm * bn / hw.vpu_width)
+    epilogue_cycles = 0
 
     vmem = bytearray(hw.vmem_size_bytes)
     grid_m = (m + bm - 1) // bm
@@ -344,6 +383,25 @@ def simulate_npu_matmul(compiled: CompiledNPUMatMul, a_in: Any, b_in: Any, c_out
                 total_mxu_cycles += mxu_tile_cycles
                 total_bank_stalls += bank_stall_per_tile
 
+            # The VPU operates directly on the MXU accumulator, once per output tile.
+            extra = 0
+            if bias_arr is not None:
+                shape = (bn,) if ep.bias == "column" else (bm, bn)
+                buf = np.frombuffer(vmem, dtype=np.float32, count=math.prod(shape)).reshape(shape)
+                buf.fill(0)
+                if ep.bias == "column":
+                    buf[: c1 - c0] = bias_arr[c0:c1]
+                else:
+                    buf[: r1 - r0, : c1 - c0] = bias_arr[r0:r1, c0:c1]
+                c_view += buf
+                extra += hw.dma_startup_cycles + math.ceil(buf.nbytes / hw.dma_bytes_per_cycle) + vpu_cycles
+            if ep.activation != "none":
+                maximum = np.fmax if ep.activation == "maxnum" else np.maximum
+                maximum(c_view, 0, out=c_view)
+                extra += vpu_cycles
+            core_clock += extra
+            epilogue_cycles += extra
+
             # Epilogue DMA store of C tile
             c_arr[r0:r1, c0:c1] = c_view[: r1 - r0, : c1 - c0]
             c_store_cycles = hw.dma_startup_cycles + math.ceil((bm * bn * 4) / hw.dma_bytes_per_cycle)
@@ -368,4 +426,5 @@ def simulate_npu_matmul(compiled: CompiledNPUMatMul, a_in: Any, b_in: Any, c_out
         vmem_capacity_bytes=hw.vmem_size_bytes,
         num_stages=s,
         swizzled=ir.swizzle_a is not None,
+        epilogue_cycles=epilogue_cycles,
     )

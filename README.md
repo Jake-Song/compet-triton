@@ -1,13 +1,59 @@
 # MiniTriton
 
 Triton 컴파일러의 동작 원리를 처음부터 직접 구현하며 이해하기 위한 학습용 GPU/NPU 컴파일러입니다.  
-Triton 런타임에 의존하지 않고 **Python AST → TTIR → (GPU: TTGIR → LLIR → PTX → CUBIN → SASS / NPU: NPU-IR → VLIW → Simulator)**까지 레이어별로 분리해 구현했습니다.
+기본 `@mt.jit` 경로는 Triton 런타임에 의존하지 않고 **Python AST → TTIR → (GPU: TTGIR → LLIR → PTX → CUBIN → SASS / NPU: NPU-IR → VLIW → Simulator)**까지 레이어별로 분리해 구현했습니다.
 
 > 개념 정리 및 실습 가이드는 [docs/MINITRITON_STUDY_GUIDE.md](docs/MINITRITON_STUDY_GUIDE.md)를 참고하세요.
 
 ---
 
-## 컴파일 파이프라인 (Layers — GPU vs NPU 분기)
+## PyTorch 그래프와 Triton 커널을 같은 NPU에서 실행하기
+
+선택 기능인 `frontends`는 실제 PyTorch 그래프와 Triton 커널을 공통 MLIR로 변환합니다.
+두 경로 모두 CPU에서 MiniTriton의 가상 NPU를 실행합니다. [예제](examples/npu_frontends.py)는
+동일한 행렬곱·bias·ReLU의 최적화된 Linalg IR, NPU 어셈블리, 수치 결과를 검증합니다.
+
+```text
+torch.nn.Module → torch.export → FX → Torch-MLIR ─────┐
+@triton.jit → TTIR → 포인터·마스크·축약 루프 검사 ─────┤
+                                                     ▼
+                                    Linalg on tensors → 연산 융합
+                                                     │
+                        ┌────────────────────────────┴──────────────────┐
+                        ▼                                               ▼
+               MatMulIR → MXU + VPU                       MiniTriton TTIR → VPU
+               K축 DMA 링 버퍼와 누산기                    VMEM 재사용과 VLIW 스케줄
+```
+
+```bash
+uv sync --locked --extra dev --extra frontends --extra pallas
+.venv/bin/python -m examples.npu_frontends
+.venv/bin/python -m pytest tests/test_minitriton_frontends.py
+```
+
+```python
+import torch
+import minitriton as mt
+from examples.npu_frontends import Projection, projection_kernel
+
+x, w, bias = torch.randn(77, 85), torch.randn(85, 53), torch.randn(53)
+graph = mt.compile_torch(Projection(), x, w, bias)
+kernel = mt.compile_triton(projection_kernel, x, w, bias, tile=(32, 32, 16))
+torch.testing.assert_close(graph(x, w, bias), kernel(x, w, bias))
+print(graph.linalg)
+print(kernel.npuasm)
+
+# 같은 모델을 torch.compile에서 직접 실행
+model = torch.compile(Projection(), backend=mt.npu_backend, fullgraph=True, dynamic=False)
+y = model(x, w, bias)
+```
+
+지원 범위는 정적 크기의 연속 FP32 CPU 텐서와 단일 출력 추론입니다.
+행렬곱에 선택적으로 `[N]` 또는 `[M,N]` bias와 ReLU를 붙일 수 있습니다.
+벡터는 같은 길이의 `x + y`와 `relu(x * w + b)`를 지원합니다.
+프런트엔드별 입력 규약과 타일 선택은 [NPU MLIR 가이드](docs/NPU_MLIR.md)에 정리했습니다.
+
+## 기본 MiniTriton 컴파일 파이프라인 (GPU와 NPU 분기)
 
 ```text
 Layer 0: Python DSL & AST     (minitriton/language.py, minitriton/compiler.py)
@@ -32,7 +78,7 @@ Layer 2: TTIR 최적화 패스      (minitriton/passes/ttir.py: Canonicalize -> 
 
 ---
 
-## 사전 요구사항
+## GPU 예제 사전 요구사항
 
 - 프로젝트 가상환경(`.venv`, Python 3.11 + CUDA 지원 PyTorch)
 - NVIDIA GPU 및 CUDA 드라이버 (`libcuda.so.1`)
@@ -191,11 +237,17 @@ minitriton/
 ├── language.py                 # Layer 0: DSL (@jit 커널 내부 심볼)
 ├── compiler.py                 # @jit 데코레이터 및 전체 파이프라인 오케스트레이터
 ├── ir/
+│   ├── linalg.py               # 공통 MLIR 패턴과 원소별 연산 융합
 │   ├── types.py                # ScalarType, PointerType, TensorType, BlockedLayout
 │   ├── ops.py                  # Multi-dialect SSA IR (TTIR / TTGIR) & MLIR 프린터
 │   └── llir.py                 # Thread-level LLVM/NVVM IR
 ├── frontend/
+│   ├── pytorch.py              # torch.export → Torch-MLIR → Linalg
+│   ├── triton.py               # upstream TTIR → Linalg
 │   └── ast_to_ttir.py          # Layer 1: Python AST -> Raw TTIR
+├── conversion/
+│   ├── linalg_to_npu.py        # 공통 최적화, MXU 타일과 버퍼 수 결정
+│   └── vector_to_npu.py        # 벡터 패턴을 VPU 커널로 변환
 ├── passes/
 │   ├── pass_manager.py         # MLIR 스타일 Pass / PassManager (패스별 스냅샷 기록)
 │   ├── ttir.py                 # Layer 2: Canonicalize/StrengthReduce, HoistScalarAddPtr, FMAFusion, Commutative CSE, DCE
@@ -209,6 +261,7 @@ minitriton/
 │   ├── ptx_to_cubin.py         # Layer 6 (GPU): PTX -> CUBIN (ptxas)
 │   └── cubin_to_sass.py        # Layer 7 (GPU): CUBIN -> SASS (nvdisasm / cuobjdump)
 ├── npu/
+│   ├── frontends.py            # compile_torch, compile_triton, npu_backend
 │   ├── ir.py                   # NPU-IR (VMEMSlot, NPUOp, VLIWBundle, NPUTargetConfig)
 │   ├── passes.py               # Layer 3 (NPU): lower_to_npuir, sram_tiling, static_sram_alloc, dma_double_buffer_vliw
 │   ├── codegen.py              # Layer 4/5 (NPU): VLIW -> .npuasm & 실행 바이너리
@@ -218,12 +271,14 @@ minitriton/
     └── cuda_driver.py          # Layer 8 (GPU): CUDA Driver API (libcuda.so.1)
 
 examples/
+├── npu_frontends.py                  # PyTorch와 Triton의 공통 NPU 경로
 ├── vector_add.py                     # GPU 전체 레이어 출력 + 실행 스크립트
 ├── vector_add_gpu_vs_npu.py          # 동일 커널의 GPU vs NPU 분기 비교 스크립트
 ├── mlir_optimizations_demo.py        # MLIR 최적화(FMA/호이스팅/커널 융합/VMEM 재사용) 데모
 └── matmul_tiling_swizzle_pipeline.py # 2D MatMul: 타일링+스위즐링+멀티버퍼링+DMA 파이프라이닝 비교
 
 tests/
+├── test_minitriton_frontends.py
 ├── test_minitriton_vector_add.py
 ├── test_minitriton_npu.py
 ├── test_minitriton_mlir_opts.py

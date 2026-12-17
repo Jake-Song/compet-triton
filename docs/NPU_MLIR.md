@@ -45,3 +45,54 @@ K=160이면 10개 타일을 처리한다. 아래 슬롯 번호는 A와 B에 각�
 
 [Pallas 예제](../examples/pallas_npu.py)의 `_pipeline`은 이미 정한 스케줄을 직접 실행한다.
 타일 크기나 버퍼 수를 자동으로 탐색하지 않는다.
+
+## 실제 구현된 공통 프런트엔드
+
+[실행 예제](../examples/npu_frontends.py)에서 `graph.pass_trace`와 `kernel.pass_trace`를 순회하면
+각 단계의 `pass_name`과 `ir_text`를 확인할 수 있다. `program.linalg`는 최적화한 공통 IR이고
+`program.npuasm`은 시뮬레이터용 어셈블리다.
+
+### MLIR과 시뮬레이터의 경계
+
+- [PyTorch 경로](../minitriton/frontend/pytorch.py)는 모듈을 `torch.export`로 캡처하거나
+  `ExportedProgram`을 받는다. IREE에 포함된 FX importer와 Torch-MLIR의 두 파이프라인을 통해
+  Torch dialect에서 Linalg로 내린다. `mt.npu_backend`도 이 경로를 사용한다.
+- [Triton 경로](../minitriton/frontend/triton.py)는 Triton 3.5.1의 ASTSource로 실제 TTIR을 생성한다.
+  프런트엔드 옵션을 얻을 때만 SM80을 사용한다. CUDA 실행이나 GPU 성능 측정은 없다.
+  인라이닝, 정규화, CSE 이후의 TTIR 텍스트를 읽고 지원하는 패턴의 접근 범위와 SSA 의존성을 확인한다.
+  이 구현은 Triton의 내부 바인딩과 출력 형식에 의존한다.
+- [공통 패스](../minitriton/ir/linalg.py)는 MLIR verifier와 `canonicalize`, `cse`,
+  `linalg-fuse-elementwise-ops`를 실행한다. [변환 단계](../minitriton/conversion/linalg_to_npu.py)에서
+  인덱스 맵, 타입, 연산 본문과 SSA 연결이 지원 패턴과 구조적으로 같은지 확인한다.
+  이후 단계는 기존 MiniTriton의 Python IR과 시뮬레이터를 쓴다. 전용 NPU dialect를 MLIR에 등록하지는 않는다.
+  지원 범위를 벗어난 그래프를 만나면 컴파일 오류를 반환한다.
+
+### 입력 계약
+
+모든 입력은 연속 FP32 CPU 텐서다. 매 호출에서 컴파일 시점의 형태를 검사한다.
+파라미터는 입력 텐서로 전달한다. 학습, 가변 크기, 임의의 모델 그래프, 임의의 Triton 포인터 산술은 지원하지 않는다.
+
+| 연산 | 컴파일 함수에 전달하는 입력 | Triton 커널의 인자 순서 |
+|---|---|---|
+| 행렬곱, 선택적 bias와 ReLU | A[M,K], B[K,N], 선택적 bias[N] 또는 bias[M,N] | A, B, 선택적 bias, C, constexpr M·N·K·BM·BN·BK |
+| 벡터 덧셈 | x[N], y[N] | x, y, out, n, constexpr BLOCK_SIZE |
+| 벡터 affine + ReLU | x[N], w[N], b[N] | x, w, b, out, n, constexpr BLOCK_SIZE |
+
+Triton 행렬곱은 행 우선 `tl.make_block_ptr`, 모든 축의 경계 검사, 0 패딩,
+`input_precision="ieee"`인 `tl.dot`과 `range(0, K, BK)` 축약을 사용한다.
+그리드의 0축이 행, 1축이 열을 담당한다. 벡터는 `pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)`와
+`offsets < n` 마스크를 사용한다. 벡터 ReLU는 `tl.maximum(..., propagate_nan=tl.PropagateNan.ALL)`로
+NaN 전파를 명시한다. [벡터 테스트](../tests/test_minitriton_frontends.py)에 두 커널 예제가 있다.
+
+### 하드웨어 정책
+
+- 행렬곱에 `hw=mt.NPUMatMulHWConfig(...)`를 전달할 수 있다. PyTorch에서는 기본적으로
+  MXU 한 변 길이의 두 배를 BM과 BN으로, 한 변 길이를 BK로 시도한다. 최소 슬롯 수조차 들어가지 않으면
+  각 차원을 절반으로 줄인다. Triton 기본 타일은 `(32, 32, 16)`이다. 명시한 타일과 Triton 타일은 고정한다.
+- `num_stages`를 생략하면 VMEM에 들어가는 슬롯 수, K 타일 수, 3 중 최솟값을 사용한다.
+  32×32×16 타일에서 VMEM 10 KiB는 단일 버퍼, 64 KiB는 K 타일이 충분할 때 트리플 버퍼를 선택한다.
+  K축 누산이 끝난 시점에 사용을 마친 A/B 영역을 bias에 재사용하고, VPU가 누산기에 직접 덧셈과 ReLU를 적용한다.
+- 벡터는 `tile=(512,)`처럼 블록 크기만 지정한다. 기본 블록은 1024원소다.
+  `hw=mt.NPUTargetConfig(tile_elems=128)`로 VMEM 내부의 하위 타일을 제어한다.
+  [VPU 변환](../minitriton/conversion/vector_to_npu.py)은 검증된 패턴에 대응하는 MiniTriton 커널을 선택해
+  기존 TTIR 최적화와 DMA 이중 버퍼링을 적용한다.
