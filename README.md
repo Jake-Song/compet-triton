@@ -11,6 +11,9 @@ Triton 컴파일러의 동작 원리를 처음부터 직접 구현하며 이해�
 
 ## PyTorch 그래프와 Triton 커널을 같은 NPU에서 실행하기
 
+NPU 경로는 [TableGen으로 정의한 MLIR dialect](minitriton/npu/mlir/NPUOps.td)와 C++ 패스를 사용합니다.
+먼저 [LLVM/MLIR 20 빌드 안내](docs/NPU_MLIR.md#빌드와-확인)에 따라 `npu-opt`를 준비하세요.
+
 선택 기능인 `frontends`는 실제 PyTorch 그래프와 Triton 커널을 공통 MLIR로 변환합니다.
 두 경로 모두 CPU에서 MiniTriton의 가상 NPU를 실행합니다. [예제](examples/npu_frontends.py)는
 동일한 행렬곱·bias·ReLU의 최적화된 Linalg IR, NPU 어셈블리, 수치 결과를 검증합니다.
@@ -23,12 +26,13 @@ torch.nn.Module → torch.export → FX → Torch-MLIR ─────┐
                                                      │
                         ┌────────────────────────────┴──────────────────┐
                         ▼                                               ▼
-               MatMulIR → MXU + VPU                       MiniTriton TTIR → VPU
+               npu.matmul → MXU + VPU                      npu.dma_load → npu.vpu_*
                K축 DMA 링 버퍼와 누산기                    VMEM 재사용과 VLIW 스케줄
 ```
 
 ```bash
 uv sync --locked --extra dev --extra frontends --extra pallas
+make -C minitriton/npu/mlir
 .venv/bin/python -m examples.npu_frontends
 .venv/bin/python -m pytest tests/test_minitriton_frontends.py
 ```
@@ -43,6 +47,7 @@ graph = mt.compile_torch(Projection(), x, w, bias)
 kernel = mt.compile_triton(projection_kernel, x, w, bias, tile=(32, 32, 16))
 torch.testing.assert_close(graph(x, w, bias), kernel(x, w, bias))
 print(graph.linalg)
+print(graph.npuir)
 print(kernel.npuasm)
 
 # 같은 모델을 torch.compile에서 직접 실행

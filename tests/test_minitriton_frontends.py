@@ -26,7 +26,10 @@ def test_same_linalg_and_npu_execution(shape):
     assert "torch.aten.matmul" in graph.pass_trace[1].ir_text
     assert "tt.dot" in kernel.pass_trace[0].ir_text
     assert graph.linalg == kernel.linalg
+    assert graph.npuir == kernel.npuir
+    assert any(s.pass_name == "linalg.to_npu" for s in graph.pass_trace)
     assert graph.kernel.npuasm == kernel.kernel.npuasm
+    assert '"npu.vpu_bias"' in graph.npuir and '"npu.vpu_relu"' in graph.npuir
     for program in (graph, kernel):
         raw = next(s.ir_text for s in program.pass_trace if s.pass_name == "input.linalg")
         assert raw.count("linalg.generic") == 2
@@ -171,6 +174,8 @@ def test_vector_paths(affine):
     graph = mt.compile_torch(model, *data, tile=(512,))
     kernel = mt.compile_triton(vector_affine if affine else vector_add, *data, tile=(512,))
     assert graph.linalg == kernel.linalg
+    assert graph.npuir == kernel.npuir
+    assert any(s.pass_name == "linalg.to_npu" for s in graph.pass_trace)
     assert graph.kernel.binary == kernel.kernel.binary
     for program in (graph, kernel):
         torch.testing.assert_close(program(*data), model(*data), atol=1e-6, rtol=1e-6)
@@ -179,3 +184,16 @@ def test_vector_paths(affine):
         assert stats.dma_bytes_written == n * 4
         if affine:
             assert "VPU.VFMA" in program.kernel.npuasm
+
+
+def test_native_tile_selection_with_small_vmem():
+    model = Projection()
+    data = inputs(35, 21, 49)
+    hw = mt.NPUMatMulHWConfig(vmem_size_bytes=4096)
+    program = mt.compile_torch(model, *data, hw=hw)
+    assert "npu.bm = 16 : i64" in program.npuir
+    assert "memref<3x16x8xf32>" in program.npuir
+    assert program.kernel.total_vmem_bytes == 4096
+    torch.testing.assert_close(program(*data), model(*data), atol=1e-4, rtol=1e-4)
+    with pytest.raises(MemoryError, match="VMEM"):
+        mt.compile_triton(projection_kernel, *data, hw=hw)

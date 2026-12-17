@@ -47,8 +47,10 @@ def main():
         print(source, "→", " → ".join(s.pass_name for s in program.pass_trace))
         print(f"  max abs error {(actual - expected).abs().max().item():.3e}")
     assert graph.linalg == kernel.linalg
+    assert graph.npuir == kernel.npuir
     assert graph.npuasm == kernel.npuasm
     print(graph.linalg)
+    print(graph.npuir)
     print(graph.npuasm)
 
 

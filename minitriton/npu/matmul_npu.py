@@ -16,7 +16,7 @@ from typing import Any, Literal
 import numpy as np
 
 from minitriton.ir.matmul_ir import MatMulIR, SwizzleEncoding
-from minitriton.passes.matmul_opt import run_matmul_mlir_pipeline
+from minitriton.npu.mlir.matrix import MatrixStep, lower_matrix
 from minitriton.passes.pass_manager import PassSnapshot
 
 
@@ -66,12 +66,17 @@ class CompiledNPUMatMul:
     hw: NPUMatMulHWConfig
     pass_trace: list[PassSnapshot]
     npuasm: str
+    schedule: tuple[MatrixStep, ...]
     a_slot_offsets: list[int]
     b_slot_offsets: list[int]
     c_acc_offset: int
     total_vmem_bytes: int
     epilogue: MatMulEpilogue = MatMulEpilogue()
     last_stats: NPUMatMulStats | None = None
+
+    @property
+    def npuir(self) -> str:
+        return self.pass_trace[-1].ir_text
 
     def run(self, a: Any, b: Any, c: Any, *, bias: Any = None) -> NPUMatMulStats:
         stats = simulate_npu_matmul(self, a, b, c, bias=bias)
@@ -124,50 +129,26 @@ def compile_npu_matmul(
     hw: NPUMatMulHWConfig | None = None,
     epilogue: MatMulEpilogue = MatMulEpilogue(),
 ) -> CompiledNPUMatMul:
-    """Lower `MatMulIR` (shared with GPU!) into NPU VLIW MXU assembly + static VMEM layout."""
-    cfg = hw or NPUMatMulHWConfig()
-    if min(m, n, k, block_m, block_n, block_k, cfg.vpu_width) < 1:
-        raise ValueError("Matrix dimensions, tile sizes and VPU width must be positive")
-    if swizzle and any(c % 16 and c & (c - 1) for c in (block_k, block_n)):
-        raise ValueError("XOR tile widths must be powers of two or multiples of 16")
+    """Compile a statically tiled GEMM with the native NPU dialect."""
+    return _compile_matmul(name, m, n, k, (block_m, block_n, block_k), num_stages,
+                           swizzle, hw or NPUMatMulHWConfig(), epilogue or MatMulEpilogue())
+
+
+def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, module=None):
+    dims = (m, n, k, *(tile or ()), cfg.mxu_dim, cfg.vpu_width, cfg.vmem_size_bytes)
+    if any(type(d) is not int or d <= 0 for d in dims):
+        raise ValueError("Matrix dimensions, tile sizes and hardware dimensions must be positive integers")
+    if num_stages is not None and (type(num_stages) is not int or num_stages < 1):
+        raise ValueError("num_stages must be a positive integer")
     if epilogue.bias not in ("none", "column", "matrix") or epilogue.activation not in ("none", "relu", "maxnum"):
         raise ValueError("Unsupported matmul epilogue")
-    # Reserve space for FP32 C accumulator inside VMEM budget
-    c_bytes = block_m * block_n * 4
-    ir, trace = run_matmul_mlir_pipeline(
-        m,
-        n,
-        k,
-        name=name,
-        block_m=block_m,
-        block_n=block_n,
-        block_k=block_k,
-        swizzle=swizzle,
-        num_stages=num_stages,
-        sram_budget_bytes=cfg.vmem_size_bytes - c_bytes,
+    (ir, trace, schedule, a_offsets, b_offsets, c_offset, cursor, epilogue) = lower_matrix(
+        name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, module
     )
-
-    a_bytes = block_m * block_k * 4
-    b_bytes = block_k * block_n * 4
-
-    cursor = 0
-    a_offsets: list[int] = []
-    for _ in range(num_stages):
-        a_offsets.append(cursor)
-        cursor += a_bytes
-    b_offsets: list[int] = []
-    for _ in range(num_stages):
-        b_offsets.append(cursor)
-        cursor += b_bytes
-    # All K loads and MXU reads have completed when the bias DMA starts.
-    # Reuse the dead A/B rings, keeping the accumulator disjoint.
+    block_m, block_n, block_k = ir.block_m, ir.block_n, ir.block_k
+    num_stages = ir.num_stages
+    a_bytes, b_bytes, c_bytes = block_m * block_k * 4, block_k * block_n * 4, block_m * block_n * 4
     bias_bytes = {"none": 0, "column": block_n * 4, "matrix": c_bytes}[epilogue.bias]
-    cursor = max(cursor, bias_bytes)
-    if cursor + c_bytes > cfg.vmem_size_bytes:
-        raise MemoryError("NPU VMEM overflow in matmul epilogue")
-    c_offset = cursor
-    cursor += c_bytes
-
     _verify_matmul_vliw_hazards(num_stages, a_offsets, b_offsets, c_offset, a_bytes, b_bytes, c_bytes)
 
     # Emit readable `.npuasm` VLIW assembly
@@ -192,31 +173,17 @@ def compile_npu_matmul(
     lines.append(f"; --- K-Loop Schedule (num_k_tiles={num_k_tiles}, num_stages={num_stages}) ---")
     lines.append(f"  MXU.ZERO  vmem[0x{c_offset:04x}], shape=({block_m},{block_n})")
 
-    if num_stages == 1:
-        lines.append(f"  FOR t = 0 .. {num_k_tiles - 1}:")
-        lines.append("    {")
-        lines.append(f"      DMA.LD.2D  vmem[0x{a_offsets[0]:04x}], hbm[A, pid_m, t*{block_k}], {swz_tag} ;")
-        lines.append(f"      DMA.LD.2D  vmem[0x{b_offsets[0]:04x}], hbm[B, t*{block_k}, pid_n], {swz_tag} ;")
-        lines.append("    } ; SYNC.BARRIER")
-        lines.append("    {")
-        lines.append(
-            f"      MXU.MATMUL vmem[0x{c_offset:04x}] += vmem[0x{a_offsets[0]:04x}] @ vmem[0x{b_offsets[0]:04x}] ;"
-        )
-        lines.append("    } ; SYNC.BARRIER")
-    else:
-        prefetch = num_stages - 1
-        lines.append(f"  // Prologue: issue {prefetch} async 2D DMA prefetches")
-        for p in range(min(prefetch, num_k_tiles)):
-            lines.append("  {")
-            lines.append(f"    DMA.LD.2D.ASYNC  vmem[0x{a_offsets[p]:04x}], hbm[A, pid_m, {p * block_k}], {swz_tag} ;")
-            lines.append(f"    DMA.LD.2D.ASYNC  vmem[0x{b_offsets[p]:04x}], hbm[B, {p * block_k}, pid_n], {swz_tag} ;")
-            lines.append("  }")
-        lines.append(f"  // Steady-State VLIW Pipeline (overlap DMA[t+{prefetch}] with MXU[t])")
-        lines.append(f"  FOR t = 0 .. {num_k_tiles - 1}:")
-        lines.append("    {")
-        lines.append(f"      [DMA_LD] IF (t+{prefetch} < {num_k_tiles}): DMA.LD.2D.ASYNC  %a_s[(t+{prefetch})%{num_stages}], %b_s[(t+{prefetch})%{num_stages}] ;")
-        lines.append(f"      [MXU   ] WAIT_DMA(t) ; MXU.MATMUL  %c_acc += %a_s[t%{num_stages}] @ %b_s[t%{num_stages}] ;")
-        lines.append("    } ; SYNC.BARRIER")
+    # Render the same instruction stream consumed by the simulator.
+    for step in schedule:
+        slot, t = step.slot, step.tile
+        if step.opcode == "npu.dma_load_2d":
+            load = "DMA.LD.2D.ASYNC" if num_stages > 1 else "DMA.LD.2D"
+            lines.append(f"  {load} %a_s{slot}, hbm[A, pid_m, {t * block_k}], {swz_tag}")
+            lines.append(f"  {load} %b_s{slot}, hbm[B, {t * block_k}, pid_n], {swz_tag}")
+        elif step.opcode == "npu.wait":
+            lines.append(f"  WAIT_DMA({t})")
+        elif step.opcode == "npu.mxu_matmul":
+            lines.append(f"  MXU.MATMUL %c_acc += %a_s{slot} @ %b_s{slot}")
 
     if bias_bytes:
         indices = "pid_n" if epilogue.bias == "column" else "pid_m, pid_n"
@@ -233,6 +200,7 @@ def compile_npu_matmul(
         hw=cfg,
         pass_trace=trace,
         npuasm="\n".join(lines) + "\n",
+        schedule=schedule,
         a_slot_offsets=a_offsets,
         b_slot_offsets=b_offsets,
         c_acc_offset=c_offset,
@@ -302,7 +270,6 @@ def simulate_npu_matmul(compiled: CompiledNPUMatMul, a_in: Any, b_in: Any, c_out
     vmem = bytearray(hw.vmem_size_bytes)
     grid_m = (m + bm - 1) // bm
     grid_n = (n + bn - 1) // bn
-    num_k_tiles = (k + bk - 1) // bk
 
     # Cycle cost per K-tile
     mxu_macs_per_cycle = hw.mxu_dim * hw.mxu_dim
@@ -334,7 +301,7 @@ def simulate_npu_matmul(compiled: CompiledNPUMatMul, a_in: Any, b_in: Any, c_out
             dma_bus_free = 0
             dma_ready: dict[int, int] = {}
 
-            def issue_dma(t_idx: int) -> None:
+            def issue_dma(t_idx: int, slot: int) -> None:
                 nonlocal dma_bus_free
                 k0 = t_idx * bk
                 k1 = min(k, k0 + bk)
@@ -343,7 +310,6 @@ def simulate_npu_matmul(compiled: CompiledNPUMatMul, a_in: Any, b_in: Any, c_out
                 a_tile[: r1 - r0, : k1 - k0] = a_arr[r0:r1, k0:k1]
                 b_tile[: k1 - k0, : c1 - c0] = b_arr[k0:k1, c0:c1]
 
-                slot = t_idx % s
                 _write_2d_to_vmem(vmem, compiled.a_slot_offsets[slot], a_tile, ir.swizzle_a)
                 _write_2d_to_vmem(vmem, compiled.b_slot_offsets[slot], b_tile, ir.swizzle_b)
 
@@ -353,28 +319,19 @@ def simulate_npu_matmul(compiled: CompiledNPUMatMul, a_in: Any, b_in: Any, c_out
                 dma_bus_free = bus_start + dma_transfer_cycles
                 dma_ready[t_idx] = max(core_clock + hw.dma_startup_cycles, dma_bus_free)
 
-            # Prologue: prefetch first (S - 1) K-tiles
-            prefetch = s - 1
-            for p in range(min(prefetch, num_k_tiles)):
-                issue_dma(p)
-
-            # Steady-state K-loop
-            for t in range(num_k_tiles):
-                if s == 1:
-                    issue_dma(t)
-                else:
-                    next_t = t + prefetch
-                    if next_t < num_k_tiles:
-                        issue_dma(next_t)
-
-                # Wait for tile `t` DMA to arrive in VMEM
-                ready_at = dma_ready[t]
-                if ready_at > core_clock:
-                    total_dma_waits += ready_at - core_clock
-                    core_clock = ready_at
-
-                # Read XOR-swizzled tiles back from VMEM & accumulate on MXU
-                slot = t % s
+            # Execute the verified MLIR order, including the DMA prologue and drain.
+            for step in compiled.schedule:
+                t, slot = step.tile, step.slot
+                if step.opcode == "npu.dma_load_2d":
+                    issue_dma(t, slot)
+                    continue
+                if step.opcode == "npu.wait":
+                    ready_at = dma_ready.pop(t)
+                    total_dma_waits += max(0, ready_at - core_clock)
+                    core_clock = max(core_clock, ready_at)
+                    continue
+                if step.opcode != "npu.mxu_matmul":
+                    raise ValueError(f"Unknown matrix instruction {step.opcode}")
                 a_sub = _read_2d_from_vmem(vmem, compiled.a_slot_offsets[slot], bm, bk, ir.swizzle_a)
                 b_sub = _read_2d_from_vmem(vmem, compiled.b_slot_offsets[slot], bk, bn, ir.swizzle_b)
                 c_view += a_sub @ b_sub

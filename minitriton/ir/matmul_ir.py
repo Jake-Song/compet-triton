@@ -102,6 +102,8 @@ class MatMulIR:
     pipelined: bool = False
     pipeline_stages: list[MatMulPipelineStage] = field(default_factory=list)
 
+    mlir_text: str | None = None
+
     @property
     def num_k_tiles(self) -> int:
         if not self.tiled or self.block_k <= 0:
@@ -109,6 +111,8 @@ class MatMulIR:
         return (self.k + self.block_k - 1) // self.block_k
 
     def dump(self) -> str:
+        if self.mlir_text is not None:
+            return self.mlir_text
         lines: list[str] = []
         if self.swizzle_a is not None:
             lines.append(f"#swizzle_a = {self.swizzle_a.mlir_attr_str()}")

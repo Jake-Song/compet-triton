@@ -1,11 +1,7 @@
-"""NPU-specific IR (replacing TTGIR/LLIR for a TPU/NPU-style target).
+"""Target configuration and the VLIW emitter's decoded MLIR operands.
 
-Models a clean TPU/NPU-style accelerator with:
-- Off-chip HBM (global tensors)
-- On-chip VMEM (explicit software-managed SRAM scratchpad with static byte offsets)
-- Async DMA engines (`npu.dma_load`, `npu.dma_store`)
-- Wide SIMD Vector Processing Unit (`npu.vpu_add`, `npu.vpu_sub`, `npu.vpu_mul`, `npu.vpu_div`)
-- Static VLIW bundles issuing `[DMA_LD | VPU | DMA_ST]` concurrently in the same stage
+The native dialect owns all SSA transformations and physical placement.
+These objects carry the final schedule across the simulator ABI.
 """
 
 from __future__ import annotations
@@ -40,10 +36,6 @@ class VMEMSlot:
     def size_bytes(self) -> int:
         return self.num_elems * self.elem_bytes
 
-    def format_mlir(self) -> str:
-        addr = f"0x{self.offset_bytes:04x}" if self.offset_bytes >= 0 else "unallocated"
-        return f"%{self.name} = npu.vmem_alloc {self.num_elems}xf32 {{offset = {addr}, bytes = {self.size_bytes}}}"
-
 
 @dataclass
 class NPUOp:
@@ -62,42 +54,6 @@ class NPUOp:
             return "VPU"
         return "CTRL"
 
-    def format_mlir(self) -> str:
-        if self.opcode == "npu.dma_load":
-            return (
-                f"npu.dma_load hbm={self.attrs['hbm_param']}"
-                f"[tile={self.attrs['tile_idx']}, off={self.attrs['tile_offset']}, len={self.attrs['tile_elems']}]"
-                f" -> %{self.attrs['vmem_dst']} (pingpong={self.attrs.get('slot_idx', 0)})"
-            )
-        if self.opcode == "npu.dma_store":
-            return (
-                f"npu.dma_store %{self.attrs['vmem_src']} (pingpong={self.attrs.get('slot_idx', 0)})"
-                f" -> hbm={self.attrs['hbm_param']}"
-                f"[tile={self.attrs['tile_idx']}, off={self.attrs['tile_offset']}, len={self.attrs['tile_elems']}]"
-            )
-        if self.opcode == "npu.vpu_fma":
-            return (
-                f"npu.vpu_fma %{self.attrs['vmem_dst']} = "
-                f"{_fmt_vpu_operand(self.attrs, 'a')}, "
-                f"{_fmt_vpu_operand(self.attrs, 'b')}, "
-                f"{_fmt_vpu_operand(self.attrs, 'c')} "
-                f"(tile={self.attrs['tile_idx']}, len={self.attrs['tile_elems']})"
-            )
-        if self.opcode.startswith("npu.vpu_"):
-            return (
-                f"{self.opcode} %{self.attrs['vmem_dst']} = "
-                f"{_fmt_vpu_operand(self.attrs, 'lhs')}, "
-                f"{_fmt_vpu_operand(self.attrs, 'rhs')} "
-                f"(tile={self.attrs['tile_idx']}, len={self.attrs['tile_elems']})"
-            )
-        return f"{self.opcode} {self.attrs}"
-
-
-def _fmt_vpu_operand(attrs: dict[str, Any], key: str) -> str:
-    if f"imm_{key}" in attrs:
-        return f"#{attrs[f'imm_{key}']}"
-    return f"%{attrs[f'vmem_{key}']}"
-
 
 @dataclass
 class VLIWBundle:
@@ -111,18 +67,6 @@ class VLIWBundle:
 
     def all_ops(self) -> list[NPUOp]:
         return [*self.dma_loads, *self.vpu_ops, *self.dma_stores]
-
-    def format_vliw(self) -> str:
-        lines = [f"  // Bundle #{self.step_idx} [{self.phase}]"]
-        lines.append("  {")
-        for op in self.dma_loads:
-            lines.append(f"    [DMA_LD] {op.format_mlir()}")
-        for op in self.vpu_ops:
-            lines.append(f"    [VPU   ] {op.format_mlir()}")
-        for op in self.dma_stores:
-            lines.append(f"    [DMA_ST] {op.format_mlir()}")
-        lines.append("  } ; sync_barrier")
-        return "\n".join(lines)
 
 
 @dataclass
@@ -140,36 +84,13 @@ class NPUModule:
     total_vmem_bytes: int = 0
     num_subtiles: int = 1
     double_buffered: bool = False
+    mlir_text: str = ""
 
     def slot_map(self) -> dict[str, VMEMSlot]:
         return {s.name: s for s in self.vmem_slots}
 
     def dump(self) -> str:
-        lines = [
-            f'npu.module @{self.kernel_name} attributes {{'
-            f'target = "{self.target.name}", '
-            f'block_size = {self.block_size}, '
-            f'subtiles = {self.num_subtiles}, '
-            f'double_buffered = {str(self.double_buffered).lower()}, '
-            f'vmem_used = {self.total_vmem_bytes}/{self.target.vmem_size_bytes}B'
-            f'}} {{'
-        ]
-        if self.vmem_slots:
-            lines.append("  // --- Static On-Chip VMEM (SRAM Scratchpad) Allocations ---")
-            for slot in self.vmem_slots:
-                lines.append(f"  {slot.format_mlir()}")
-
-        if self.vliw_bundles:
-            lines.append("  // --- Static VLIW Software-Pipelined Schedule ---")
-            for b in self.vliw_bundles:
-                lines.append(b.format_vliw())
-        else:
-            lines.append("  // --- Sequential Tile Operations ---")
-            for op in self.ops:
-                lines.append(f"  {op.format_mlir()}")
-
-        lines.append("}")
-        return "\n".join(lines)
+        return self.mlir_text
 
     def __str__(self) -> str:
         return self.dump()

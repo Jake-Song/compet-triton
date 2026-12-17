@@ -118,12 +118,12 @@ MLIR의 멀티-다이얼렉트 특성 덕분에 `make_ttgir`에서는 `tt.load`,
 
 ### 4.2 `minitriton/npu/`의 4단계 컴파일 패스
 
-동일한 `TTIR`에서 TTGIR을 거치지 않고 곧바로 NPU 전용 패스로 내려갑니다 (`minitriton/npu/passes.py`):
+`@mt.jit`의 벡터 경로는 `minitriton/npu/passes.py`에서 TTIR을 가져오고 [네이티브 MLIR 패스](../minitriton/npu/mlir/NPU.cpp)로 최적화합니다. [빌드와 Linalg 경로](NPU_MLIR.md)를 함께 참고하세요.
 
 1. **`ttir.lower_to_npuir`**: 블록 연산을 명시적 `npu.dma_load` / `npu.vpu_*` / `npu.dma_store`로 변환
 2. **`npu.sram_tiling`**: `BLOCK_SIZE(1024)`를 VMEM에 맞는 서브타일(`256 × 4`)로 분할
 3. **`npu.static_sram_alloc` (Liveness Buffer Reuse 포함)**:
-   - DMA 입출력 버퍼에는 Ping-Pong 2-슬롯(`_s0`, `_s1`)의 정적 64B 정렬 주소(`0x0000`, `0x0400`, ...) 할당
+   - DMA 입출력 버퍼에는 Ping-Pong 2-슬롯의 정적 64B 정렬 주소(`0x0000`, `0x0400`, ...) 할당
    - 중간 VPU 버퍼는 수명 분석을 통해 출력 슬롯에 **in-place 재사용** (VMEM 절감)
    - 용량 초과 시 컴파일 타임 `MemoryError` 발생
 4. **`npu.dma_double_buffer_vliw` + 정적 해저드 검증 (`verify_vliw_hazards`)**:

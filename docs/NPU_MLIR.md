@@ -1,33 +1,81 @@
-# NPU용 MLIR 최적화의 구현 범위
+# NPU용 MLIR dialect와 실행 경로
 
-MiniTriton은 Python 객체와 문자열로 MLIR 패스의 동작을 모사한다. 실제 MLIR로 옮길 때는
-[Linalg](https://mlir.llvm.org/docs/Dialects/Linalg/)에서 행렬곱과 원소별 연산의
-인덱싱, 병렬 축, 축약 축을 표현하고 NPU에 맞는 변환 순서를 정한다.
-아래는 LLVM으로 내리기 전까지의 작업이다.
+MiniTriton의 NPU 백엔드는 [TableGen 연산 정의](../minitriton/npu/mlir/NPUOps.td)와
+[C++ 검증기](../minitriton/npu/mlir/NPUOps.cpp), [MLIR 패스](../minitriton/npu/mlir/NPU.cpp)를 사용한다.
+`npu-opt`가 upstream MLIR에 `npu` dialect를 등록하고, 패스마다 MLIR 검증기를 실행한다.
 
-## 기존 패스와 실제 MLIR의 대응
+## 빌드와 확인
 
-| 현재 구현 | MLIR에서 재사용할 부분 | NPU 개발자가 결정하거나 구현할 부분 |
-|---|---|---|
-| [기본 TTIR 최적화](../minitriton/passes/ttir.py) | 표준 op의 folding, canonicalize, CSE, 죽은 연산 제거 | 전용 op의 메모리 효과와 정규화 패턴. 부동소수점 수축 허용 여부와 VPU의 FMA 지원 조건 |
-| [affine + ReLU 융합](../minitriton/passes/fusion.py) | 같은 함수의 tensor SSA에 표현한 producer와 consumer의 타일 융합 | 서로 다른 커널을 하나의 데이터 흐름으로 구성하는 단계, 다른 소비자의 존재 여부, 융합 후 VMEM 사용량과 손익 |
-| [2D 타일링](../minitriton/passes/matmul_opt.py) | `transform.structured.tile_using_for`로 루프와 부분 텐서 생성 | MXU 크기, DMA 정렬, 꼬리 처리 비용에 따라 BM·BN·BK와 루프 순서 선택 |
-| [XOR 스위즐](../minitriton/ir/matmul_ir.py) | 일반 인덱스 연산과 레이아웃 표현 | 실제 뱅크 주소식과 동시 접근 패턴 모델링, 쓰기와 읽기에 같은 주소 변환 적용, DMA의 변환 지원 여부 확인 |
-| [VMEM 할당과 재사용](../minitriton/npu/passes.py) | One-Shot Bufferize로 제자리 갱신 가능성 분석 | HBM과 VMEM 구분, 정렬과 용량을 반영한 배치, 비동기 전송 완료까지 수명 연장 |
-| [다중 버퍼와 DMA](../minitriton/passes/matmul_opt.py) | 조건이 맞는 임시 할당에 `transform.memref.multibuffer` 적용. affine DMA의 이중 버퍼링에는 `-affine-pipeline-data-transfer` 검토 | 단계 수, DMA 동시 요청 제한, 각 슬롯의 시작·대기·재사용 순서, 마지막 전송 완료 검증 |
-| [NPU IR 변환](../minitriton/npu/passes.py) | dialect conversion의 합법성 검사와 rewrite 인프라 | 지원하는 형태의 matmul과 원소 연산을 MXU·VPU op로 변환. DMA와 함께 실행할 수 있는지 IR에서 검증 |
+Linux에서 C++17 컴파일러, Make, LLVM/MLIR 20 개발 헤더와 공유 라이브러리, `mlir-tblgen`이 필요하다.
+아래 명령은 저장소 루트에서 실행한다. Ubuntu에서 `libllvm20`과 빌드 도구가 설치되어 있으면
+개발 패키지를 프로젝트 안에만 풀어서 사용할 수 있다.
 
-[Transform dialect](https://mlir.llvm.org/docs/Dialects/Transform/)의 `transform.loop.pipeline`은
-memref와 vector transfer의 읽기·쓰기를 다룬다. 전용 DMA op를 도입하면 그 op가 사용하는
-메모리 범위와 완료 시점을 명시해야 한다. [표준 DMA 패스](https://mlir.llvm.org/docs/Passes/#-affine-pipeline-data-transfer)와
-[One-Shot Bufferize](https://mlir.llvm.org/docs/Bufferization/)의 적용 조건도 각각 확인한다.
+```bash
+mkdir -p build/mlir-20
+(
+  cd build/mlir-20
+  apt-get download libmlir-20 libmlir-20-dev llvm-20-dev mlir-20-tools
+  for pkg in ./*.deb; do dpkg-deb --extract "$pkg" .; done
+)
+make -C minitriton/npu/mlir
+```
+
+이미 개발 도구가 설치되어 있으면 `make -C minitriton/npu/mlir MLIR_PREFIX=/usr/lib/llvm-20`만 실행한다.
+빌드 결과는 `build/npu/npu-opt`에 생긴다. Python에서 다른 빌드를 사용하려면
+`MINITRITON_NPU_OPT`에 실행 파일의 절대 경로를 지정한다. Python 패키지 설치만으로는 네이티브
+실행 파일이 생성되지 않는다. C++ 또는 TableGen 소스 변경 후 Make를 다시 실행한다.
+
+```bash
+uv sync --locked --extra dev --extra frontends
+.venv/bin/python -m examples.npu_frontends
+.venv/bin/python -m pytest tests/test_npu_dialect.py tests/test_minitriton_frontends.py
+```
+
+다음 명령은 PyTorch와 Triton 프런트엔드를 설치하지 않은 기본 Python 환경에서도 사용할 수 있다.
+첫 번째 명령이 최종 IR을 저장하고 두 번째 명령이 그 파일을 다시 파싱하고 검증한다.
+
+```bash
+.venv/bin/python -c 'import minitriton as mt; print(mt.compile_npu_matmul(77, 53, 85, num_stages=3).npuir)' > build/kernel.mlir
+build/npu/npu-opt < build/kernel.mlir
+```
+
+## 계층별 동작
+
+```text
+torch.export → Torch-MLIR ────┐
+@triton.jit → TTIR 패턴 검사 ─┴→ Linalg → 구조 검사 → linalg.to_npu
+                                                      ├→ npu.matmul → 타일·레이아웃·VMEM·DMA → MXU + VPU
+                                                      └→ npu.dma_load / npu.vpu_* / npu.dma_store
+                                                              ↑              ↓
+@mt.jit → MiniTriton TTIR → ttir.lower_to_npuir ───────────────┘       타일·VMEM·VLIW → VPU
+```
+
+| 단계 | MLIR에서 하는 일 |
+|---|---|
+| `linalg.to_npu` | 정적 FP32 패턴의 연산과 피연산자를 검사하고, 행렬곱과 후처리를 `npu.matmul`에 담거나 벡터 연산을 DMA와 VPU의 SSA 연산으로 변환한다. |
+| `npu.tile` | 행렬곱의 BM, BN, BK, 슬롯 수를 확정한다. 입력 링과 누산기, bias가 사용할 공간을 검사한다. |
+| `npu.layout` | A와 B의 XOR 주소 변환 폭을 정한다. 타일 너비에 맞지 않는 설정을 거부한다. |
+| `npu.allocate` | `npu.vmem_alloc`으로 A와 B의 링과 C 누산기를 배치한다. 각 결과는 `memref<슬롯x행x열xf32>` 타입이다. |
+| `npu.pipeline` | K축을 펼쳐 `npu.dma_load_2d → npu.wait → npu.mxu_matmul`로 연결한다. 선택한 후처리를 거쳐 `npu.dma_store_2d`로 저장한다. |
+| `npu.sram_tiling` | 벡터 SSA 연산을 하위 타일별로 복제하고 피연산자와 결과 타입을 갱신한다. |
+| `npu.static_sram_alloc` | 벡터 버퍼를 64바이트 경계에 배치하고 단일 소비자로 이어지는 연산의 출력 슬롯을 재사용한다. |
+| `npu.dma_double_buffer_vliw` | 타일별 DMA 로드, VPU 연산, DMA 저장에 실행 단계를 부여하고 단계 순으로 정렬한다. |
+
+행렬곱은 출력 타일 하나의 프로그램을 생성한다. 각 입력 DMA는 완료를 식별하는 `!npu.token` 타입의 SSA 값을 반환하고
+`npu.wait`가 반환한 두 타일이 MXU의 입력이 된다. `npu.dma_store_2d` 검증기는 입력을 소비하기 전에
+같은 슬롯을 덮어쓰거나 K축 누산을 빠뜨린 프로그램을 거부한다. 경계 패딩, 출력 타일 반복,
+실제 FP32 연산과 사이클 계산은 시뮬레이터가 담당한다. K축 타일 수에 비례해 IR 크기가 커진다.
+
+`mt.compile_npu_matmul`은 직접 `npu.matmul`에서 시작한다. `@mt.jit`의 Python AST와 자체 TTIR,
+GPU용 `mt.run_matmul_mlir_pipeline`의 교육용 IR은 기존 구현을 유지한다.
+네이티브 컴파일러가 없으면 NPU 컴파일은 빌드 방법을 안내하는 오류를 반환한다.
 
 ## 예시로 보는 3단계 버퍼링
 
 FP32, BM=32, BN=32, BK=16이면 A와 B 타일은 각각 2,048바이트이고 C 누산기는 4,096바이트다.
 세 슬롯을 쓰면 `3 × (2,048 + 2,048) + 4,096 = 16,384`바이트가 필요하다.
-이 모델에서 VMEM이 10 KiB라면 한 슬롯만 들어간다. 현재 구현은 초과 시 예외를 내므로
-자동 선택을 원하면 변환 전에 후보를 거르는 코드를 추가해야 한다.
+이 모델에서 VMEM이 10 KiB라면 한 슬롯만 들어간다. 슬롯 수를 자동으로 선택할 때는 용량에 맞게 줄인다.
+고정한 타일과 명시한 단계 수를 수용할 수 없으면 컴파일 시점에 오류를 낸다.
 
 K=160이면 10개 타일을 처리한다. 아래 슬롯 번호는 A와 B에 각각 적용된다.
 
@@ -50,7 +98,7 @@ K=160이면 10개 타일을 처리한다. 아래 슬롯 번호는 A와 B에 각�
 
 [실행 예제](../examples/npu_frontends.py)에서 `graph.pass_trace`와 `kernel.pass_trace`를 순회하면
 각 단계의 `pass_name`과 `ir_text`를 확인할 수 있다. `program.linalg`는 최적화한 공통 IR이고
-`program.npuasm`은 시뮬레이터용 어셈블리다.
+`program.npuir`은 검증된 최종 MLIR, `program.npuasm`은 시뮬레이터용 어셈블리다.
 
 ### MLIR과 시뮬레이터의 경계
 
@@ -64,8 +112,13 @@ K=160이면 10개 타일을 처리한다. 아래 슬롯 번호는 A와 B에 각�
 - [공통 패스](../minitriton/ir/linalg.py)는 MLIR verifier와 `canonicalize`, `cse`,
   `linalg-fuse-elementwise-ops`를 실행한다. [변환 단계](../minitriton/conversion/linalg_to_npu.py)에서
   인덱스 맵, 타입, 연산 본문과 SSA 연결이 지원 패턴과 구조적으로 같은지 확인한다.
-  이후 단계는 기존 MiniTriton의 Python IR과 시뮬레이터를 쓴다. 전용 NPU dialect를 MLIR에 등록하지는 않는다.
   지원 범위를 벗어난 그래프를 만나면 컴파일 오류를 반환한다.
+- [프로세스 경계](../minitriton/npu/mlir/__init__.py)에서 검증된 Linalg 모듈에 패턴과 타깃 설정을 붙여
+  MLIR 텍스트로 전달한다. IREE, Triton, upstream MLIR이 각자 사용하는 LLVM 라이브러리를 분리한다.
+  `npu-opt --compile`은 이 구조 검사를 거친 내부 입력용이다. 일반 파일 검증에는 옵션 없이 실행한다.
+- 최종 연산 및 SSA 연결을 구조화된 데이터로 내보낸다. [행렬곱](../minitriton/npu/mlir/matrix.py)은
+  이 순서로 DMA와 MXU를 실행하고, [벡터](../minitriton/npu/mlir/vector.py)는 VLIW 번들과
+  시뮬레이터용 바이너리를 생성한다. 두 경로 모두 CPU에서 동작한다.
 
 ### 입력 계약
 
@@ -94,5 +147,4 @@ NaN 전파를 명시한다. [벡터 테스트](../tests/test_minitriton_frontend
   K축 누산이 끝난 시점에 사용을 마친 A/B 영역을 bias에 재사용하고, VPU가 누산기에 직접 덧셈과 ReLU를 적용한다.
 - 벡터는 `tile=(512,)`처럼 블록 크기만 지정한다. 기본 블록은 1024원소다.
   `hw=mt.NPUTargetConfig(tile_elems=128)`로 VMEM 내부의 하위 타일을 제어한다.
-  [VPU 변환](../minitriton/conversion/vector_to_npu.py)은 검증된 패턴에 대응하는 MiniTriton 커널을 선택해
-  기존 TTIR 최적화와 DMA 이중 버퍼링을 적용한다.
+  [VPU 변환](../minitriton/conversion/vector_to_npu.py)은 검증된 Linalg를 직접 NPU dialect로 내린다.

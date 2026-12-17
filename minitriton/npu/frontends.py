@@ -48,6 +48,10 @@ class NPUProgram:
         return next(s.ir_text for s in self.pass_trace if s.pass_name == "linalg.fuse_elementwise")
 
     @property
+    def npuir(self) -> str:
+        return self.kernel.npuir
+
+    @property
     def npuasm(self) -> str:
         return self.kernel.npuasm
 
