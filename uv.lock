@@ -23,7 +23,6 @@ dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "torch" },
-    { name = "triton" },
 ]
 
 [package.optional-dependencies]
@@ -36,7 +35,6 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "torch", specifier = ">=2.6.0,<2.10.0", index = "https://download.pytorch.org/whl/cu126" },
-    { name = "triton", specifier = ">=3.2.0,<3.6.0" },
 ]
 provides-extras = ["dev"]
 
