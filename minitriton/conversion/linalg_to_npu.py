@@ -21,7 +21,7 @@ def _match_epilogue(module, shapes):
     raise ValueError("Unsupported Linalg graph: expected A @ B, optional bias add, then optional ReLU")
 
 
-def lower_to_npu(module, trace, shapes, *, hw, tile, num_stages, swizzle):
+def lower_to_npu(module, trace, shapes, *, hw, tile, num_stages, swizzle, cost_model=False):
     module.operation.verify()
     trace.append(PassSnapshot("input.linalg", str(module)))
     optimize(module)
@@ -31,7 +31,8 @@ def lower_to_npu(module, trace, shapes, *, hw, tile, num_stages, swizzle):
         return lower_vector(module, trace, shapes, tile[0], hw)
     epilogue = _match_epilogue(module, shapes)
     (m, k), (_, n), *_ = shapes
-    kernel = _compile_matmul("matmul_kernel", m, n, k, tile, num_stages, swizzle, hw, epilogue, module)
+    kernel = _compile_matmul("matmul_kernel", m, n, k, tile, num_stages, swizzle, hw, epilogue, module,
+                             cost_model=cost_model)
     trace.extend(kernel.pass_trace)
     trace.append(PassSnapshot("npu.mxu_vpu", kernel.npuasm))
     return kernel

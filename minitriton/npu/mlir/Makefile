@@ -15,6 +15,8 @@ $(OUT)/npu-opt: $(OUT)/NPU.o $(OUT)/NPUOps.o
 	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@.tmp
 	mv $@.tmp $@
 
+$(OUT)/NPU.o: MatmulCost.h
+
 $(OUT)/%.o: %.cpp NPU.h $(GEN) Makefile
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 

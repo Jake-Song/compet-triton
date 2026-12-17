@@ -197,3 +197,19 @@ def test_native_tile_selection_with_small_vmem():
     torch.testing.assert_close(program(*data), model(*data), atol=1e-4, rtol=1e-4)
     with pytest.raises(MemoryError, match="VMEM"):
         mt.compile_triton(projection_kernel, *data, hw=hw)
+
+
+def test_cost_model_respects_frontend_tiles():
+    data = inputs(77, 53, 85)
+    model = Projection()
+    graph = mt.compile_torch(model, *data, cost_model=True)
+    best = graph.kernel.estimated_cost
+    assert (best.tile, best.num_stages, best.swizzle) == ((32, 64, 16), 2, True)
+    assert best.total_cycles == 3696
+    pinned = mt.compile_torch(model, *data, tile=(32, 32, 16), cost_model=True)
+    triton_program = mt.compile_triton(projection_kernel, *data, cost_model=True)
+    assert pinned.kernel.cost_candidates == triton_program.kernel.cost_candidates
+    assert {c.tile for c in triton_program.kernel.cost_candidates} == {(32, 32, 16)}
+    for program in (graph, pinned, triton_program):
+        torch.testing.assert_close(program(*data), model(*data), atol=1e-4, rtol=1e-4)
+        assert program.kernel.estimated_cost.total_cycles == program.kernel.last_stats.total_cycles

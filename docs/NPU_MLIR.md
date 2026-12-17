@@ -53,7 +53,7 @@ torch.export → Torch-MLIR ────┐
 | 단계 | MLIR에서 하는 일 |
 |---|---|
 | `linalg.to_npu` | 정적 FP32 패턴의 연산과 피연산자를 검사하고, 행렬곱과 후처리를 `npu.matmul`에 담거나 벡터 연산을 DMA와 VPU의 SSA 연산으로 변환한다. |
-| `npu.tile` | 행렬곱의 BM, BN, BK, 슬롯 수를 확정한다. 입력 링과 누산기, bias가 사용할 공간을 검사한다. |
+| `npu.tile` | 행렬곱의 BM, BN, BK, 슬롯 수를 확정한다. 비용 모델을 켜면 스위즐도 함께 선택한다. 입력 링과 누산기, bias가 사용할 공간을 검사한다. |
 | `npu.layout` | A와 B의 XOR 주소 변환 폭을 정한다. 타일 너비에 맞지 않는 설정을 거부한다. |
 | `npu.allocate` | `npu.vmem_alloc`으로 A와 B의 링과 C 누산기를 배치한다. 각 결과는 `memref<슬롯x행x열xf32>` 타입이다. |
 | `npu.pipeline` | K축을 펼쳐 `npu.dma_load_2d → npu.wait → npu.mxu_matmul`로 연결한다. 선택한 후처리를 거쳐 `npu.dma_store_2d`로 저장한다. |
@@ -148,3 +148,42 @@ NaN 전파를 명시한다. [벡터 테스트](../tests/test_minitriton_frontend
 - 벡터는 `tile=(512,)`처럼 블록 크기만 지정한다. 기본 블록은 1024원소다.
   `hw=mt.NPUTargetConfig(tile_elems=128)`로 VMEM 내부의 하위 타일을 제어한다.
   [VPU 변환](../minitriton/conversion/vector_to_npu.py)은 검증된 Linalg를 직접 NPU dialect로 내린다.
+
+### 비용 모델로 행렬곱 타일 선택하기
+
+`cost_model=True`를 지정하면 [네이티브 npu.tile 패스](../minitriton/npu/mlir/NPU.cpp)가
+[비용 모델](../minitriton/npu/mlir/MatmulCost.h)로 후보를 평가한다. 컴파일 중에 입력 데이터를 읽거나
+후보별 커널을 실행할 필요가 없다. 기본값은 `False`로 기존 선택 정책을 유지한다.
+
+```python
+import minitriton as mt
+
+kernel = mt.compile_npu_matmul(64, 64, 128, cost_model=True)
+best = kernel.estimated_cost
+print(best.tile, best.num_stages, best.swizzle)  # (64, 64, 16) 2 True
+print(best.total_cycles, best.vmem_bytes)       # 2532 32768
+for candidate in kernel.cost_candidates[:3]:
+    print(candidate.tile, candidate.num_stages, candidate.total_cycles)
+```
+
+- `mt.compile_torch(model, *inputs, cost_model=True)`는 타일을 탐색한다. `tile=(BM, BN, BK)`를 지정하면 고정한다.
+- `mt.compile_triton(kernel, *inputs, cost_model=True)`는 TTIR 생성에 사용한 타일을 유지한다.
+- `mt.compile_npu_matmul`에서는 `block_m`, `block_n`, `block_k`를 개별적으로 고정할 수 있다.
+- 세 경로 모두 `num_stages`와 `swizzle`을 지정하면 해당 값을 유지한다. 고정한 조건을 만족하는 후보가 없으면 컴파일이 실패한다.
+
+MXU 한 변 길이가 D일 때 BM과 BN은 각각 D, 2D, 4D를, BK는 D, 2D를 시도한다.
+자동 슬롯 수는 1부터 `min(3, ceil(K / BK))`까지다. 선형 배치와 XOR 배치를 비교하며
+VMEM 용량을 초과하거나 XOR 주소 변환이 타일 범위를 벗어나는 조합은 제외한다.
+후보가 없으면 고정하지 않은 축에 한해 기준 크기 D를 절반씩 줄여 다시 탐색한다.
+예상 총 사이클이 같으면 VMEM 사용량이 작은 후보가 앞선다.
+
+비용은 출력 타일 하나의 **MXU 연산 + 뱅크 충돌 지연 + 입력 DMA 대기 + 후처리 + 출력 저장**에
+출력 타일 수를 곱한 값이다. 경계에서도 패딩된 타일 전체를 처리한다.
+슬롯이 S개라면 처음 S개의 DMA를 시각 0에 발행할 수 있다. 이후 타일 t의 DMA는 타일 t−S의
+MXU 연산이 끝나야 발행할 수 있다. 전송은 버스를 순서대로 사용하고 DMA 시작 지연은 서로 겹칠 수 있다.
+후처리에는 bias 전송과 VPU 연산을 포함한다.
+
+프런트엔드에서는 `program.kernel.estimated_cost`로 선택된 비용의 세부 항목을,
+`program.kernel.cost_candidates`로 순위를 확인한다. 선택된 총 사이클은 MLIR의
+`npu.estimated_cycles`에도 기록된다. 실행 후 `program.kernel.last_stats`와 대조할 수 있다.
+[검증 결과](NPU_IMPLEMENTATION_STATUS.md#cost-model)는 가상 단일 코어의 사이클 기준이다.

@@ -50,6 +50,11 @@ print(graph.linalg)
 print(graph.npuir)
 print(kernel.npuasm)
 
+# 비용 모델이 선택한 타일, 슬롯 수, 예상 사이클
+tuned = mt.compile_torch(Projection(), x, w, bias, cost_model=True)
+best = tuned.kernel.estimated_cost
+print(best.tile, best.num_stages, best.total_cycles)  # (32, 64, 16) 2 3696
+
 # 같은 모델을 torch.compile에서 직접 실행
 model = torch.compile(Projection(), backend=mt.npu_backend, fullgraph=True, dynamic=False)
 y = model(x, w, bias)

@@ -7,7 +7,7 @@ from minitriton.ir.matmul_ir import MatMulIR, SwizzleEncoding, analyze_sram_bank
 from minitriton.language import arange, constexpr, load, maximum, program_id, store
 from minitriton.npu import CompiledNPUKernel, NPUSimStats, NPUTargetConfig, compile_npu_kernel, compile_npu_ttir_module
 from minitriton.npu.frontends import NPUProgram, compile_torch, compile_triton, npu_backend
-from minitriton.npu.matmul_npu import CompiledNPUMatMul, NPUMatMulHWConfig, NPUMatMulStats, compile_npu_matmul
+from minitriton.npu.matmul_npu import CompiledNPUMatMul, MatMulCost, NPUMatMulHWConfig, NPUMatMulStats, compile_npu_matmul
 from minitriton.passes import fuse_ttir_kernels
 from minitriton.passes.matmul_opt import run_matmul_mlir_pipeline
 
@@ -17,6 +17,7 @@ __all__ = [
     "CompiledNPUKernel",
     "CompiledNPUMatMul",
     "JITFunction",
+    "MatMulCost",
     "MatMulIR",
     "NPUMatMulHWConfig",
     "NPUMatMulStats",

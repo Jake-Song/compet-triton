@@ -9,6 +9,26 @@ from minitriton.npu.mlir import compile_module
 
 
 @dataclass(frozen=True)
+class MatMulCost:
+    """Predicted costs for the whole GEMM and peak VMEM for one output tile."""
+
+    tile: tuple[int, int, int]
+    num_stages: int
+    swizzle: bool
+    vmem_bytes: int
+    mxu_compute_cycles: int
+    bank_conflict_stall_cycles: int
+    dma_wait_stall_cycles: int
+    epilogue_cycles: int
+    store_cycles: int
+
+    @property
+    def total_cycles(self) -> int:
+        return (self.mxu_compute_cycles + self.bank_conflict_stall_cycles +
+                self.dma_wait_stall_cycles + self.epilogue_cycles + self.store_cycles)
+
+
+@dataclass(frozen=True)
 class MatrixStep:
     opcode: str
     tile: int
@@ -30,15 +50,29 @@ def _function(m, n, k, bias, activation):
     }}"""
 
 
-def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module):
-    bm, bn, bk = tile or (2 * hw.mxu_dim, 2 * hw.mxu_dim, hw.mxu_dim)
-    options = dict(bm=bm, bn=bn, bk=bk, auto_tile=tile is None, swizzle=swizzle,
-                   stages=stages or 0, capacity=hw.vmem_size_bytes)
+def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, cost_model):
+    options = dict(stages=stages or 0, capacity=hw.vmem_size_bytes)
+    if cost_model:
+        bm, bn, bk = tile or (None, None, None)
+        options.update(cost_model=True, bm=bm or 0, bn=bn or 0, bk=bk or 0,
+                       swizzle=-1 if swizzle is None else swizzle,
+                       mxu_dim=hw.mxu_dim, vpu_width=hw.vpu_width,
+                       dma_startup_cycles=hw.dma_startup_cycles,
+                       dma_bytes_per_cycle=hw.dma_bytes_per_cycle,
+                       bank_conflict_penalty=hw.bank_conflict_penalty)
+    else:
+        bm, bn, bk = tile or (2 * hw.mxu_dim, 2 * hw.mxu_dim, hw.mxu_dim)
+        swizzle = True if swizzle is None else swizzle
+        options.update(bm=bm, bn=bn, bk=bk, auto_tile=tile is None, swizzle=swizzle)
     plan, trace = compile_module(
         _function(m, n, k, epilogue.bias, epilogue.activation) if module is None else module, options,
         ("npu.matmul" if module is None else "linalg.to_npu", "npu.tile", "npu.layout", "npu.allocate", "npu.pipeline"),
         pattern=epilogue.activation if module is not None else None,
     )
+    costs = ()
+    if cost_model:
+        costs = tuple(MatMulCost(**{**c, "tile": tuple(c["tile"])}) for c in plan["costs"])
+        swizzle = costs[0].swizzle
     ops = plan["ops"]
     a, b, c = (op for op in ops if op["op"] == "npu.vmem_alloc")
     slots, bm, bk = a["shape"]
@@ -83,4 +117,4 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module):
     a_offsets = [a["offset"] + i * a_bytes for i in range(slots)]
     b_offsets = [b["offset"] + i * b_bytes for i in range(slots)]
     return (ir, trace, tuple(steps), a_offsets, b_offsets, c["offset"], plan["bytes"],
-            type(epilogue)(bias, activation))
+            type(epilogue)(bias, activation), costs)

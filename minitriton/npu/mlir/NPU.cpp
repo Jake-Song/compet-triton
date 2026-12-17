@@ -1,5 +1,6 @@
 // Standalone driver keeps the upstream MLIR ABI isolated from IREE and Triton.
 #include "NPU.h"
+#include "MatmulCost.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -107,29 +108,56 @@ static LogicalResult convertLinalg(ModuleOp m) {
   return success();
 }
 
-static LogicalResult tileMatrix(ModuleOp module) {
+static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs) {
   MatmulOp mm = matmul(module);
   int64_t bm = number(module, "npu.bm"), bn = number(module, "npu.bn");
   int64_t bk = number(module, "npu.bk"), stages = number(module, "npu.stages");
   int64_t budget = number(module, "npu.capacity"), k = shape(mm.getA())[1];
-  if (bm <= 0 || bn <= 0 || bk <= 0 || stages < 0 ||
+  bool search = number(module, "npu.cost_model");
+  if (std::min({bm, bn, bk}) < (search ? 0 : 1) || stages < 0 ||
       std::max({bm, bn, bk, stages}) > INT32_MAX)
     return mm.emitOpError("invalid tile or stage count");
 
-  // The accumulator stays live through the epilogue. The bias reuses dead rings.
-  while (true) {
-    int64_t acc = bm * bn, pair = (bm + bn) * bk;
-    int64_t space = budget / 4 - acc;
-    int64_t bias = !mm.getBias() ? 0 : (shape(mm.getBias()).size() == 1 ? bn : acc);
-    if (space >= bias && space / pair >= std::max<int64_t>(1, stages)) {
-      if (!stages)
-        stages = std::min<int64_t>({3, space / pair, (k - 1) / bk + 1});
-      break;
+  if (search) {
+    MatrixProblem problem{
+        shape(mm.getA())[0], shape(mm.getB())[1], k,
+        mm.getBias() ? int64_t(shape(mm.getBias()).size()) : 0,
+        mm.getActivation() != "none", budget, number(module, "npu.mxu_dim"),
+        number(module, "npu.vpu_width"), number(module, "npu.dma_startup_cycles"),
+        number(module, "npu.dma_bytes_per_cycle"), number(module, "npu.bank_conflict_penalty")};
+    int64_t swizzle = number(module, "npu.swizzle");
+    if (budget <= 0 || problem.mxu <= 0 || problem.vpu <= 0 || problem.bandwidth <= 0 ||
+        problem.startup < 0 || problem.bankPenalty < 0 || swizzle < -1 || swizzle > 1 ||
+        std::max({problem.m, problem.n, k, problem.mxu, problem.startup,
+                  problem.bankPenalty, budget}) > INT32_MAX)
+      return mm.emitOpError("invalid cost model parameters");
+    if (swizzle == 1 && ((bn && !validXorWidth(bn)) || (bk && !validXorWidth(bk))))
+      return mm.emitOpError("XOR tile widths must be powers of two or multiples of 16");
+    costs = rankTiles(problem, bm, bn, bk, stages, swizzle);
+    if (costs.empty())
+      return mm.emitOpError("no legal tile within VMEM capacity or cycle range (overflow)");
+    const auto &best = costs.front();
+    bm = best.bm;
+    bn = best.bn;
+    bk = best.bk;
+    stages = best.stages;
+    set(module, "npu.swizzle", best.swizzle);
+    set(module, "npu.estimated_cycles", best.cycles());
+  } else {
+    while (true) {
+      int64_t acc = bm * bn, pair = (bm + bn) * bk;
+      int64_t bias = !mm.getBias() ? 0 : (shape(mm.getBias()).size() == 1 ? bn : acc);
+      int64_t slots = availableSlots(budget, acc, pair, bias);
+      if (slots >= std::max<int64_t>(1, stages)) {
+        if (!stages)
+          stages = std::min<int64_t>({3, slots, ceilRatio(k, bk)});
+        break;
+      }
+      if (!number(module, "npu.auto_tile") || bk == 1)
+        return mm.emitOpError("MultiBufferPass SRAM overflow: insufficient VMEM for rings and accumulator");
+      bk /= 2;
+      bm = bn = 2 * bk;
     }
-    if (!number(module, "npu.auto_tile") || bk == 1)
-      return mm.emitOpError("MultiBufferPass SRAM overflow: insufficient VMEM for rings and accumulator");
-    bk /= 2;
-    bm = bn = 2 * bk;
   }
   mm.setTile(ArrayRef<int64_t>{bm, bn, bk});
   mm.setStages(stages);
@@ -148,7 +176,7 @@ static LogicalResult layoutMatrix(ModuleOp module) {
   bool swizzle = number(module, "npu.swizzle");
   for (int i : {1, 2}) {
     int64_t cols = tile[i], phase = swizzle ? std::min<int64_t>(16, cols) : 1;
-    if (!llvm::isPowerOf2_64(phase) || cols % phase)
+    if (swizzle && !validXorWidth(cols))
       return mm.emitOpError("XOR tile widths must be powers of two or multiples of 16");
     set(mm, i == 2 ? "phase_a" : "phase_b", phase);
   }
@@ -336,6 +364,16 @@ struct NPUPass : PassWrapper<NPUPass<Run>, OperationPass<ModuleOp>> {
   }
 };
 
+// Keep the full ranking out of the lowered IR and the pass snapshots.
+struct TilePass : PassWrapper<TilePass, OperationPass<ModuleOp>> {
+  std::vector<MatrixCost> &costs;
+  explicit TilePass(std::vector<MatrixCost> &costs) : costs(costs) {}
+  void runOnOperation() override {
+    if (failed(tileMatrix(getOperation(), costs)))
+      signalPassFailure();
+  }
+};
+
 std::string printIR(ModuleOp module) {
   std::string text;
   llvm::raw_string_ostream os(text);
@@ -389,6 +427,7 @@ LogicalResult compile(ModuleOp m) {
       !llvm::hasSingleElement((*m.getOps<func::FuncOp>().begin()).getBody()))
     return m.emitError("expected one single-block kernel");
   Array snapshots;
+  std::vector<MatrixCost> costs;
   auto run = [&](std::unique_ptr<Pass> pass) {
     PassManager pm(m.getContext());
     pm.enableVerifier(true);
@@ -409,7 +448,7 @@ LogicalResult compile(ModuleOp m) {
     if (!llvm::hasSingleElement(body.getOps<MatmulOp>()) ||
         !llvm::hasSingleElement(body.without_terminator()))
       return m.emitError("expected a single matmul");
-    if (failed(run(std::make_unique<NPUPass<tileMatrix>>())) ||
+    if (failed(run(std::make_unique<TilePass>(costs))) ||
         failed(run(std::make_unique<NPUPass<layoutMatrix>>())) ||
         failed(run(std::make_unique<NPUPass<allocateMatrix>>())) ||
         failed(run(std::make_unique<NPUPass<pipelineMatrix>>())))
@@ -421,6 +460,17 @@ LogicalResult compile(ModuleOp m) {
       return failure();
   }
   Object plan = exportPlan(m);
+  if (!costs.empty()) {
+    Array ranking;
+    for (const auto &c : costs)
+      ranking.push_back(Object{{"tile", Array{c.bm, c.bn, c.bk}},
+                               {"num_stages", c.stages}, {"swizzle", c.swizzle},
+                               {"vmem_bytes", c.bytes}, {"mxu_compute_cycles", c.mxu},
+                               {"bank_conflict_stall_cycles", c.bank},
+                               {"dma_wait_stall_cycles", c.wait},
+                               {"epilogue_cycles", c.epilogue}, {"store_cycles", c.store}});
+    plan["costs"] = std::move(ranking);
+  }
   plan["snapshots"] = std::move(snapshots);
   llvm::outs() << llvm::json::Value(std::move(plan)) << "\n";
   return success();
