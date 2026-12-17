@@ -169,8 +169,11 @@ PYTHONPATH=. .venv/bin/python examples/vector_add_gpu_vs_npu.py
 # 3. MLIR 핵심 최적화(FMA/호이스팅/커널 융합/VMEM 재사용) 전후 비교
 PYTHONPATH=. .venv/bin/python examples/mlir_optimizations_demo.py
 
-# 4. 전체 테스트 (실제 LLVM FileCheck + RTX 2080 SUPER GPU + NPU 시뮬레이터)
-.venv/bin/pytest tests/test_minitriton_vector_add.py tests/test_minitriton_npu.py tests/test_minitriton_mlir_opts.py
+# 4. 2D MatMul: 타일링 + XOR 스위즐링 + 멀티버퍼링(S=1/2/3) + DMA 파이프라이닝 비교 (GPU & NPU)
+PYTHONPATH=. .venv/bin/python examples/matmul_tiling_swizzle_pipeline.py
+
+# 5. 전체 테스트 (실제 LLVM FileCheck + RTX 2080 SUPER GPU + NPU 시뮬레이터)
+.venv/bin/pytest tests/test_minitriton_vector_add.py tests/test_minitriton_npu.py tests/test_minitriton_mlir_opts.py tests/test_minitriton_matmul_opts.py
 ```
 
 ### 6.2 직접 코드를 건드려 보며 체감하는 실습 과제 5가지

@@ -66,12 +66,20 @@ Constant Folding, Strength Reduction(`* 1024 → << 10`), Scalar Pointer Hoistin
 PYTHONPATH=. .venv/bin/python examples/mlir_optimizations_demo.py
 ```
 
-### 4. 테스트 실행 (LLVM FileCheck + GPU + NPU)
+### 4. 2D MatMul 하드웨어 최적화 비교 (타일링 + XOR 스위즐링 + 멀티버퍼링 + DMA 파이프라이닝)
 
-GPU 백엔드, NPU 백엔드, 그리고 **MLIR FileCheck IR 단위 테스트**를 포함한 전체 테스트를 실행합니다.
+`S=1 (단일 버퍼, 비스위즐)` → `S=1 (XOR 스위즐)` → `S=2 (더블버퍼)` → `S=3 (트리플버퍼)` 4단계 최적화를 **실제 RTX 2080 SUPER GPU**와 **NPU MXU 시뮬레이터** 양쪽에서 비교 실행합니다.
 
 ```bash
-.venv/bin/pytest tests/test_minitriton_vector_add.py tests/test_minitriton_npu.py tests/test_minitriton_mlir_opts.py
+PYTHONPATH=. .venv/bin/python examples/matmul_tiling_swizzle_pipeline.py
+```
+
+### 5. 테스트 실행 (LLVM FileCheck + GPU + NPU)
+
+GPU 백엔드, NPU 백엔드, MLIR 최적화, 2D MatMul(타일링/스위즐/멀티버퍼/파이프라이닝) 테스트를 모두 실행합니다.
+
+```bash
+.venv/bin/pytest tests/test_minitriton_vector_add.py tests/test_minitriton_npu.py tests/test_minitriton_mlir_opts.py tests/test_minitriton_matmul_opts.py
 ```
 
 ---
@@ -181,12 +189,14 @@ minitriton/
     └── cuda_driver.py          # Layer 8 (GPU): CUDA Driver API (libcuda.so.1)
 
 examples/
-├── vector_add.py               # GPU 전체 레이어 출력 + 실행 스크립트
-├── vector_add_gpu_vs_npu.py    # 동일 커널의 GPU vs NPU 분기 비교 스크립트
-└── mlir_optimizations_demo.py  # MLIR 최적화(FMA/호이스팅/커널 융합/VMEM 재사용) 데모
+├── vector_add.py                     # GPU 전체 레이어 출력 + 실행 스크립트
+├── vector_add_gpu_vs_npu.py          # 동일 커널의 GPU vs NPU 분기 비교 스크립트
+├── mlir_optimizations_demo.py        # MLIR 최적화(FMA/호이스팅/커널 융합/VMEM 재사용) 데모
+└── matmul_tiling_swizzle_pipeline.py # 2D MatMul: 타일링+스위즐링+멀티버퍼링+DMA 파이프라이닝 비교
 
 tests/
 ├── test_minitriton_vector_add.py
 ├── test_minitriton_npu.py
-└── test_minitriton_mlir_opts.py
+├── test_minitriton_mlir_opts.py
+└── test_minitriton_matmul_opts.py
 ```
