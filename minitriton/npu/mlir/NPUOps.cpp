@@ -1,4 +1,6 @@
 #include "NPU.h"
+#include "MatmulCost.h"
+#include "VectorMemory.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -109,6 +111,15 @@ LogicalResult MXUOp::verify() {
   return success();
 }
 
+LogicalResult ReduceOp::verify() {
+  if (getPartials().size() < 2)
+    return emitOpError("expected multiple Split-K partials");
+  for (Value partial : getPartials())
+    if (!partial.getDefiningOp<MXUOp>() || partial.getType() != getResult().getType())
+      return emitOpError("expected matching MXU partials");
+  return success();
+}
+
 LogicalResult BiasOp::verify() {
   if (!validShape(getBias()) || (shape(getBias()).size() != 1 && shape(getBias()).size() != 2) ||
       getAcc().getType() != getResult().getType())
@@ -126,19 +137,53 @@ LogicalResult ReluOp::verify() {
 // Validate the entire K reduction once at the store, including the lifetime
 // between issue and the MXU's last read of each slot.
 LogicalResult Store2DOp::verify() {
+  auto module = (*this)->getParentOfType<ModuleOp>();
+  auto attr = [&](StringRef key) -> int64_t {
+    auto value = module->getAttrOfType<IntegerAttr>(key);
+    return value ? value.getInt() : 0;
+  };
+  // Legacy single-core programs carry no dispatch attributes.
+  bool hasGrid = module->hasAttr("npu.num_cores") || module->hasAttr("npu.split_k");
+  int64_t split = hasGrid ? attr("npu.split_k") : 1;
+  if (split < 1 || (hasGrid && split > attr("npu.num_cores")))
+    return emitOpError("invalid Split-K core count");
   llvm::DenseMap<uint64_t, Value> live;
+  SmallVector<Value> partials;
+  bool reduced = split == 1, biased = false, activated = false;
   Value acc;
   int64_t issued = 0, consumed = 0, expected = 0;
   for (Operation &op : *(*this)->getBlock()) {
     if (&op == getOperation())
       break;
     if (auto zero = dyn_cast<ZeroOp>(op)) {
+      if (acc) {
+        partials.push_back(acc);
+        if (!live.empty() || reduced || partials.size() >= split ||
+            consumed != splitStart(expected, split, partials.size()))
+          return emitOpError("invalid Split-K partition boundary");
+      }
       acc = zero.getResult();
     } else if (auto load = dyn_cast<Load2DOp>(op)) {
       if (load.getKTile() != issued++ || live.count(load.getSlot()))
         return emitOpError("out-of-order DMA or reuse of a live slot");
       live[load.getSlot()] = load.getTicket();
       expected = (shape(load.getA())[1] - 1) / shape(load.getARing())[2] + 1;
+      if (hasGrid && issued == 1) {
+        int64_t gm = attr("npu.group_m"), gn = attr("npu.group_n");
+        int64_t m = shape(load.getA())[0], n = shape(load.getB())[1], k = shape(load.getA())[1];
+        int64_t bm = shape(load.getARing())[1], bn = shape(load.getBRing())[2];
+        if (split > expected || gm < 1 || gn < 1 || gm > ceilRatio(m, bm) ||
+            gn > ceilRatio(n, bn) || attr("npu.mxu_dim") < 1)
+          return emitOpError("invalid tile grid or Split-K partition count");
+        int64_t shared = attr("npu.shared_sram_bytes");
+        int64_t mode = number(module, "npu.promotion", shared ? 3 : 0);
+        __int128 panel = (mode & 1 ? std::min<__int128>(m, __int128(gm) * bm) : 0) +
+                         (mode & 2 ? std::min<__int128>(n, __int128(gn) * bn) : 0);
+        if (mode < 0 || mode > 3 || shared < 0 || panel > shared / 4 / k)
+          return emitOpError("group exceeds shared SRAM capacity");
+        if (module->hasAttr("npu.shared_bytes") && panel * k * 4 != attr("npu.shared_bytes"))
+          return emitOpError("shared SRAM allocation does not match promoted panels");
+      }
       if (shape(getResult())[0] != shape(load.getA())[0] ||
           shape(getResult())[1] != shape(load.getB())[1])
         return emitOpError("incorrect output shape");
@@ -153,13 +198,24 @@ LogicalResult Store2DOp::verify() {
         return emitOpError("MXU consumes an unexpected DMA ticket");
       live.erase(load.getSlot());
       acc = mxu.getResult();
+    } else if (auto reduce = dyn_cast<ReduceOp>(op)) {
+      partials.push_back(acc);
+      if (reduced || consumed != expected || partials.size() != split ||
+          !llvm::equal(partials, reduce.getPartials()))
+        return emitOpError("expected all Split-K partials in order");
+      reduced = true;
+      acc = reduce.getResult();
     } else if (isa<BiasOp, ReluOp>(op)) {
-      if (op.getOperand(0) != acc || consumed != expected)
+      if (!reduced || op.getOperand(0) != acc || consumed != expected)
         return emitOpError("premature or disconnected epilogue");
+      if (activated || (biased && isa<BiasOp>(op)))
+        return emitOpError("duplicate or out-of-order epilogue");
+      biased |= isa<BiasOp>(op);
+      activated |= isa<ReluOp>(op);
       acc = op.getResult(0);
     }
   }
-  if (!expected || consumed != expected || !live.empty() || getInput() != acc)
+  if (!reduced || !expected || consumed != expected || !live.empty() || getInput() != acc)
     return emitOpError("incomplete K reduction");
   return success();
 }
@@ -169,11 +225,17 @@ static LogicalResult verifyVector(Operation *op, Value tile, int delay) {
     return op->emitOpError("expected a positive static vector width");
   auto step = op->getAttrOfType<IntegerAttr>("step");
   auto index = op->getAttrOfType<IntegerAttr>("tile_index");
-  if (step && (!index || step.getInt() != index.getInt() + delay))
+  auto module = op->getParentOfType<ModuleOp>();
+  if (index) {
+    int64_t tiles = number(module, "npu.tiles"), block = number(module, "npu.block");
+    if (tiles <= 0 || block <= 0 || block % tiles || shape(tile)[0] != block / tiles ||
+        index.getInt() < 0 || index.getInt() >= tiles)
+      return op->emitOpError("invalid vector tile shape or index");
+  }
+  if (step && (!index || (!number(module, "npu.serial") && step.getInt() != index.getInt() + delay)))
     return op->emitOpError("invalid pipeline step for tile");
   if (auto offset = op->getAttrOfType<IntegerAttr>("offset")) {
-    auto m = op->getParentOfType<ModuleOp>();
-    auto cap = m->getAttrOfType<IntegerAttr>("npu.capacity");
+    auto cap = module->getAttrOfType<IntegerAttr>("npu.capacity");
     if (!cap || offset.getInt() < 0 || offset.getInt() % 64 ||
         cap.getInt() < offset.getInt() || shape(tile)[0] > (cap.getInt() - offset.getInt()) / 4)
       return op->emitOpError("misaligned or out-of-bounds VMEM offset");
@@ -182,7 +244,97 @@ static LogicalResult verifyVector(Operation *op, Value tile, int delay) {
 }
 
 LogicalResult LoadOp::verify() { return verifyVector(*this, getResult(), 0); }
-LogicalResult StoreOp::verify() { return verifyVector(*this, getInput(), 2); }
+LogicalResult SpillOp::verify() {
+  if (!validShape(getInput()) || shape(getStorage()) != shape(getInput()))
+    return emitOpError("expected a matching FP32 spill buffer");
+  return success();
+}
+
+LogicalResult ReloadOp::verify() {
+  auto spill = getStorage().getDefiningOp<SpillOp>();
+  if (!spill || spill.getInput().getType() != getResult().getType() ||
+      number(spill, "tile_index") != number(*this, "tile_index"))
+    return emitOpError("expected a matching spill in the same tile");
+  return verifyVector(*this, getResult(), 0);
+}
+
+// Check allocation independently of the allocator's choice of physical slot.
+// The last store in the block sees the entire schedule, including its drain.
+LogicalResult StoreOp::verify() {
+  if (failed(verifyVector(*this, getInput(), 2)))
+    return failure();
+  auto module = (*this)->getParentOfType<ModuleOp>();
+  auto &body = *(*this)->getBlock();
+  // Untiled input and legacy programs have no liveness annotations.
+  if (!module->hasAttr("npu.serial") && !module->hasAttr("npu.peak_live_bytes"))
+    return success();
+  if (!isa<StoreOp>(body.getTerminator()->getPrevNode()))
+    return emitOpError("expected a final vector store");
+  if ((*this)->getNextNode() != body.getTerminator())
+    return success();
+
+  bool serial = number(module, "npu.serial");
+  bool compactInputs = number(module, "npu.compact_inputs");
+  if ((serial || compactInputs) && (!number(module, "npu.allow_spill") || !number(module, "npu.reuse")))
+    return emitOpError("unexpected vector memory fallback");
+  int64_t last = -1, ordinal = 0, stores = 0;
+  bool scheduled = (*this)->hasAttr("step");
+  for (auto *op : vectorOrder(body, true)) {
+    int64_t tile = number(op, "tile_index", -1);
+    if (tile < 0 || tile >= number(module, "npu.tiles") || (isa<StoreOp>(op) && tile != stores++))
+      return op->emitError("invalid vector tile index or store order");
+    for (auto input : op->getOperands())
+      if (!input.getType().isF32() &&
+          (!input.getDefiningOp() || number(input.getDefiningOp(), "tile_index", -1) != tile))
+        return op->emitError("unexpected cross-tile vector operand");
+    if (!serial && isa<SpillOp, ReloadOp>(op))
+      return op->emitError("spill transfers require serial steps");
+    if (scheduled != op->hasAttr("step"))
+      return op->emitError("incomplete vector schedule");
+    if (scheduled) {
+      int64_t step = number(op, "step");
+      if (step < last || (serial && step != ordinal++))
+        return op->emitError("invalid pipeline step order");
+      last = step;
+    }
+  }
+  if (stores != number(module, "npu.tiles"))
+    return emitOpError("missing vector tile store");
+
+  int64_t bytes = shape(getInput())[0] * 4;
+  std::map<int64_t, int64_t> vmem, scratch;
+  std::multiset<int64_t> liveEnds;
+  int64_t peak = 0;
+  for (const auto &life : vectorLifetimes(body, serial, compactInputs)) {
+    auto *op = life.op;
+    if (number(op, "live_begin", -1) != life.begin || number(op, "live_end", -1) != life.end)
+      return op->emitError("invalid buffer lifetime");
+    bool hbm = life.external();
+    int64_t offset = number(op, hbm ? "hbm_offset" : "offset", -1);
+    int64_t cap = number(module, hbm ? "npu.spill_bytes" : "npu.bytes");
+    if (offset < 0 || offset % (hbm ? 4 : 64) || cap < offset || bytes > cap - offset)
+      return op->emitError("misaligned or out-of-bounds buffer");
+    if (!hbm) {
+      liveEnds.erase(liveEnds.begin(), liveEnds.lower_bound(life.begin));
+      liveEnds.insert(life.end);
+      peak = std::max<int64_t>(peak, liveEnds.size());
+    }
+    auto &occupied = hbm ? scratch : vmem;
+    // All tiles have the same width. Retain the most recent end for each address.
+    for (auto it = occupied.upper_bound(offset - bytes);
+         it != occupied.end() && it->first < offset + bytes; ++it)
+      if (it->second >= life.begin)
+        return op->emitError("overlapping live buffers");
+    occupied[offset] = life.end;
+  }
+  int64_t used = vmem.empty() ? 0 : vmem.rbegin()->first + bytes;
+  int64_t spilled = scratch.empty() ? 0 : scratch.rbegin()->first + bytes;
+  if (used != number(module, "npu.bytes", -1) || spilled != number(module, "npu.spill_bytes", -1) ||
+      peak * bytes != number(module, "npu.peak_live_bytes", -1) ||
+      used - int64_t(vmem.size()) * bytes != number(module, "npu.padding_bytes", -1))
+    return emitOpError("inconsistent vector allocation statistics");
+  return success();
+}
 
 static LogicalResult verifyVPU(Operation *op) {
   Type result = op->getResult(0).getType();

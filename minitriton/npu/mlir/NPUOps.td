@@ -58,6 +58,13 @@ def MXUOp : NPU_Op<"mxu_matmul"> {
   let results = (outs Matrix:$result);
   let hasVerifier = 1;
 }
+// Each input ends a contiguous K slice on a distinct logical core.
+// Gather in slice order onto core zero of this output tile's assigned set.
+def ReduceOp : NPU_Op<"reduce"> {
+  let arguments = (ins Variadic<Matrix>:$partials);
+  let results = (outs Matrix:$result);
+  let hasVerifier = 1;
+}
 def BiasOp : NPU_Op<"vpu_bias"> {
   let arguments = (ins Matrix:$acc, AnyTensor:$bias);
   let results = (outs Matrix:$result);
@@ -80,6 +87,18 @@ def LoadOp : NPU_Op<"dma_load"> {
   let hasVerifier = 1;
   let arguments = (ins StrAttr:$hbm);
   let results = (outs Tile:$result);
+}
+// A spill creates a private HBM allocation; reloads consume that exact SSA
+// handle. Neither operation changes the external kernel parameter list.
+def SpillOp : NPU_Op<"spill"> {
+  let arguments = (ins Tile:$input);
+  let results = (outs MemRefOf<[F32]>:$storage);
+  let hasVerifier = 1;
+}
+def ReloadOp : NPU_Op<"reload"> {
+  let arguments = (ins MemRefOf<[F32]>:$storage);
+  let results = (outs Tile:$result);
+  let hasVerifier = 1;
 }
 class BinaryOp<string mnemonic> : NPU_Op<mnemonic> {
   let arguments = (ins LaneInput:$lhs, LaneInput:$rhs);

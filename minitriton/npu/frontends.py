@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from minitriton.npu.compiler import CompiledNPUKernel
 from minitriton.npu.ir import NPUTargetConfig
-from minitriton.npu.matmul_npu import CompiledNPUMatMul, NPUMatMulHWConfig
+from minitriton.npu.matmul_npu import CompiledNPUMatMul, MatMulPolicy, NPUMatMulHWConfig
 from minitriton.passes.pass_manager import PassSnapshot
 
 if TYPE_CHECKING:
@@ -69,12 +69,12 @@ class NPUProgram:
         return out
 
 
-def _compile(frontend, source, inputs, tile, num_stages, swizzle, hw, cost_model):
+def _compile(frontend, source, inputs, tile, num_stages, swizzle, hw, policy):
     shapes = _shapes(inputs)
     vector = len(shapes[0]) == 1
     if vector:
-        if cost_model:
-            raise ValueError("cost_model applies only to matrix kernels")
+        if policy != MatMulPolicy():
+            raise ValueError("cost_model, autotune, split_k, tail_policy, load_balance and memory_policy apply only to matrix kernels")
         if num_stages is not None or swizzle is False:
             raise ValueError("num_stages and swizzle apply only to matrix kernels")
         tile = (1024,) if tile is None else tile
@@ -104,13 +104,15 @@ def _compile(frontend, source, inputs, tile, num_stages, swizzle, hw, cost_model
             from minitriton.frontend.triton import import_triton
             module, trace = import_triton(source, shapes, tile)
         kernel = lower_to_npu(module, trace, shapes, hw=hw,
-                              tile=tile, num_stages=num_stages, swizzle=swizzle, cost_model=cost_model)
+                              tile=tile, num_stages=num_stages, swizzle=swizzle, policy=policy)
     return NPUProgram(shapes, kernel, trace)
 
 
-def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=None, cost_model=False) -> NPUProgram:
+def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=None, cost_model=False,
+                  autotune=False, split_k=None, tail_policy="pad", load_balance=True, memory_policy=None) -> NPUProgram:
     """Export a module or import an ExportedProgram for static FP32 inference."""
-    return _compile("torch", model, inputs, tile, num_stages, swizzle, hw, cost_model)
+    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy)
+    return _compile("torch", model, inputs, tile, num_stages, swizzle, hw, policy)
 
 
 def npu_backend(graph_module, example_inputs):
@@ -124,6 +126,8 @@ def npu_backend(graph_module, example_inputs):
     return run
 
 
-def compile_triton(kernel, *inputs, tile=None, num_stages=None, swizzle=None, hw=None, cost_model=False) -> NPUProgram:
+def compile_triton(kernel, *inputs, tile=None, num_stages=None, swizzle=None, hw=None, cost_model=False,
+                   autotune=False, split_k=None, tail_policy="pad", load_balance=True, memory_policy=None) -> NPUProgram:
     """Import a masked vector kernel or a block-pointer GEMM from @triton.jit."""
-    return _compile("triton", kernel, inputs, tile, num_stages, swizzle, hw, cost_model)
+    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy)
+    return _compile("triton", kernel, inputs, tile, num_stages, swizzle, hw, policy)

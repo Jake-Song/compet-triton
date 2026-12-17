@@ -21,6 +21,30 @@ class NPUTargetConfig:
     dma_bytes_per_cycle: int = 64     # HBM <-> VMEM DMA bandwidth (bytes/cycle)
     dma_startup_cycles: int = 20      # Fixed HBM DMA startup latency
     vpu_op_latency: int = 4           # VPU pipeline latency per op
+    allow_spill: bool = False         # Permit serial fallback and private HBM temporaries
+
+
+@dataclass(frozen=True)
+class BufferLifetime:
+    """Inclusive issue/read/write ticks of one SSA definition."""
+
+    opcode: str
+    tile: int
+    space: str
+    offset_bytes: int
+    size_bytes: int
+    begin: int
+    end: int
+
+
+@dataclass(frozen=True)
+class VectorMemoryPlan:
+    buffers: tuple[BufferLifetime, ...]
+    peak_live_bytes: int
+    padding_bytes: int
+    spill_bytes: int
+    serial: bool
+    compact_inputs: bool
 
 
 @dataclass
@@ -46,9 +70,9 @@ class NPUOp:
 
     @property
     def unit(self) -> str:
-        if self.opcode == "npu.dma_load":
+        if self.opcode in ("npu.dma_load", "npu.reload"):
             return "DMA_LD"
-        if self.opcode == "npu.dma_store":
+        if self.opcode in ("npu.dma_store", "npu.spill"):
             return "DMA_ST"
         if self.opcode.startswith("npu.vpu_"):
             return "VPU"
@@ -85,6 +109,7 @@ class NPUModule:
     num_subtiles: int = 1
     double_buffered: bool = False
     mlir_text: str = ""
+    memory_plan: VectorMemoryPlan | None = None
 
     def slot_map(self) -> dict[str, VMEMSlot]:
         return {s.name: s for s in self.vmem_slots}

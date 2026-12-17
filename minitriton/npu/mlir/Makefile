@@ -11,11 +11,12 @@ LDLIBS := -lMLIR -lLLVM-20
 GEN := $(addprefix $(OUT)/,dialect-decls.inc dialect-defs.inc typedef-decls.inc typedef-defs.inc op-decls.inc op-defs.inc)
 all: $(OUT)/npu-opt
 
-$(OUT)/npu-opt: $(OUT)/NPU.o $(OUT)/NPUOps.o
+$(OUT)/npu-opt: $(OUT)/NPU.o $(OUT)/NPUOps.o $(OUT)/VectorMemory.o
 	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@.tmp
 	mv $@.tmp $@
 
-$(OUT)/NPU.o: MatmulCost.h
+$(OUT)/NPU.o $(OUT)/NPUOps.o: MatmulCost.h
+$(OUT)/NPUOps.o $(OUT)/VectorMemory.o: VectorMemory.h
 
 $(OUT)/%.o: %.cpp NPU.h $(GEN) Makefile
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@

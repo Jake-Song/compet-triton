@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import struct
 
-from minitriton.npu.ir import NPUModule, NPUOp, VLIWBundle, VMEMSlot
+from minitriton.npu.ir import BufferLifetime, NPUModule, NPUOp, VectorMemoryPlan, VLIWBundle, VMEMSlot
 from minitriton.npu.mlir import compile_module
 
 
@@ -42,20 +42,27 @@ class VectorBuilder:
 
 def lower_vector_ir(body, target, block_size, name, params, length, reuse, origin, *, pattern=None):
     """Translate the final, verified SSA schedule into simulator operands."""
-    if min(block_size, target.tile_elems, target.vpu_width, target.dma_bytes_per_cycle) <= 0:
-        raise ValueError("NPU vector dimensions and bandwidth must be positive")
+    dims = (block_size, target.tile_elems, target.vpu_width, target.dma_bytes_per_cycle, target.vmem_size_bytes)
+    if any(type(d) is not int or d <= 0 for d in dims):
+        raise ValueError("NPU vector dimensions, capacity and bandwidth must be positive integers")
+    if any(type(d) is not int or d < 0 for d in (target.dma_startup_cycles, target.vpu_op_latency)):
+        raise ValueError("NPU latency must be a nonnegative integer")
+    if type(target.allow_spill) is not bool or type(reuse) is not bool:
+        raise ValueError("allow_spill and reuse_intermediate_buffers must be boolean")
     plan, trace = compile_module(
-        body, dict(block=block_size, width=target.tile_elems, capacity=target.vmem_size_bytes, reuse=reuse),
+        body, dict(block=block_size, width=target.tile_elems, capacity=target.vmem_size_bytes,
+                   reuse=reuse, allow_spill=target.allow_spill),
         (origin, "npu.sram_tiling", "npu.static_sram_alloc", "npu.dma_double_buffer_vliw"), pattern=pattern,
     )
     tiles = plan["tiles"]
     width = block_size // tiles
     bundles = []
-    for step in range(tiles + 2):
+    serial = plan["serial"]
+    for step in range(1 + max(op.get("step", -1) for op in plan["ops"])):
         phase = "prologue" if step == 0 else "epilogue" if step >= tiles else "steady"
         if tiles == 1 and step == 1:
             phase = "compute"
-        bundles.append(VLIWBundle(step_idx=step, phase=phase))
+        bundles.append(VLIWBundle(step_idx=step, phase="serial" if serial else phase))
 
     slots = {}
 
@@ -65,9 +72,16 @@ def lower_vector_ir(body, target, block_size, name, params, length, reuse, origi
             slots[offset] = VMEMSlot(f"vmem_{offset:04x}", width, offset_bytes=offset)
         return slots[offset].name
 
+    buffers = tuple(
+        BufferLifetime(op["op"], op["tile_index"], "hbm" if "hbm_offset" in op else "vmem",
+                       op.get("offset", op.get("hbm_offset")), width * 4, op["live_begin"], op["live_end"])
+        for op in plan["ops"] if "live_begin" in op
+    )
+    memory = VectorMemoryPlan(buffers, plan["peak_live_bytes"], plan["padding_bytes"], plan["spill_bytes"],
+                              serial, plan["compact_inputs"])
     result = NPUModule(
         name, target, block_size, params, length, vliw_bundles=bundles,
-        total_vmem_bytes=plan["bytes"], num_subtiles=tiles, double_buffered=tiles > 1,
+        total_vmem_bytes=plan["bytes"], num_subtiles=tiles, double_buffered=tiles > 1 and not serial, memory_plan=memory,
         mlir_text=trace[-1].ir_text,
     )
     for node in plan["ops"]:
@@ -76,11 +90,19 @@ def lower_vector_ir(body, target, block_size, name, params, length, reuse, origi
             continue
         bundle = bundles[node["step"]]
         tile = node["tile_index"]
-        attrs = dict(tile_idx=tile, tile_elems=width, slot_idx=tile % 2)
+        attrs = dict(tile_idx=tile, tile_elems=width, slot_idx=0 if serial else tile % 2)
         sources = [plan["ops"][i] for i in node["inputs"]]
-        if opcode in ("npu.dma_load", "npu.dma_store"):
-            attrs.update(hbm_param=node["hbm"], tile_offset=tile * width)
-            if opcode == "npu.dma_load":
+        if opcode in ("npu.dma_load", "npu.dma_store", "npu.spill", "npu.reload"):
+            attrs["tile_offset"] = tile * width
+            if opcode == "npu.spill":
+                attrs["spill_offset"] = node["hbm_offset"]
+            elif opcode == "npu.reload":
+                attrs["spill_offset"] = sources[0]["hbm_offset"]
+            else:
+                attrs["hbm_param"] = node["hbm"]
+                if node.get("reread"):
+                    attrs["reread"] = True
+            if opcode in ("npu.dma_load", "npu.reload"):
                 attrs["vmem_dst"] = slot(node)
                 unit = bundle.dma_loads
             else:

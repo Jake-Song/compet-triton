@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/Dialect.h"
 #include "mlir/IR/OpDefinition.h"
 
@@ -11,6 +12,18 @@
 #include "op-decls.inc"
 
 namespace npu {
+mlir::LogicalResult allocateVector(mlir::ModuleOp module);
+mlir::LogicalResult scheduleVector(mlir::ModuleOp module);
+
+inline int64_t number(mlir::Operation *op, llvm::StringRef key, int64_t fallback = 0) {
+  auto attr = op->getAttrOfType<mlir::IntegerAttr>(key);
+  return attr ? attr.getInt() : fallback;
+}
+
+inline void set(mlir::Operation *op, llvm::StringRef key, int64_t value) {
+  op->setAttr(key, mlir::Builder(op->getContext()).getI64IntegerAttr(value));
+}
+
 inline llvm::ArrayRef<int64_t> shape(mlir::Value v) {
   return mlir::cast<mlir::ShapedType>(v.getType()).getShape();
 }

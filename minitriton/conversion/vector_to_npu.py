@@ -30,5 +30,5 @@ def lower_vector(module, trace, shapes, block_size, hw):
         constexprs={"BLOCK_SIZE": block_size}, python_source="", python_ast="",
         raw_ttir="", ttir="", ttir_pass_trace=[], npuir=mod.dump(), npu_pass_trace=snapshots,
         npuasm=art.npuasm, binary=art.binary, total_vmem_bytes=art.total_vmem_bytes,
-        num_bundles=art.num_bundles, double_buffered=mod.double_buffered,
+        num_bundles=art.num_bundles, double_buffered=mod.double_buffered, memory_plan=mod.memory_plan,
     )

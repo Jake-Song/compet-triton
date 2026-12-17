@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from minitriton.ir.matmul_ir import MatMulIR, SwizzleEncoding, analyze_sram_bank_conflicts
 from minitriton.npu.mlir import compile_module
 
+# Bits 0 and 1 of the native promotion mask select A and B respectively.
+PLACEMENTS = ("direct", "shared_a", "shared_b", "shared")
+
 
 @dataclass(frozen=True)
 class MatMulCost:
@@ -21,11 +24,21 @@ class MatMulCost:
     dma_wait_stall_cycles: int
     epilogue_cycles: int
     store_cycles: int
+    split_k: int = 1
+    reduction_cycles: int = 0
+    shared_load_cycles: int = 0
+    makespan: int | None = None
+    memory_policy: str = "direct"
+    shared_sram_bytes: int = 0
+    hbm_bytes_read: int = 0
 
     @property
     def total_cycles(self) -> int:
+        if self.makespan is not None:
+            return self.makespan
         return (self.mxu_compute_cycles + self.bank_conflict_stall_cycles +
-                self.dma_wait_stall_cycles + self.epilogue_cycles + self.store_cycles)
+                self.dma_wait_stall_cycles + self.epilogue_cycles + self.store_cycles +
+                self.reduction_cycles + self.shared_load_cycles)
 
 
 @dataclass(frozen=True)
@@ -33,6 +46,34 @@ class MatrixStep:
     opcode: str
     tile: int
     slot: int
+
+
+@dataclass(frozen=True)
+class MatrixGrid:
+    """Output tile groups, logical core IDs and verified per-partition programs."""
+
+    group: tuple[int, int]
+    assignments: tuple[tuple[int, ...], ...]  # (pid_m, pid_n, owner, *peers)
+    partitions: tuple[tuple[MatrixStep, ...], ...]
+    balanced: bool
+    shrink: bool
+    memory_policy: str
+
+    @property
+    def promote_a(self):
+        return self.memory_policy in ("shared_a", "shared")
+
+    @property
+    def promote_b(self):
+        return self.memory_policy in ("shared_b", "shared")
+
+    def jobs(self, ir):
+        if self.assignments:
+            yield from self.assignments
+        else:  # Compact representation of the default single-core grid.
+            for i in range((ir.m + ir.block_m - 1) // ir.block_m):
+                for j in range((ir.n + ir.block_n - 1) // ir.block_n):
+                    yield i, j, 0
 
 
 def _function(m, n, k, bias, activation):
@@ -50,16 +91,22 @@ def _function(m, n, k, bias, activation):
     }}"""
 
 
-def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, cost_model):
-    options = dict(stages=stages or 0, capacity=hw.vmem_size_bytes)
-    if cost_model:
+def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, policy):
+    placement = policy.memory_policy or ("shared" if hw.shared_sram_bytes else "direct")
+    options = dict(stages=stages or 0, capacity=hw.vmem_size_bytes,
+                   promotion=-1 if placement == "auto" else PLACEMENTS.index(placement),
+                   mxu_dim=hw.mxu_dim, vpu_width=hw.vpu_width, num_cores=hw.num_cores,
+                   dma_startup_cycles=hw.dma_startup_cycles, dma_bytes_per_cycle=hw.dma_bytes_per_cycle,
+                   bank_conflict_penalty=hw.bank_conflict_penalty,
+                   interconnect_startup_cycles=hw.interconnect_startup_cycles,
+                   interconnect_bytes_per_cycle=hw.interconnect_bytes_per_cycle,
+                   shared_sram_bytes=hw.shared_sram_bytes, shared_bytes_per_cycle=hw.shared_bytes_per_cycle,
+                   split_k=policy.split_k or (0 if policy.search else 1),
+                   shrink=policy.tail_policy == "shrink", load_balance=policy.load_balance)
+    if policy.search:
         bm, bn, bk = tile or (None, None, None)
         options.update(cost_model=True, bm=bm or 0, bn=bn or 0, bk=bk or 0,
-                       swizzle=-1 if swizzle is None else swizzle,
-                       mxu_dim=hw.mxu_dim, vpu_width=hw.vpu_width,
-                       dma_startup_cycles=hw.dma_startup_cycles,
-                       dma_bytes_per_cycle=hw.dma_bytes_per_cycle,
-                       bank_conflict_penalty=hw.bank_conflict_penalty)
+                       swizzle=-1 if swizzle is None else swizzle)
     else:
         bm, bn, bk = tile or (2 * hw.mxu_dim, 2 * hw.mxu_dim, hw.mxu_dim)
         swizzle = True if swizzle is None else swizzle
@@ -70,8 +117,11 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, cos
         pattern=epilogue.activation if module is not None else None,
     )
     costs = ()
-    if cost_model:
-        costs = tuple(MatMulCost(**{**c, "tile": tuple(c["tile"])}) for c in plan["costs"])
+    if "costs" in plan:
+        for entry in plan["costs"]:
+            entry["tile"] = tuple(entry["tile"])
+            entry["memory_policy"] = PLACEMENTS[entry.pop("promotion")]
+        costs = tuple(MatMulCost(**c) for c in plan["costs"])
         swizzle = costs[0].swizzle
     ops = plan["ops"]
     a, b, c = (op for op in ops if op["op"] == "npu.vmem_alloc")
@@ -92,10 +142,13 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, cos
         bank_conflicts_b_after=analyze_sram_bank_conflicts(bk, bn, swizzle=sb),
         mlir_text=trace[-1].ir_text,
     )
-    steps = []
+    partitions = []
     bias = activation = "none"
     for op in ops:
         command = op["op"]
+        if command == "npu.zero":
+            partitions.append([])
+            continue
         if command == "npu.dma_load_2d":
             load = op
         elif command == "npu.wait":
@@ -109,12 +162,14 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, cos
         elif command == "npu.vpu_relu":
             activation = op["mode"]
             continue
-        elif command in ("npu.vmem_alloc", "npu.zero", "npu.dma_store_2d"):
+        elif command in ("npu.vmem_alloc", "npu.reduce", "npu.dma_store_2d"):
             continue
         else:
             raise ValueError(f"Unknown NPU operation {command}")
-        steps.append(MatrixStep(command, load["kTile"], load["slot"]))
+        partitions[-1].append(MatrixStep(command, load["kTile"], load["slot"]))
     a_offsets = [a["offset"] + i * a_bytes for i in range(slots)]
     b_offsets = [b["offset"] + i * b_bytes for i in range(slots)]
-    return (ir, trace, tuple(steps), a_offsets, b_offsets, c["offset"], plan["bytes"],
+    grid = MatrixGrid(tuple(plan["group"]), tuple(map(tuple, plan["grid"])),
+                      tuple(map(tuple, partitions)), plan["balanced"], plan["shrink"], PLACEMENTS[plan["promotion"]])
+    return (ir, trace, grid, a_offsets, b_offsets, c["offset"], plan["bytes"],
             type(epilogue)(bias, activation), costs)

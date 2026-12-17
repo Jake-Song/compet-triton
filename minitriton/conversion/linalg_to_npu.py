@@ -3,7 +3,7 @@
 from iree.compiler import ir
 
 from minitriton.ir.linalg import gemm_module, optimize
-from minitriton.npu.matmul_npu import MatMulEpilogue, _compile_matmul
+from minitriton.npu.matmul_npu import MatMulEpilogue, MatMulPolicy, _compile_matmul
 from minitriton.passes.pass_manager import PassSnapshot
 
 
@@ -21,7 +21,7 @@ def _match_epilogue(module, shapes):
     raise ValueError("Unsupported Linalg graph: expected A @ B, optional bias add, then optional ReLU")
 
 
-def lower_to_npu(module, trace, shapes, *, hw, tile, num_stages, swizzle, cost_model=False):
+def lower_to_npu(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy=MatMulPolicy()):
     module.operation.verify()
     trace.append(PassSnapshot("input.linalg", str(module)))
     optimize(module)
@@ -32,7 +32,7 @@ def lower_to_npu(module, trace, shapes, *, hw, tile, num_stages, swizzle, cost_m
     epilogue = _match_epilogue(module, shapes)
     (m, k), (_, n), *_ = shapes
     kernel = _compile_matmul("matmul_kernel", m, n, k, tile, num_stages, swizzle, hw, epilogue, module,
-                             cost_model=cost_model)
+                             policy=policy)
     trace.extend(kernel.pass_trace)
     trace.append(PassSnapshot("npu.mxu_vpu", kernel.npuasm))
     return kernel

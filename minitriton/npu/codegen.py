@@ -42,6 +42,8 @@ def emit_npu_assembly_and_binary(mod: NPUModule) -> NPUProgramArtifact:
         "",
         "; --- Static VMEM Scratchpad Map ---",
     ]
+    if mod.memory_plan and mod.memory_plan.spill_bytes:
+        asm_lines.append(f".spill_bytes {mod.memory_plan.spill_bytes}")
     for s in mod.vmem_slots:
         asm_lines.append(f".vmem %{s.name:<14} = 0x{s.offset_bytes:04x}  ; {s.num_elems}xf32 ({s.size_bytes}B)")
 
@@ -62,22 +64,26 @@ def emit_npu_assembly_and_binary(mod: NPUModule) -> NPUProgramArtifact:
             "dma_stores": [],
         }
 
-        for op in bundle.dma_loads:
-            dst = slots[op.attrs["vmem_dst"]]
-            off = int(op.attrs["tile_offset"])
-            n = int(op.attrs["tile_elems"])
-            hbm = op.attrs["hbm_param"]
-            asm_lines.append(
-                f"    DMA.LD.ASYNC  vmem[0x{dst.offset_bytes:04x}], hbm[{hbm} + pid*{mod.block_size} + {off}], len={n} ;"
-            )
-            b_dict["dma_loads"].append(
-                {
-                    "hbm_param": hbm,
-                    "vmem_offset": dst.offset_bytes,
-                    "tile_offset": off,
-                    "tile_elems": n,
-                }
-            )
+        def encode_dma(op, load):
+            a = op.attrs
+            slot = slots[a["vmem_dst" if load else "vmem_src"]]
+            vmem = f"vmem[0x{slot.offset_bytes:04x}]"
+            entry = dict(vmem_offset=slot.offset_bytes, tile_offset=a["tile_offset"], tile_elems=a["tile_elems"])
+            if "spill_offset" in a:
+                entry["spill_offset"] = a["spill_offset"]
+                hbm = f"scratch[0x{a['spill_offset']:04x}]"
+                mnemonic = "DMA.RELOAD" if load else "DMA.SPILL"
+            else:
+                entry["hbm_param"] = a["hbm_param"]
+                hbm = f"hbm[{a['hbm_param']} + pid*{mod.block_size} + {a['tile_offset']}]"
+                mnemonic = "DMA.LD.ASYNC" if load else "DMA.ST.ASYNC"
+                if a.get("reread"):
+                    entry["reread"] = True
+            dst, src = (vmem, hbm) if load else (hbm, vmem)
+            asm_lines.append(f"    {mnemonic}  {dst}, {src}, len={a['tile_elems']} ;")
+            return entry
+
+        b_dict["dma_loads"] = [encode_dma(op, True) for op in bundle.dma_loads]
 
         for op in bundle.vpu_ops:
             dst = slots[op.attrs["vmem_dst"]]
@@ -111,22 +117,7 @@ def emit_npu_assembly_and_binary(mod: NPUModule) -> NPUProgramArtifact:
                     {"opcode": op.opcode, "dst_offset": dst.offset_bytes, **dl, **dr, "tile_elems": n}
                 )
 
-        for op in bundle.dma_stores:
-            src = slots[op.attrs["vmem_src"]]
-            off = int(op.attrs["tile_offset"])
-            n = int(op.attrs["tile_elems"])
-            hbm = op.attrs["hbm_param"]
-            asm_lines.append(
-                f"    DMA.ST.ASYNC  hbm[{hbm} + pid*{mod.block_size} + {off}], vmem[0x{src.offset_bytes:04x}], len={n} ;"
-            )
-            b_dict["dma_stores"].append(
-                {
-                    "hbm_param": hbm,
-                    "vmem_offset": src.offset_bytes,
-                    "tile_offset": off,
-                    "tile_elems": n,
-                }
-            )
+        b_dict["dma_stores"] = [encode_dma(op, False) for op in bundle.dma_stores]
 
         asm_lines.append("  }")
         asm_lines.append("  SYNC.BARRIER")
@@ -150,6 +141,7 @@ def emit_npu_assembly_and_binary(mod: NPUModule) -> NPUProgramArtifact:
         "hbm_params": mod.hbm_params,
         "length_param": mod.length_param,
         "total_vmem_bytes": mod.total_vmem_bytes,
+        "spill_bytes": mod.memory_plan.spill_bytes if mod.memory_plan else 0,
         "double_buffered": mod.double_buffered,
         "bundles": ir_bundles_json,
     }

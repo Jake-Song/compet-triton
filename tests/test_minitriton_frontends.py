@@ -213,3 +213,62 @@ def test_cost_model_respects_frontend_tiles():
     for program in (graph, pinned, triton_program):
         torch.testing.assert_close(program(*data), model(*data), atol=1e-4, rtol=1e-4)
         assert program.kernel.estimated_cost.total_cycles == program.kernel.last_stats.total_cycles
+
+
+def test_autotune_preserves_triton_tile_and_common_multicore_execution():
+    data = inputs(35, 21, 49)
+    model = Projection()
+    options = dict(tile=(32, 32, 16), hw=mt.NPUMatMulHWConfig(num_cores=3, shared_sram_bytes=16384),
+                   num_stages=2, split_k=2, autotune=True, tail_policy="shrink")
+    graph = mt.compile_torch(model, *data, **options)
+    triton_program = mt.compile_triton(projection_kernel, *data, **options)
+    assert graph.npuir == triton_program.npuir
+    assert graph.kernel.autotune_results == triton_program.kernel.autotune_results
+    for program in (graph, triton_program):
+        assert len(program.kernel.autotune_results) == 2
+        assert program.kernel.estimated_cost.tile == options["tile"]
+        assert program.kernel.split_k == 2
+        torch.testing.assert_close(program(*data), model(*data), atol=1e-4, rtol=1e-4)
+    with pytest.raises(ValueError, match="matrix kernels"):
+        mt.compile_triton(vector_add, data[2], data[2], autotune=True)
+
+
+def test_automatic_tile_fits_shared_panels_while_fixed_tile_is_rejected():
+    data = inputs(35, 21, 49)
+    hw = mt.NPUMatMulHWConfig(shared_sram_bytes=4 * 49 * (16 + 16))
+    program = mt.compile_torch(Projection(), *data, hw=hw)
+    ir = program.kernel.ir
+    assert (ir.block_m, ir.block_n, ir.block_k) == (16, 16, 8)
+    torch.testing.assert_close(program(*data), Projection()(*data), atol=1e-4, rtol=1e-4)
+    assert program.kernel.last_stats.shared_sram_used_bytes == hw.shared_sram_bytes
+    with pytest.raises(MemoryError, match="shared SRAM"):
+        mt.compile_triton(projection_kernel, *data, hw=hw)
+
+
+def test_vector_frontends_share_serial_memory_fallback():
+    class Add(torch.nn.Module):
+        def forward(self, x, y):
+            return x + y
+
+    data = torch.randn(1003), torch.randn(1003)
+    hw = mt.NPUTargetConfig(tile_elems=128, vmem_size_bytes=1024, allow_spill=True)
+    graph = mt.compile_torch(Add(), *data, hw=hw)
+    kernel = mt.compile_triton(vector_add, *data, hw=hw)
+    assert graph.kernel.memory_plan == kernel.kernel.memory_plan
+    for program in (graph, kernel):
+        assert program.kernel.memory_plan.serial and program.kernel.memory_plan.spill_bytes == 0
+        assert program.kernel.total_vmem_bytes == hw.vmem_size_bytes
+        torch.testing.assert_close(program(*data), data[0] + data[1])
+
+
+def test_matrix_auto_promotion_on_both_frontends():
+    data = inputs(32, 128, 64)
+    options = dict(hw=mt.NPUMatMulHWConfig(shared_sram_bytes=8192, dma_bytes_per_cycle=16),
+                   memory_policy="auto", num_stages=2)
+    graph = mt.compile_torch(Projection(), *data, **options)
+    kernel = mt.compile_triton(projection_kernel, *data, **options)
+    assert graph.npuir == kernel.npuir
+    for program in (graph, kernel):
+        torch.testing.assert_close(program(*data), Projection()(*data), atol=1e-4, rtol=1e-4)
+        assert program.kernel.grid.memory_policy == "shared_a"
+        assert program.kernel.estimated_cost.hbm_bytes_read == program.kernel.last_stats.hbm_bytes_read

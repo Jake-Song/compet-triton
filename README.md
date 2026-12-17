@@ -65,6 +65,46 @@ y = model(x, w, bias)
 벡터는 같은 길이의 `x + y`와 `relu(x * w + b)`를 지원합니다.
 프런트엔드별 입력 규약과 타일 선택은 [NPU MLIR 가이드](docs/NPU_MLIR.md)에 정리했습니다.
 
+### L3 타일링과 병렬화
+
+[실행 예제](examples/npu_tiling.py)는 같은 입력으로 경계 타일 처리, 공유 SRAM, 코어별 부하 균형, Split-K와 자동 튜닝을 비교합니다.
+
+```bash
+make -C minitriton/npu/mlir
+.venv/bin/python -m examples.npu_tiling
+.venv/bin/python -m pytest tests/test_npu_tiling.py
+```
+
+```python
+import minitriton as mt
+
+hw = mt.NPUMatMulHWConfig(num_cores=4)
+kernel = mt.compile_npu_matmul(32, 32, 512, hw=hw, block_m=32, block_n=32, block_k=16,
+                               tail_policy="shrink", autotune=True)
+trial = kernel.autotune_results[0]
+print(trial.candidate.split_k, trial.candidate.num_stages, trial.stats.total_cycles)  # 4 3 956
+```
+
+기본값은 한 코어와 경계 패딩입니다. `cost_model=True`는 정적으로 예상한 완료 시간을 비교하고,
+`autotune=True`는 모든 후보를 CPU 시뮬레이터에서 실행해 고릅니다.
+[옵션과 비용 계산](docs/NPU_MLIR.md#l3) 및 [검증 결과](docs/NPU_IMPLEMENTATION_STATUS.md#l3-results)를 참고하세요.
+
+### L4 메모리 계층과 버퍼 수명
+
+[실행 예제](examples/npu_memory.py)는 여러 연산에서 참조하는 벡터의 마지막 사용 시점과 DMA 완료 시점을 추적합니다.
+VMEM 용량을 줄이면서 버퍼 재사용, 직렬 실행, HBM 스필이 필요한 시점과 비용을 비교합니다.
+행렬곱은 같은 입력을 두 가지 HBM 대역폭으로 실행해 A 패널을 공유 SRAM에 유지하는 편이 유리한지 확인합니다.
+
+```bash
+make -C minitriton/npu/mlir
+.venv/bin/python -m examples.npu_memory
+.venv/bin/python -m pytest tests/test_npu_memory.py
+```
+
+벡터는 `NPUTargetConfig(allow_spill=True)`로 용량 초과 시 재배치와 스필을 허용합니다.
+행렬곱은 `shared_sram_bytes`로 용량을 설정하고 `memory_policy="auto"`로 입력 배치를 탐색합니다.
+[설정과 통계](docs/NPU_MLIR.md#l4) 및 [시뮬레이터 결과](docs/NPU_IMPLEMENTATION_STATUS.md#l4-results)를 참고하세요.
+
 ## 기본 MiniTriton 컴파일 파이프라인 (GPU와 NPU 분기)
 
 ```text

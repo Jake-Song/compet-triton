@@ -30,6 +30,11 @@ class NPUSimStats:
     vpu_vector_ops: int
     vmem_used_bytes: int
     vmem_capacity_bytes: int
+    spill_storage_bytes: int = 0
+    spill_bytes_written: int = 0
+    spill_bytes_read: int = 0
+    spill_cycles: int = 0
+    input_reread_bytes: int = 0
 
     @property
     def pipeline_speedup(self) -> float:
@@ -78,7 +83,8 @@ class NPURuntime:
 
         for b in prog["bundles"]:
             for st in b["dma_stores"]:
-                written_params.add(st["hbm_param"])
+                if "hbm_param" in st:
+                    written_params.add(st["hbm_param"])
 
         for pname in prog["hbm_params"]:
             arr, orig_torch = self._to_host_f32(arg_map[pname])
@@ -91,6 +97,19 @@ class NPURuntime:
 
         # Allocate actual on-chip VMEM scratchpad memory (`bytearray`)
         vmem = bytearray(vmem_cap)
+        scratch = bytearray(prog.get("spill_bytes", 0))
+        spill_read = spill_written = spill_cycles = reread = 0
+
+        def transfer_region(op, block_base):
+            n = op["tile_elems"]
+            start = block_base + op["tile_offset"]
+            valid = n if n_elements is None else max(0, min(n, n_elements - start))
+            if "spill_offset" in op:
+                offset = op["spill_offset"]
+                if offset < 0 or offset + 4 * n > len(scratch) or offset % 4:
+                    raise MemoryError("HBM spill buffer out of bounds")
+                return np.frombuffer(scratch, dtype=np.float32, count=valid, offset=offset)
+            return hbm[op["hbm_param"]][start:start + valid]
 
         def vmem_view(offset: int, n: int) -> np.ndarray:
             end = offset + n * 4
@@ -147,34 +166,35 @@ class NPURuntime:
                     vpu_vector_ops += n_vec_insts
                     vpu_cycles += vpu_lat + n_vec_insts
 
-                # 2. Execute DMA_ST from previous completed slot -> HBM
+                # 2. Store to the output or a private HBM spill slot.
                 for st in bundle["dma_stores"]:
-                    n = int(st["tile_elems"])
-                    g_start = block_base + int(st["tile_offset"])
-                    out_arr = hbm[st["hbm_param"]]
-                    limit = len(out_arr) if n_elements is None else min(len(out_arr), n_elements)
-                    valid = max(0, min(n, limit - g_start))
-                    if valid > 0:
-                        src = vmem_view(int(st["vmem_offset"]), valid)
-                        out_arr[g_start : g_start + valid] = src
-                        nbytes = valid * 4
+                    region = transfer_region(st, block_base)
+                    if len(region):
+                        region[:] = vmem_view(st["vmem_offset"], len(region))
+                        nbytes = len(region) * 4
+                        cycles = dma_startup + math.ceil(nbytes / dma_bw)
                         dma_bytes_written += nbytes
-                        st_cycles += dma_startup + math.ceil(nbytes / dma_bw)
+                        st_cycles += cycles
+                        if "spill_offset" in st:
+                            spill_written += nbytes
+                            spill_cycles += cycles
 
-                # 3. Execute DMA_LD from HBM -> next ping-pong slot
+                # 3. Read an input or restore a spilled value, masking the tail.
                 for ld in bundle["dma_loads"]:
-                    n = int(ld["tile_elems"])
-                    g_start = block_base + int(ld["tile_offset"])
-                    in_arr = hbm[ld["hbm_param"]]
-                    limit = len(in_arr) if n_elements is None else min(len(in_arr), n_elements)
-                    valid = max(0, min(n, limit - g_start))
-                    dst = vmem_view(int(ld["vmem_offset"]), n)
+                    region = transfer_region(ld, block_base)
+                    dst = vmem_view(ld["vmem_offset"], ld["tile_elems"])
                     dst.fill(0.0)
-                    if valid > 0:
-                        dst[:valid] = in_arr[g_start : g_start + valid]
-                        nbytes = valid * 4
+                    if len(region):
+                        dst[:len(region)] = region
+                        nbytes = len(region) * 4
+                        cycles = dma_startup + math.ceil(nbytes / dma_bw)
                         dma_bytes_read += nbytes
-                        ld_cycles += dma_startup + math.ceil(nbytes / dma_bw)
+                        ld_cycles += cycles
+                        if "spill_offset" in ld:
+                            spill_read += nbytes
+                            spill_cycles += cycles
+                        if ld.get("reread"):
+                            reread += nbytes
 
                 # In VLIW, concurrent units overlap: bundle latency = max(units)
                 total_vliw_cycles += max(ld_cycles, vpu_cycles, st_cycles)
@@ -196,4 +216,9 @@ class NPURuntime:
             vpu_vector_ops=vpu_vector_ops,
             vmem_used_bytes=int(prog["total_vmem_bytes"]),
             vmem_capacity_bytes=vmem_cap,
+            spill_storage_bytes=len(scratch),
+            spill_bytes_written=spill_written,
+            spill_bytes_read=spill_read,
+            spill_cycles=spill_cycles,
+            input_reread_bytes=reread,
         )

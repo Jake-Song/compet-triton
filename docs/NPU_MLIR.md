@@ -53,17 +53,17 @@ torch.export → Torch-MLIR ────┐
 | 단계 | MLIR에서 하는 일 |
 |---|---|
 | `linalg.to_npu` | 정적 FP32 패턴의 연산과 피연산자를 검사하고, 행렬곱과 후처리를 `npu.matmul`에 담거나 벡터 연산을 DMA와 VPU의 SSA 연산으로 변환한다. |
-| `npu.tile` | 행렬곱의 BM, BN, BK, 슬롯 수를 확정한다. 비용 모델을 켜면 스위즐도 함께 선택한다. 입력 링과 누산기, bias가 사용할 공간을 검사한다. |
+| `npu.tile` | BM, BN, BK, 슬롯 수, K 분할 수와 입력 패널의 메모리 공간을 확정한다. 코어별 VMEM과 공유 SRAM 용량을 검사하고 출력 타일에 논리 코어를 배정한다. |
 | `npu.layout` | A와 B의 XOR 주소 변환 폭을 정한다. 타일 너비에 맞지 않는 설정을 거부한다. |
 | `npu.allocate` | `npu.vmem_alloc`으로 A와 B의 링과 C 누산기를 배치한다. 각 결과는 `memref<슬롯x행x열xf32>` 타입이다. |
-| `npu.pipeline` | K축을 펼쳐 `npu.dma_load_2d → npu.wait → npu.mxu_matmul`로 연결한다. 선택한 후처리를 거쳐 `npu.dma_store_2d`로 저장한다. |
+| `npu.pipeline` | 각 K 구간을 `npu.dma_load_2d → npu.wait → npu.mxu_matmul`로 펼친다. 여러 구간이면 `npu.reduce`로 합산한 뒤 후처리를 거쳐 `npu.dma_store_2d`로 저장한다. |
 | `npu.sram_tiling` | 벡터 SSA 연산을 하위 타일별로 복제하고 피연산자와 결과 타입을 갱신한다. |
-| `npu.static_sram_alloc` | 벡터 버퍼를 64바이트 경계에 배치하고 단일 소비자로 이어지는 연산의 출력 슬롯을 재사용한다. |
-| `npu.dma_double_buffer_vliw` | 타일별 DMA 로드, VPU 연산, DMA 저장에 실행 단계를 부여하고 단계 순으로 정렬한다. |
+| `npu.static_sram_alloc` | 벡터의 모든 사용과 DMA 완료를 반영해 수명을 구하고 64바이트 정렬 슬롯을 재사용한다. 허용된 경우 필요한 스필과 재로드를 삽입한다. |
+| `npu.dma_double_buffer_vliw` | 배치에 사용한 실행 순서대로 DMA와 VPU에 단계를 부여한다. VMEM 부족으로 직렬화한 경우 단계마다 한 연산을 실행한다. |
 
-행렬곱은 출력 타일 하나의 프로그램을 생성한다. 각 입력 DMA는 완료를 식별하는 `!npu.token` 타입의 SSA 값을 반환하고
+행렬곱은 출력 타일 하나의 프로그램과 이를 반복 실행할 코어 배정표를 생성한다. 각 입력 DMA는 완료를 식별하는 `!npu.token` 타입의 SSA 값을 반환하고
 `npu.wait`가 반환한 두 타일이 MXU의 입력이 된다. `npu.dma_store_2d` 검증기는 입력을 소비하기 전에
-같은 슬롯을 덮어쓰거나 K축 누산을 빠뜨린 프로그램을 거부한다. 경계 패딩, 출력 타일 반복,
+같은 슬롯을 덮어쓰거나 K축 누산을 빠뜨린 프로그램을 거부한다. 경계 처리, 출력 타일 반복,
 실제 FP32 연산과 사이클 계산은 시뮬레이터가 담당한다. K축 타일 수에 비례해 IR 크기가 커진다.
 
 `mt.compile_npu_matmul`은 직접 `npu.matmul`에서 시작한다. `@mt.jit`의 Python AST와 자체 TTIR,
@@ -142,7 +142,7 @@ NaN 전파를 명시한다. [벡터 테스트](../tests/test_minitriton_frontend
 - 행렬곱에 `hw=mt.NPUMatMulHWConfig(...)`를 전달할 수 있다. PyTorch에서는 기본적으로
   MXU 한 변 길이의 두 배를 BM과 BN으로, 한 변 길이를 BK로 시도한다. 최소 슬롯 수조차 들어가지 않으면
   각 차원을 절반으로 줄인다. Triton 기본 타일은 `(32, 32, 16)`이다. 명시한 타일과 Triton 타일은 고정한다.
-- `num_stages`를 생략하면 VMEM에 들어가는 슬롯 수, K 타일 수, 3 중 최솟값을 사용한다.
+- 두 프런트엔드에서 탐색을 끄고 `num_stages`를 생략하면 VMEM에 들어가는 슬롯 수, K 타일 수, 3 중 최솟값을 사용한다.
   32×32×16 타일에서 VMEM 10 KiB는 단일 버퍼, 64 KiB는 K 타일이 충분할 때 트리플 버퍼를 선택한다.
   K축 누산이 끝난 시점에 사용을 마친 A/B 영역을 bias에 재사용하고, VPU가 누산기에 직접 덧셈과 ReLU를 적용한다.
 - 벡터는 `tile=(512,)`처럼 블록 크기만 지정한다. 기본 블록은 1024원소다.
@@ -177,8 +177,8 @@ VMEM 용량을 초과하거나 XOR 주소 변환이 타일 범위를 벗어나�
 후보가 없으면 고정하지 않은 축에 한해 기준 크기 D를 절반씩 줄여 다시 탐색한다.
 예상 총 사이클이 같으면 VMEM 사용량이 작은 후보가 앞선다.
 
-비용은 출력 타일 하나의 **MXU 연산 + 뱅크 충돌 지연 + 입력 DMA 대기 + 후처리 + 출력 저장**에
-출력 타일 수를 곱한 값이다. 경계에서도 패딩된 타일 전체를 처리한다.
+기본 단일 코어 설정의 비용은 출력 타일 하나의 **MXU 연산 + 뱅크 충돌 지연 + 입력 DMA 대기 + 후처리 + 출력 저장**에
+출력 타일 수를 곱한 값이다. 기본값은 경계에서도 패딩된 타일 전체를 처리한다.
 슬롯이 S개라면 처음 S개의 DMA를 시각 0에 발행할 수 있다. 이후 타일 t의 DMA는 타일 t−S의
 MXU 연산이 끝나야 발행할 수 있다. 전송은 버스를 순서대로 사용하고 DMA 시작 지연은 서로 겹칠 수 있다.
 후처리에는 bias 전송과 VPU 연산을 포함한다.
@@ -187,3 +187,170 @@ MXU 연산이 끝나야 발행할 수 있다. 전송은 버스를 순서대로 �
 `program.kernel.cost_candidates`로 순위를 확인한다. 선택된 총 사이클은 MLIR의
 `npu.estimated_cycles`에도 기록된다. 실행 후 `program.kernel.last_stats`와 대조할 수 있다.
 [검증 결과](NPU_IMPLEMENTATION_STATUS.md#cost-model)는 가상 단일 코어의 사이클 기준이다.
+
+<a id="l3"></a>
+### L3 타일링과 병렬화
+
+`compile_npu_matmul`, `compile_torch`, `compile_triton`의 행렬곱 경로에서 같은 옵션을 사용한다.
+직접 호출의 기본값은 `32×32×16`, 2슬롯, XOR이다. 아래 예제는 4개 논리 코어로 실행한다.
+
+```python
+import numpy as np
+import minitriton as mt
+
+hw = mt.NPUMatMulHWConfig(num_cores=4, shared_sram_bytes=40 * 1024)
+kernel = mt.compile_npu_matmul(35, 21, 113, hw=hw, split_k=3, tail_policy="shrink",
+                               cost_model=True, epilogue=mt.MatMulEpilogue("column", "relu"))
+a = np.ones((35, 113), np.float32)
+b = np.ones((113, 21), np.float32)
+out = np.empty((35, 21), np.float32)
+stats = kernel.run(a, b, out, bias=np.ones(21, np.float32))
+np.testing.assert_array_equal(out, np.full_like(out, 114))
+print(kernel.grid.group, kernel.grid.assignments)
+print(stats.core_cycles, stats.reduction_bytes, stats.total_cycles)
+```
+
+| 설정 | 동작 |
+|---|---|
+| `tail_policy="pad"` | 경계를 0으로 채우고 BM, BN, BK 전체에 대해 비용을 계산한다. 유효한 출력만 저장한다. |
+| `tail_policy="shrink"` | 마지막 M, N, K 타일의 유효 영역만 전송하고 계산한다. VMEM 예약 크기, 행 간격, XOR 위상은 유지한다. |
+| `hw.num_cores` | 기본값은 1이다. 코어마다 VMEM, DMA 버스와 시계가 따로 있다. |
+| `load_balance=True` | 순환 배정과 긴 작업부터 일찍 비는 코어에 배정하는 방법을 비교한다. 후자의 총 사이클이 더 작을 때만 채택한다. `False`이면 순환 배정한다. |
+| `split_k` | 고정값은 1부터 `min(num_cores, ceil(K / BK))`까지다. 생략하면 일반 컴파일은 1, 비용 모델과 자동 튜닝은 가능한 모든 분할 수를 시도한다. |
+| `hw.shared_sram_bytes` | 기본값 0이면 HBM에서 코어별 VMEM으로 전송한다. 양수이면 기본적으로 A/B를 모두 공유한다. [L4 메모리 정책](#l4)으로 패널별 선택이 가능하다. |
+| `autotune=True` | 고정하지 않은 설정의 모든 합법적인 후보를 컴파일하고 실행한다. `cost_model=True`와 함께 쓰면 실행 결과로 최종 결정한다. |
+
+#### 공유 SRAM에서 MXU까지
+
+`kernel.grid.group`이 `(GM, GN)`이면 최대 `GM × GN`개 출력 타일이 한 그룹이다.
+[타일 선택 패스](../minitriton/npu/mlir/MatmulCost.h)는 A와 B를 모두 공유할 때
+`4 × K × (min(M, GM × BM) + min(N, GN × BN))` 바이트가 공유 SRAM에 들어가는 그룹 중
+HBM 입력 전송량이 가장 작은 크기를 고른다. 동점이면 그룹 수가 적은 쪽을 택한다.
+각 그룹은 모든 코어의 이전 작업이 끝나면 패널을 한 번 읽어 온다. 전체 K축을 보관하므로
+고정 타일 하나에 필요한 패널조차 들어가지 않으면 컴파일이 실패한다.
+
+[시뮬레이터](../minitriton/npu/matmul_simulator.py)는 패널을 공유 메모리에 복사하고, 각 코어가
+`shared_bytes_per_cycle` 속도로 BK 길이만큼 VMEM 링에 옮긴다. 공유 SRAM 읽기의 추가 시작 지연은 0이다.
+MXU는 VMEM의 A와 B를 읽어 최대 `mxu_dim × mxu_dim`인 출력 조각으로 나누어 누산한다.
+비용은 기존 처리량 모델에 따라 K 타일마다 `ceil(실행 MAC 수 / mxu_dim²)`로 계산한다.
+동시에 접근하는 코어 사이의 메모리 대역폭 경합과 물리 PE의 빈 레인은 모델링하지 않는다.
+
+#### 코어 배정과 Split-K
+
+`kernel.grid.jobs(kernel.ir)`의 각 항목은 `(출력 행 타일 번호, 열 타일 번호, 소유 코어, 나머지 코어...)`다.
+K 타일 수가 8이고 `split_k=3`이면 세 코어가 각각 타일 0~2, 3~5, 6~7을 처리한다.
+각 구간은 별도 `npu.zero`와 DMA 파이프라인을 사용한다. `npu.reduce`는 모든 부분합이 준비된 뒤
+첫 번째 코어로 모아 구간 순서대로 더한다. 합산이 끝나면 나머지 코어는 다음 작업을 시작할 수 있다.
+소유 코어가 bias, 활성화, 출력 저장을 한 번씩 수행한다. FP32 덧셈 순서에 따라 끝자리 오차가 달라질 수 있다.
+
+합산 대상 원소 수가 E라면 추가 부분합 하나의 비용은 아래 세 항의 합이다.
+
+- 전송 시작 지연 `interconnect_startup_cycles`
+- 전송 시간 `ceil(4 × E / interconnect_bytes_per_cycle)`
+- VPU 덧셈 시간 `ceil(E / vpu_width)`
+
+`total_cycles`는 `max(core_cycles)`다. 연산, 대기, 후처리 등 항목별 통계는 전체 작업량이므로
+여러 코어에서 겹치는 시간까지 더하면 총 완료 시간보다 클 수 있다. `load_imbalance_cycles`는
+마지막 완료 시각과 첫 완료 시각의 차이다. `mxu_utilization`은 전체 코어 가용 시간 대비 MXU 연산 시간,
+`useful_mac_ratio`는 실제 실행한 MAC 중 패딩을 제외한 비율이다.
+`hbm_bytes_read`와 `hbm_bytes_written`은 패딩 정책에 따라 과금하는 전송량이다.
+
+#### 실행 기반 자동 튜닝
+
+[자동 튜너](../minitriton/npu/matmul_npu.py#L291)는 컴파일 시 동일한 고정 시드의 FP32 입력을 생성해
+모든 후보를 실행하고 NumPy 결과와 대조한다. 타깃의 사이클 모델은 입력값과 무관하다.
+시뮬레이터 총 사이클, 코어당 VMEM 바이트, 분할 수, 슬롯 수, 타일 크기, 스위즐, 입력 배치 순으로 비교한다.
+`kernel.cost_candidates`는 정적 예측 순위, `kernel.autotune_results`는 실행 순위이며
+각 항목의 `.candidate`와 `.stats`에서 예측과 측정을 대조할 수 있다.
+`kernel.estimated_cost`는 최종 선택한 설정의 예측값이다. `kernel.autotune_seconds`는
+후보 컴파일과 수치 검증을 포함한 호스트 탐색 시간이다. 컴파일된 커널을 다시 호출하면 탐색을 반복하지 않는다.
+
+```bash
+.venv/bin/python -m examples.npu_tiling
+.venv/bin/python -m pytest tests/test_npu_tiling.py tests/test_npu_cost_model.py tests/test_minitriton_frontends.py
+```
+
+<a id="l4"></a>
+### L4 메모리 계층과 버퍼 수명
+
+[실행 예제](../examples/npu_memory.py)는 벡터의 VMEM 용량과 행렬곱의 HBM 대역폭을 바꿔 가며
+각 설정의 출력을 NumPy와 대조한다. [검증 결과](NPU_IMPLEMENTATION_STATUS.md#l4-results)의 사이클은 가상 NPU 기준이다.
+
+#### 벡터의 마지막 사용과 스필
+
+```python
+import numpy as np
+import minitriton as mt
+from examples.npu_memory import branches
+
+x = np.arange(1003, dtype=np.float32)
+out = np.empty_like(x)
+hw = mt.NPUTargetConfig(tile_elems=128, vmem_size_bytes=1024, allow_spill=True)
+kernel = branches[(2,)](x, out, len(x), BLOCK_SIZE=512, target="npu", npu_config=hw)
+np.testing.assert_array_equal(out, 3 * x + 2)
+plan, stats = kernel.memory_plan, kernel.last_sim_stats
+print(kernel.total_vmem_bytes, plan.peak_live_bytes, plan.padding_bytes, plan.spill_bytes)
+print(stats.spill_bytes_written, stats.spill_bytes_read, stats.vliw_cycles)
+```
+
+[수명 분석](../minitriton/npu/mlir/VectorMemory.h)은 하위 타일들을 실행 순서로 정렬한다.
+`plan.buffers`의 각 `BufferLifetime`은 공간, 바이트 주소, 크기와 양 끝을 포함하는 논리 구간
+`[begin, end]`를 기록한다. 구간의 단위는 연산 순서다. DMA 대상은 발행 시점부터 확보하고
+원본은 전송이 끝나는 번들 경계까지 유지한다. VPU는 피연산자를 읽은 다음 결과를 쓴다.
+한 값이 여러 경로로 전달되면 모든 경로에서 마지막 읽기가 끝나야 그 자리에 새 결과를 쓸 수 있다.
+
+[할당 패스](../minitriton/npu/mlir/VectorMemory.cpp)는 수명이 끝난 슬롯 중 주소가 가장 낮은 곳부터 재사용한다.
+벡터 한 개가 B바이트이고 슬롯이 S개이면 VMEM 사용량은 `(S − 1) × align_up(B, 64) + B`다.
+`peak_live_bytes`는 동시에 살아 있는 VMEM 값의 최대 합이고 `padding_bytes`는 정렬로 생긴 빈 공간이다.
+마지막 슬롯 뒤에는 여백을 두지 않는다. [검증기](../minitriton/npu/mlir/NPUOps.cpp)는 실행 순서에서 수명을
+다시 계산해 잘못된 수명, 동시에 사용되는 주소의 중복, 용량 초과를 거부한다.
+
+기본값 `allow_spill=False`에서는 VMEM이 부족하면 `MemoryError`가 발생한다.
+`True`일 때는 아래 순서로 진행하며 용량을 만족하면 그 단계에서 멈춘다.
+
+1. 이전 번들에서 DMA가 끝난 입력을 VPU가 마지막으로 읽은 직후부터 재사용한다. 이때 `plan.compact_inputs`가 켜진다.
+2. 한 단계에 연산 하나씩 실행하고 입력 로드를 첫 사용 직전으로 미룬다. 이때 `plan.serial`이 켜진다.
+3. 그래도 자리가 부족하면 다음 사용까지의 거리를 필요한 DMA 횟수로 나눈 값이 큰 버퍼부터 비운다.
+   원본 입력은 HBM에서 다시 읽는다. 중간값은 `npu.spill`로 전용 HBM 공간에 한 번 저장한 뒤
+   `npu.reload`로 가져온다. 동시에 읽어야 하는 피연산자조차 들어가지 않으면 컴파일이 실패한다.
+
+`plan.spill_bytes`는 수명에 따라 재사용하는 HBM 임시 공간의 크기다. `spill_bytes_written`과
+`spill_bytes_read`는 마스크를 반영한 전체 실행의 전송량이고 `spill_cycles`는 두 전송의 합산 비용이다.
+입력 재전송은 `input_reread_bytes`에 기록한다. 모든 전송은 `dma_bytes_read`와 `dma_bytes_written` 합계에도 포함된다.
+비교용 `reuse_intermediate_buffers=False`는 정의별 전용 슬롯을 유지하므로 용량 초과 시 항상 실패한다.
+
+#### 행렬곱 입력 배치와 승격
+
+```python
+import minitriton as mt
+
+hw = mt.NPUMatMulHWConfig(shared_sram_bytes=32 * 1024, dma_bytes_per_cycle=16)
+kernel = mt.compile_npu_matmul(32, 256, 256, hw=hw, memory_policy="auto")
+print(kernel.grid.memory_policy)
+for cost in kernel.cost_candidates:
+    print(cost.memory_policy, cost.shared_sram_bytes, cost.hbm_bytes_read, cost.total_cycles)
+```
+
+| `memory_policy` | A 입력 | B 입력 |
+|---|---|---|
+| `"direct"` | HBM → VMEM | HBM → VMEM |
+| `"shared_a"` | 공유 SRAM에서 N축 타일 간 재사용 | HBM → VMEM |
+| `"shared_b"` | HBM → VMEM | 공유 SRAM에서 M축 타일 간 재사용 |
+| `"shared"` | 공유 SRAM에서 재사용 | 공유 SRAM에서 재사용 |
+| `"auto"` | 두 입력의 배치를 함께 비교해 예상 총 사이클이 가장 작은 후보를 고른다. | A와 함께 결정한다. |
+
+`compile_npu_matmul`, `compile_torch`, `compile_triton`의 행렬곱 경로에서 같은 옵션을 받는다.
+정책을 생략하면 공유 SRAM 용량이 0일 때 `direct`, 양수일 때 `shared`를 적용한다.
+승격할 입력은 그룹마다 전체 K축 패널이 들어가야 한다. 고정한 정책이 용량을 초과하면 오류를 낸다.
+`auto`는 직접 전송과 그룹 안에서 하나 이상의 패널을 재사용할 수 있는 배치를 비교한다.
+타일과 슬롯까지 탐색하려면 `cost_model=True`를 함께 지정한다.
+`autotune=True`는 각 후보의 입력 배치를 고정해서 시뮬레이터로 실행한다.
+
+승격 비용에는 그룹 시작 시 HBM에서 공유 SRAM으로 패널을 읽는 시간이 포함된다.
+코어의 입력 DMA 포트는 한 번에 한 전송을 처리하므로 A와 B의 출처가 다르면 두 전송 시간을 합산한다.
+HBM 직접 전송이 있을 때만 해당 DMA의 시작 지연을 더한다. 실행 뒤 `kernel.last_stats`에서
+`shared_sram_used_bytes`, `shared_bytes_read`, `hbm_bytes_read`로 용량과 전송량을 구분해 볼 수 있다.
+
+현재 벡터 경로는 단일 출력과 고정 폭의 FP32 연산 그래프를 대상으로 한다. 동적 제어 흐름과
+가변 크기 버퍼의 배치는 지원하지 않는다. 행렬곱의 입력 링과 누산기는 코어별 VMEM에 유지하며
+행렬 누산기를 HBM으로 스필하지 않는다.

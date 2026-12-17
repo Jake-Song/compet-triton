@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 from minitriton.frontend.ast_to_ttir import ParamSpec, parse_python_to_raw_ttir
 from minitriton.npu.codegen import emit_npu_assembly_and_binary
-from minitriton.npu.ir import NPUTargetConfig
+from minitriton.npu.ir import NPUTargetConfig, VectorMemoryPlan
 from minitriton.npu.passes import run_npu_pipeline
 from minitriton.npu.simulator import NPURuntime, NPUSimStats
 from minitriton.passes.pass_manager import PassSnapshot
@@ -39,6 +39,7 @@ class CompiledNPUKernel:
     num_bundles: int
     double_buffered: bool
     last_sim_stats: NPUSimStats | None = None
+    memory_plan: VectorMemoryPlan | None = None
 
     def launch(self, grid: tuple[int, ...] | int, runtime_args: list[Any], sync: bool = True) -> NPUSimStats:
         if isinstance(grid, int):
@@ -87,6 +88,7 @@ def compile_npu_ttir_module(
         total_vmem_bytes=art.total_vmem_bytes,
         num_bundles=art.num_bundles,
         double_buffered=npu_mod.double_buffered,
+        memory_plan=npu_mod.memory_plan,
     )
 
 
@@ -137,4 +139,5 @@ def compile_npu_kernel(
         total_vmem_bytes=art.total_vmem_bytes,
         num_bundles=art.num_bundles,
         double_buffered=npu_mod.double_buffered,
+        memory_plan=npu_mod.memory_plan,
     )
