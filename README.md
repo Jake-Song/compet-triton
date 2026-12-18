@@ -6,6 +6,8 @@ Triton 컴파일러의 동작 원리를 처음부터 직접 구현하며 이해�
 > 개념 정리 및 실습 가이드는 [docs/MINITRITON_STUDY_GUIDE.md](docs/MINITRITON_STUDY_GUIDE.md)를 참고하세요.
 >
 > [NPU 컴파일러의 계층별 성능 최적화](docs/NPU_OPTIMIZATION_LAYERS.md)에서는 프런트엔드부터 런타임까지 12개 계층의 최적화 기법과 성능 지표를 정리합니다.
+>
+> [NPU 시뮬레이터 사양별 영향](docs/NPU_SIMULATOR_SPECS.md)에서는 연산 폭, 메모리 용량, 대역폭, 코어 수를 바꿀 때 타일 선택과 실행 사이클이 어떻게 달라지는지 비교합니다.
 
 ---
 
