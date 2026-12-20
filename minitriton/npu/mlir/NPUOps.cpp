@@ -82,6 +82,9 @@ LogicalResult AllocOp::verify() {
 LogicalResult ZeroOp::verify() {
   if (!ring(getDest()) || shape(getDest()).drop_front() != shape(getResult()))
     return emitOpError("accumulator shape mismatch");
+  int64_t outputs = number((*this)->getParentOfType<ModuleOp>(), "npu.output_stages", 1);
+  if (outputs < 1 || outputs > 16 || shape(getDest())[0] != outputs)
+    return emitOpError("invalid accumulator ring depth");
   return success();
 }
 
@@ -129,10 +132,12 @@ LogicalResult BiasOp::verify() {
       getAcc().getType() != getResult().getType())
     return emitOpError("expected a vector or matrix bias and matching accumulator");
   auto module = (*this)->getParentOfType<ModuleOp>();
-  if (number(module, "npu.retain")) {
+  int64_t outputs = number(module, "npu.output_stages", 1);
+  if (number(module, "npu.retain") || outputs > 1) {
     SmallVector<AllocOp> allocs((*this)->getBlock()->getOps<AllocOp>());
     int64_t offset = number(module, "npu.bias_offset", -1);
-    int64_t bytes = 4 * shape(getAcc())[1] * (shape(getBias()).size() == 2 ? shape(getAcc())[0] : 1);
+    __int128 bytes = __int128(outputs) * 4 * shape(getAcc())[1] *
+                     (shape(getBias()).size() == 2 ? shape(getAcc())[0] : 1);
     if (allocs.size() != 3 || offset < 0 || offset % 4 ||
         offset < allocs[1].getOffset() + 4 * allocs[1].getBuffer().getType().getNumElements() ||
         allocs[2].getOffset() < bytes || offset > allocs[2].getOffset() - bytes)
@@ -152,6 +157,8 @@ LogicalResult ReluOp::verify() {
 // between issue and the MXU's last read of each slot.
 LogicalResult Store2DOp::verify() {
   auto module = (*this)->getParentOfType<ModuleOp>();
+  if (number(*this, "release_slots", 1) != number(module, "npu.output_stages", 1))
+    return emitOpError("store must release the matching accumulator ring");
   auto attr = [&](StringRef key) -> int64_t {
     auto value = module->getAttrOfType<IntegerAttr>(key);
     return value ? value.getInt() : 0;

@@ -31,6 +31,7 @@ class NPUEvent:
     shared_bytes: int = 0
     bank_stall_cycles: int = 0
     reused_bytes: int = 0
+    output_slot: int | None = None
 
     @property
     def duration(self) -> int:
@@ -59,6 +60,7 @@ class EventEngine:
         self._depth = dma_queue_depth
         self._pending = [[] for _ in range(num_cores)]
         self.queue_stalls = 0
+        self._output_slot: list[int | None] = [None] * num_cores
         self._cursor = [0] * num_cores  # Earliest issue time on each core.
         self._done = [0] * num_cores    # Includes outstanding asynchronous work.
         self._free: dict[tuple[int | None, str], int] = {}
@@ -71,7 +73,7 @@ class EventEngine:
 
     def issue(
         self, core: int | None, resource: str, opcode: str, cycles: int, *,
-        asynchronous: bool = False, min_latency: int = 0,
+        asynchronous: bool = False, min_latency: int = 0, after: int = 0,
         tile: tuple[int, int] | None = None, k_tile: int | None = None, slot: int | None = None,
         block: int | None = None, bundle: int | None = None, nbytes: int = 0, shared_bytes: int = 0,
         bank_stall_cycles: int = 0, reused_bytes: int = 0,
@@ -83,13 +85,15 @@ class EventEngine:
         """
         if type(cycles) is not int or type(min_latency) is not int or cycles < 0 or min_latency < 0:
             raise ValueError("Event duration and latency must be nonnegative integers")
+        if type(after) is not int or after < 0:
+            raise ValueError("Expected a nonnegative dependency cycle")
         if core is None:
             if asynchronous:
                 raise ValueError("Collective transfers must be synchronous")
-            issue = max(self._done)
+            issue = max(max(self._done), after)
         else:
             self._check_core(core)
-            issue = self._cursor[core]
+            issue = max(self._cursor[core], after)
 
         key = (core, resource)
         start = max(issue, self._free.get(key, 0))
@@ -110,6 +114,7 @@ class EventEngine:
                 tile=tile, k_tile=k_tile, slot=slot, block=block, bundle=bundle,
                 nbytes=nbytes, shared_bytes=shared_bytes,
                 bank_stall_cycles=bank_stall_cycles, reused_bytes=reused_bytes,
+                output_slot=self._output_slot[core] if core is not None else None,
             ))
         return ready
 
@@ -144,16 +149,26 @@ class EventEngine:
         self.issue(core, "CTRL", "npu.wait", stall, tile=tile, k_tile=k_tile, slot=slot)
         return stall
 
-    def barrier(self, cores: tuple[int, ...] | list[int]) -> None:
-        """Retire all pending events in a VLIW bundle or a Split-K group."""
+    def begin_output(self, core, tile, slot, release):
+        """Wait for the previous store from this accumulator, leaving other slots in flight."""
+        self._check_core(core)
+        self._output_slot[core] = slot
+        stall = max(0, release - self._cursor[core])
+        if stall:
+            self.issue(core, "CTRL", "npu.wait_output", stall, tile=tile)
+        return stall
+
+    def barrier(self, cores: tuple[int, ...] | list[int], *, drain: bool = True) -> None:
+        """A Split-K rendezvous need not drain unrelated asynchronous output stores."""
         if not cores:
             raise ValueError("A barrier requires at least one core")
         ready = 0
         for i in cores:
             self._check_core(i)
-            ready = max(ready, self._done[i])
+            ready = max(ready, self._done[i] if drain else self._cursor[i])
         for i in cores:
-            self._cursor[i] = self._done[i] = ready
+            self._cursor[i] = ready
+            self._done[i] = max(self._done[i], ready)
 
     @property
     def core_cycles(self) -> tuple[int, ...]:

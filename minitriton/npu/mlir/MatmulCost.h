@@ -20,6 +20,7 @@ struct MatrixProblem {
   int64_t promotion; // -1: compare, 0: direct, bit 0: A, bit 1: B
   BankLayout layout;
   int64_t channels, depth, retain; // -1: compare, 0: neither, 1: A, 2: B
+  int64_t outputs; // 0: search the accumulator ring depth
 };
 
 struct MatrixCost {
@@ -32,9 +33,10 @@ struct MatrixCost {
   bool balanced = false;
   int64_t padding = 0, writeStalls = 0;
   int64_t retain = 0, reused = 0, queue = 0;
+  int64_t outputs = 1, outputWait = 0;
 
   auto rank() const {
-    return std::make_tuple(makespan, bytes, split, stages, bm, bn, bk, swizzle, promotion, retain);
+    return std::make_tuple(makespan, bytes, split, stages, bm, bn, bk, swizzle, promotion, retain, outputs);
   }
 };
 
@@ -115,7 +117,8 @@ inline int64_t inputWords(const MatrixProblem &p, const MatrixCost &c) {
 
 inline int64_t storage(const MatrixCost &c, int64_t words, int64_t bias) {
   // Retained inputs are live across the bias load.
-  return 4 * (c.bm * c.bn + (c.retain ? words + bias : std::max(words, bias)));
+  return 4 * (c.outputs * c.bm * c.bn +
+              (c.retain || c.outputs > 1 ? words + c.outputs * bias : std::max(words, bias)));
 }
 
 inline BankCost accessCost(const MatrixProblem &p, const MatrixCost &c, int64_t t,
@@ -172,6 +175,7 @@ struct PartitionWork {
 struct TileWork {
   std::vector<PartitionWork> cold, warm;
   int64_t compute = 0, bias = 0, epilogue = 0, store = 0, reduce = 0;
+  int64_t biasLoad = 0, vpu = 0;
   int64_t duration() const { return compute + reduce + epilogue + store; }
 
   void account(MatrixCost &c, int64_t copies = 1) const {
@@ -236,7 +240,9 @@ inline TileWork tileWork(const MatrixProblem &p, const MatrixCost &c, int64_t m,
   int64_t count = ceilRatio(p.k, c.bk), acc = m * n;
   w.bias = 4 * (p.biasRank == 2 ? acc : (p.biasRank == 1 ? n : 0));
   int64_t vpu = ceilRatio(acc, p.vpu);
-  w.epilogue = w.bias ? p.startup + ceilRatio(w.bias, p.bandwidth) + vpu : 0;
+  w.vpu = vpu;
+  w.biasLoad = w.bias ? p.startup + ceilRatio(w.bias, p.bandwidth) : 0;
+  w.epilogue = w.bias ? w.biasLoad + vpu : 0;
   if (p.activation)
     w.epilogue += vpu;
   w.store = p.startup + ceilRatio(4 * acc, p.bandwidth);
@@ -259,7 +265,7 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
   int64_t rows = ceilRatio(p.m, c.bm), cols = ceilRatio(p.n, c.bn);
   bool tailM = p.shrink && p.m % c.bm, tailN = p.shrink && p.n % c.bn;
   TileWork work[2][2];
-  bool simple = p.cores == 1 && !c.promotion && !c.retain;
+  bool simple = p.cores == 1 && !c.promotion && !c.retain && c.outputs == 1;
   for (int i = 0; i <= tailM; ++i)
     for (int j = 0; j <= tailN; ++j) {
       auto &w = work[i][j];
@@ -276,6 +282,8 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
 
   std::vector<int64_t> resident(c.retain ? p.cores * c.split : 0, -1);
   std::vector<int64_t> clocks(p.cores, 0), ids(p.cores);
+  std::vector<int64_t> vpuFree(p.cores), storeFree(p.cores), visits(p.cores);
+  std::vector<int64_t> released(p.cores * c.outputs);
   std::iota(ids.begin(), ids.end(), 0);
   int64_t next = 0;
   for (int64_t r = 0; r < rows; r += c.groupM)
@@ -325,12 +333,30 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
           }
           const auto &part = hit ? w.warm[i] : w.cold[i];
           part.account(c);
-          ready = std::max(ready, clocks[ids[i]] + part.cycles);
+          int64_t id = ids[i], slot = visits[id]++ % c.outputs;
+          int64_t start = std::max(clocks[id], released[id * c.outputs + slot]);
+          c.outputWait += start - clocks[id];
+          ready = std::max(ready, start + part.cycles);
+        }
+        int64_t owner = ids[0];
+        if (c.split > 1) {
+          int64_t link = w.reduce / (c.split - 1) - w.vpu;
+          for (int64_t i = 1; i < c.split; ++i)
+            ready = std::max(ready + link, vpuFree[owner]) + w.vpu;
+          vpuFree[owner] = ready;
         }
         for (int64_t i = 0; i < c.split; ++i)
-          clocks[ids[i]] = ready + w.reduce;
-        clocks[ids[0]] += w.epilogue + w.store;
-        c.makespan = std::max(c.makespan, clocks[ids[0]]);
+          clocks[ids[i]] = ready;
+        // The input port fetches bias before the next K loop. The VPU and
+        // output channel retire independently until the same C slot is needed.
+        ready = clocks[owner] += w.biasLoad;
+        if (w.epilogue > w.biasLoad)
+          ready = vpuFree[owner] = std::max(ready, vpuFree[owner]) + w.epilogue - w.biasLoad;
+        auto done = storeFree[owner] = std::max(ready, storeFree[owner]) + w.store;
+        released[owner * c.outputs + (visits[owner] - 1) % c.outputs] = done;
+        if (c.outputs == 1)
+          clocks[owner] = done;
+        c.makespan = std::max(c.makespan, done);
         if (plan)
           plan->push_back({job.row, job.col, {ids.begin(), ids.begin() + c.split}});
       }
@@ -364,30 +390,34 @@ inline void scoreTile(const MatrixProblem &p, int64_t bm, int64_t bn, int64_t bk
         continue;
       if (p.retain == -1 && ((retain == 1 && p.n <= bn) || (retain == 2 && p.m <= bm)))
         continue;
-      MatrixCost base{bm, bn, bk, stages, swizzle, bytes, 1, 0, 0, mode};
-      base.retain = retain;
-      int64_t words = inputWords(p, base);
-      if (words > p.capacity / 4 || (base.bytes = storage(base, words, bias)) > p.capacity)
-        continue;
-      placeRings(p, base, bias);
-      if (!chooseGroup(p, base))
-        continue;
-      // Only tiles in the same group see the staged panel before it is replaced.
-      bool reuse = ((mode & 1) && base.groupN > 1) || ((mode & 2) && base.groupM > 1);
-      if (p.promotion == -1 && mode && !reuse)
-        continue;
-      for (int64_t split = p.split ? p.split : 1; split <= (p.split ? p.split : limit); ++split) {
-        base.split = split;
-        MatrixCost cyclic = base;
-        scheduleGrid(p, cyclic, false);
-        bool uneven = p.shrink && (p.m % bm || p.n % bn);
-        if (p.balance && p.cores > 1 && (uneven || split > 1)) {
-          MatrixCost greedy = base;
-          scheduleGrid(p, greedy, true);
-          if (greedy.makespan < cyclic.makespan)
-            cyclic = greedy;
+      int64_t maxOutputs = p.outputs ? p.outputs : std::min<int64_t>(3, outputs);
+      for (int64_t slots = p.outputs ? p.outputs : 1; slots <= maxOutputs; ++slots) {
+        MatrixCost base{bm, bn, bk, stages, swizzle, bytes, 1, 0, 0, mode};
+        base.retain = retain;
+        base.outputs = slots;
+        int64_t words = inputWords(p, base);
+        if (words > p.capacity / 4 || (base.bytes = storage(base, words, bias)) > p.capacity)
+          continue;
+        placeRings(p, base, bias);
+        if (!chooseGroup(p, base))
+          continue;
+        // Only tiles in the same group see the staged panel before it is replaced.
+        bool reuse = ((mode & 1) && base.groupN > 1) || ((mode & 2) && base.groupM > 1);
+        if (p.promotion == -1 && mode && !reuse)
+          continue;
+        for (int64_t split = p.split ? p.split : 1; split <= (p.split ? p.split : limit); ++split) {
+          base.split = split;
+          MatrixCost cyclic = base;
+          scheduleGrid(p, cyclic, false);
+          bool uneven = p.shrink && (p.m % bm || p.n % bn);
+          if (p.balance && p.cores > 1 && (uneven || split > 1)) {
+            MatrixCost greedy = base;
+            scheduleGrid(p, greedy, true);
+            if (greedy.makespan < cyclic.makespan)
+              cyclic = greedy;
+          }
+          costs.push_back(cyclic);
         }
-        costs.push_back(cyclic);
       }
     }
   }

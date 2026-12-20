@@ -37,6 +37,8 @@ class MatMulCost:
     input_reuse: str = "none"
     vmem_reused_bytes: int = 0
     dma_queue_stall_cycles: int = 0
+    output_stages: int = 1
+    output_wait_cycles: int = 0
 
     @property
     def total_cycles(self) -> int:
@@ -66,6 +68,7 @@ class MatrixGrid:
     memory_policy: str
     input_reuse: str
     bias_offset: int
+    output_stages: int
 
     @property
     def promote_a(self):
@@ -106,6 +109,7 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
                    mxu_dim=hw.mxu_dim, vpu_width=hw.vpu_width, num_cores=hw.num_cores,
                    dma_startup_cycles=hw.dma_startup_cycles, dma_bytes_per_cycle=hw.dma_bytes_per_cycle,
                    dma_channels=hw.dma_channels, dma_queue_depth=hw.dma_queue_depth,
+                   output_stages=policy.output_stages or 0,
                    retain=-1 if policy.input_reuse == "auto" else RETENTION.index(policy.input_reuse),
                    bank_conflict_penalty=hw.bank_conflict_penalty,
                    interconnect_startup_cycles=hw.interconnect_startup_cycles,
@@ -186,6 +190,6 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
     b_offsets = [b["offset"] + i * b_bytes for i in range(b_slots)]
     grid = MatrixGrid(tuple(plan["group"]), tuple(map(tuple, plan["grid"])),
                       tuple(map(tuple, partitions)), plan["balanced"], plan["shrink"], PLACEMENTS[plan["promotion"]],
-                      RETENTION[plan["retain"]], plan["bias_offset"])
+                      RETENTION[plan["retain"]], plan["bias_offset"], c["shape"][0])
     return (ir, trace, grid, a_offsets, b_offsets, c["offset"], plan["bytes"],
             type(epilogue)(bias, activation), costs)

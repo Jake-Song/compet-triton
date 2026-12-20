@@ -125,13 +125,14 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
        number(module, "npu.write_ports", 1), number(module, "npu.bank_lanes", 16),
        bool(number(module, "npu.bank_aware"))},
       number(module, "npu.dma_channels", 1), number(module, "npu.dma_queue_depth"),
-      number(module, "npu.retain")};
+      number(module, "npu.retain"), number(module, "npu.output_stages", 1)};
   int64_t swizzle = number(module, "npu.swizzle");
   if (!problem.layout.valid() || budget <= 0 || problem.mxu <= 0 || problem.vpu <= 0 || problem.bandwidth <= 0 ||
       problem.startup < 0 || problem.bankPenalty < 0 || swizzle < (search ? -1 : 0) || swizzle > 1 ||
       problem.promotion < -1 || problem.promotion > 3 ||
       problem.channels < 1 || problem.channels > 256 || problem.depth < 0 ||
       problem.retain < -1 || problem.retain > 2 ||
+      problem.outputs < 0 || problem.outputs > 16 ||
       problem.shared < 0 || problem.sharedBandwidth <= 0 || problem.linkStartup < 0 ||
       problem.linkBandwidth <= 0 || problem.cores <= 0 ||
       std::max({problem.m, problem.n, k, problem.mxu, problem.startup, problem.linkStartup,
@@ -187,6 +188,7 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
                         best.split, best.groupM, best.groupN, best.promotion};
     selected.padding = best.padding;
     selected.retain = best.retain;
+    selected.outputs = best.outputs;
     scheduleGrid(problem, selected, best.balanced, &grid);
   }
   set(module, "npu.num_cores", problem.cores);
@@ -202,7 +204,8 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
   set(module, "npu.retain", best.retain);
   set(module, "npu.a_slots", ringSlots(problem, best, 1));
   set(module, "npu.b_slots", ringSlots(problem, best, 2));
-  if (search || problem.promotion == -1 || problem.retain == -1)
+  set(module, "npu.output_stages", best.outputs);
+  if (search || problem.promotion == -1 || problem.retain == -1 || !problem.outputs)
     set(module, "npu.estimated_cycles", best.makespan);
   else
     costs.clear();
@@ -233,7 +236,7 @@ static LogicalResult layoutMatrix(ModuleOp module) {
 static LogicalResult allocateMatrix(ModuleOp module) {
   auto mm = matmul(module);
   auto dims = *mm.getTile();
-  int64_t bm = dims[0], bn = dims[1], bk = dims[2], stages = *mm.getStages();
+  int64_t bm = dims[0], bn = dims[1], bk = dims[2], outputs = number(module, "npu.output_stages");
   OpBuilder b(mm);
   int64_t cursor = 0;
   auto alloc = [&](int64_t slots, int64_t rows, int64_t cols, int64_t phase) {
@@ -244,11 +247,11 @@ static LogicalResult allocateMatrix(ModuleOp module) {
   alloc(number(module, "npu.a_slots"), bm, bk, number(mm, "phase_a"));
   cursor += number(module, "npu.bank_padding");
   alloc(number(module, "npu.b_slots"), bk, bn, number(mm, "phase_b"));
-  int64_t biasOffset = number(module, "npu.retain") ? cursor : 0;
+  int64_t biasOffset = (number(module, "npu.retain") || outputs > 1) ? cursor : 0;
   set(module, "npu.bias_offset", biasOffset);
   if (mm.getBias())
-    cursor = std::max(cursor, biasOffset + 4 * (shape(mm.getBias()).size() == 2 ? bm * bn : bn));
-  alloc(1, bm, bn, 1);
+    cursor = std::max(cursor, biasOffset + outputs * 4 * (shape(mm.getBias()).size() == 2 ? bm * bn : bn));
+  alloc(outputs, bm, bn, 1);
   set(module, "npu.bytes", cursor);
   return success();
 }
@@ -299,6 +302,7 @@ static LogicalResult pipelineMatrix(ModuleOp module) {
   if (mm.getActivation() != "none")
     acc = b.create<ReluOp>(loc, cTy, acc, mm.getActivation());
   auto store = b.create<Store2DOp>(loc, mm.getResult().getType(), acc);
+  set(store, "release_slots", number(module, "npu.output_stages"));
   mm.getResult().replaceAllUsesWith(store.getResult());
   mm.erase();
   return success();
@@ -489,6 +493,7 @@ LogicalResult compile(ModuleOp m) {
                                {"bank_conflict_stall_cycles", c.bank},
                                {"bank_padding_bytes", c.padding}, {"bank_write_stall_cycles", c.writeStalls},
                                {"retain", c.retain}, {"vmem_reused_bytes", c.reused}, {"dma_queue_stall_cycles", c.queue},
+                               {"output_stages", c.outputs}, {"output_wait_cycles", c.outputWait},
                                {"dma_wait_stall_cycles", c.wait},
                                {"epilogue_cycles", c.epilogue}, {"store_cycles", c.store},
                                {"split_k", c.split}, {"reduction_cycles", c.reduction},

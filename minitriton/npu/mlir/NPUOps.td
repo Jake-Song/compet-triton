@@ -31,7 +31,7 @@ def MatmulOp : NPU_Op<"matmul"> {
   let hasVerifier = 1;
 }
 
-// Physical 3D allocation [slots, rows, columns]. The C accumulator uses one slot.
+// Physical 3D allocation [slots, rows, columns]. C slots retire at store completion.
 def AllocOp : NPU_Op<"vmem_alloc"> {
   let arguments = (ins Offset:$offset, Positive:$phase);
   let results = (outs MemRefOf<[F32]>:$buffer);

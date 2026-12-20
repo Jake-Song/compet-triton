@@ -50,6 +50,8 @@ class NPUMatMulStats:
     dma_queue_stall_cycles: int = 0
     a_loads: int = 0
     b_loads: int = 0
+    output_stages: int = 1
+    output_wait_cycles: int = 0
     resource_stats: tuple[NPUResourceStats, ...] = ()
     timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
 
@@ -101,6 +103,8 @@ class _Simulator:
         self.resident = [{} for _ in range(self.hw.num_cores)]
         self.reused = self.a_loads = self.b_loads = 0
         self.counts = [0] * self.hw.num_cores
+        self.releases = [[0] * kernel.grid.output_stages for _ in self.counts]
+        self.output_wait = 0
         self.vmem = [bytearray(kernel.total_vmem_bytes) for _ in range(self.hw.num_cores)]
         self.shared = None
         self.shared_read = 0
@@ -138,7 +142,9 @@ class _Simulator:
         hw, ir, kernel = self.hw, self.ir, self.kernel
         bm, bn, bk = ir.block_m, ir.block_n, ir.block_k
         vmem = self.vmem[core]
-        acc = _view(vmem, kernel.c_acc_offset, bm, bn)[:rows, :cols]
+        output_slot = self.counts[core] % kernel.grid.output_stages
+        self.output_wait += self.engine.begin_output(core, tile, output_slot, self.releases[core][output_slot])
+        acc = _view(vmem, kernel.c_acc_offset + output_slot * 4 * bm * bn, bm, bn)[:rows, :cols]
         acc.fill(0)
         ready = {}
         read_stalls = {}
@@ -226,9 +232,13 @@ class _Simulator:
         hw, ep = self.hw, self.kernel.epilogue
         acc = partials[0]
         owner = ids[0]
+        grid = self.kernel.grid
+        slot = (self.counts[owner] - 1) % grid.output_stages
+        overlap = grid.output_stages > 1
+        ready = 0
         vpu = _ceil(acc.size, hw.vpu_width)
         if len(ids) > 1:
-            self.engine.barrier(ids)
+            self.engine.barrier(ids, drain=False)
             size = acc.nbytes
             transfer = hw.interconnect_startup_cycles + _ceil(size, hw.interconnect_bytes_per_cycle)
             for partial in partials[1:]:
@@ -237,30 +247,35 @@ class _Simulator:
                 self.engine.issue(owner, "VPU", "npu.reduce", vpu, tile=tile)
                 self.reduce += transfer + vpu
                 self.reduce_bytes += size
-            self.engine.barrier(ids)
+            self.engine.barrier(ids, drain=False)
 
         if bias is not None:
             # Retained input slots must survive the epilogue.
             rows, cols = acc.shape
-            buf = _view(self.vmem[owner], self.kernel.grid.bias_offset, 1 if ep.bias == "column" else rows, cols)
+            stride = 4 * self.ir.block_n * (1 if ep.bias == "column" else self.ir.block_m)
+            buf = _view(self.vmem[owner], grid.bias_offset + slot * stride, 1 if ep.bias == "column" else rows, cols)
             buf.fill(0)
             buf[:out.shape[0], :out.shape[1]] = bias
             acc += buf
             self.read += buf.nbytes
             load = hw.dma_startup_cycles + _ceil(buf.nbytes, hw.dma_bytes_per_cycle)
             self.engine.issue(owner, "DMA_LD", "npu.dma_load_bias", load, tile=tile, nbytes=buf.nbytes)
-            self.engine.issue(owner, "VPU", "npu.vpu_bias", vpu, tile=tile)
+            ready = self.engine.issue(owner, "VPU", "npu.vpu_bias", vpu, tile=tile, asynchronous=overlap)
             self.epilogue += load + vpu
         if ep.activation != "none":
             maximum = np.fmax if ep.activation == "maxnum" else np.maximum
             maximum(acc, 0, out=acc)
-            self.engine.issue(owner, "VPU", "npu.vpu_relu", vpu, tile=tile)
+            ready = self.engine.issue(owner, "VPU", "npu.vpu_relu", vpu, tile=tile,
+                                      asynchronous=overlap, after=ready)
             self.epilogue += vpu
         out[:] = acc[:out.shape[0], :out.shape[1]]
         store = hw.dma_startup_cycles + _ceil(acc.nbytes, hw.dma_bytes_per_cycle)
         self.written += acc.nbytes
         self.store += store
-        self.engine.issue(owner, "DMA_ST", "npu.dma_store_2d", store, tile=tile, nbytes=acc.nbytes)
+        self.releases[owner][slot] = self.engine.issue(
+            owner, "DMA_ST", "npu.dma_store_2d", store, tile=tile, nbytes=acc.nbytes,
+            asynchronous=overlap, after=ready,
+        )
 
     def run(self, a, b, out, bias):
         hw, ir, grid = self.hw, self.ir, self.kernel.grid
@@ -301,6 +316,7 @@ class _Simulator:
             bank_write_stall_cycles=self.bank_write,
             input_reuse=grid.input_reuse, vmem_reused_bytes=self.reused,
             dma_queue_stall_cycles=self.engine.queue_stalls, a_loads=self.a_loads, b_loads=self.b_loads,
+            output_stages=grid.output_stages, output_wait_cycles=self.output_wait,
             resource_stats=self.engine.resource_stats, timeline=self.engine.timeline,
         )
 

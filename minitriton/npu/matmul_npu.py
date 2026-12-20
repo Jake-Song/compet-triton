@@ -54,8 +54,11 @@ class MatMulPolicy:
     memory_policy: str | None = None
     bank_aware: bool = True
     input_reuse: str = "none"
+    output_stages: int | None = 1
 
     def __post_init__(self):
+        if self.output_stages is not None and (type(self.output_stages) is not int or not 1 <= self.output_stages <= 16):
+            raise ValueError("output_stages must be None or an integer in [1, 16]")
         if self.input_reuse not in (*RETENTION, "auto"):
             raise ValueError("input_reuse must be none, a, b or auto")
         if type(self.bank_aware) is not bool:
@@ -90,7 +93,7 @@ class MatMulTrial:
     def rank(self):
         c = self.candidate
         return (self.stats.total_cycles, self.stats.vmem_used_bytes, c.split_k, c.num_stages, c.tile,
-                c.swizzle, PLACEMENTS.index(c.memory_policy), RETENTION.index(c.input_reuse))
+                c.swizzle, PLACEMENTS.index(c.memory_policy), RETENTION.index(c.input_reuse), c.output_stages)
 
 
 @dataclass
@@ -185,6 +188,7 @@ def compile_npu_matmul(
     memory_policy: str | None = None,
     bank_aware: bool = True,
     input_reuse: str = "none",
+    output_stages: int | None = 1,
     hw: NPUMatMulHWConfig | None = None,
     epilogue: MatMulEpilogue = MatMulEpilogue(),
 ) -> CompiledNPUMatMul:
@@ -194,7 +198,8 @@ def compile_npu_matmul(
     respects pinned settings and tries legal split counts on multicore targets.
     memory_policy="auto" compares direct DMA and feasible panel promotions.
     """
-    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy, bank_aware, input_reuse)
+    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy,
+                          bank_aware, input_reuse, output_stages)
     tile = (block_m, block_n, block_k)
     if not policy.search:
         tile = tuple(default if d is None else d for d, default in zip(tile, (32, 32, 16)))
@@ -230,7 +235,8 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
     num_stages = ir.num_stages
     a_bytes, b_bytes, c_bytes = block_m * block_k * 4, block_k * block_n * 4, block_m * block_n * 4
     bias_bytes = {"none": 0, "column": block_n * 4, "matrix": c_bytes}[epilogue.bias]
-    _verify_matmul_vliw_hazards(num_stages, a_offsets, b_offsets, c_offset, a_bytes, b_bytes, c_bytes)
+    _verify_matmul_vliw_hazards(num_stages, a_offsets, b_offsets, c_offset,
+                                a_bytes, b_bytes, grid.output_stages * c_bytes)
 
     # Emit readable `.npuasm` VLIW assembly
     swz_tag = "XOR_SWIZZLED" if ir.swizzle_a is not None else "LINEAR"
@@ -249,7 +255,9 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
         lines.append(f".vmem %a_s{i:<2} = 0x{off:04x}  ; {block_m}x{block_k}xf32 ({a_bytes}B, {swz_tag})")
     for i, off in enumerate(b_offsets):
         lines.append(f".vmem %b_s{i:<2} = 0x{off:04x}  ; {block_k}x{block_n}xf32 ({b_bytes}B, {swz_tag})")
-    lines.append(f".vmem %c_acc = 0x{c_offset:04x}  ; {block_m}x{block_n}xf32 ({c_bytes}B, FP32 Accumulator)")
+    lines.append(f".vmem %c_acc = 0x{c_offset:04x}  ; {block_m}x{block_n}xf32 ({c_bytes}B per slot, FP32 Accumulator)")
+    if grid.output_stages > 1:
+        lines.append(f"  WAIT_OUTPUT slot=visit%{grid.output_stages}, acc_stride={c_bytes}, bias_stride={bias_bytes}")
     lines.append("")
 
     num_k_tiles = ir.num_k_tiles
@@ -288,7 +296,10 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
     if epilogue.activation != "none":
         op = "VMAXNUM" if epilogue.activation == "maxnum" else "VMAX"
         lines.append(f"  VPU.{op}.F32 %c_acc, %c_acc, #0.0")
-    lines.append(f"  DMA.ST.2D  hbm[C, pid_m, pid_n], vmem[0x{c_offset:04x}]")
+    store = "DMA.ST.2D.ASYNC" if grid.output_stages > 1 else "DMA.ST.2D"
+    lines.append(f"  {store}  hbm[C, pid_m, pid_n], vmem[0x{c_offset:04x}]")
+    if grid.output_stages > 1:
+        lines.append("  DRAIN_OUTPUTS  ; after the last output tile")
     lines.append("  HALT")
 
     kernel = CompiledNPUMatMul(
@@ -330,7 +341,8 @@ def _autotune(initial, policy, module):
             ir.name, ir.m, ir.n, ir.k, candidate.tile, candidate.num_stages, candidate.swizzle,
             initial.hw, ep, module,
             policy=replace(policy, cost_model=True, autotune=False, split_k=candidate.split_k,
-                           memory_policy=candidate.memory_policy, input_reuse=candidate.input_reuse),
+                           memory_policy=candidate.memory_policy, input_reuse=candidate.input_reuse,
+                           output_stages=candidate.output_stages),
         )
         out.fill(np.nan)
         stats = kernel.run(a, b, out, bias=bias)
