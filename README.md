@@ -107,6 +107,25 @@ make -C minitriton/npu/mlir
 행렬곱은 `shared_sram_bytes`로 용량을 설정하고 `memory_policy="auto"`로 입력 배치를 탐색합니다.
 [설정과 통계](docs/NPU_MLIR.md#l4) 및 [시뮬레이터 결과](docs/NPU_IMPLEMENTATION_STATUS.md#l4-results)를 참고하세요.
 
+### L5~L8 레이아웃, 데이터 이동, 스케줄과 코어 배치
+
+[프로파일링 예제](examples/npu_profile.py)는 SRAM 뱅크와 포트, 입력 DMA 채널과 큐, VMEM 입력 재사용,
+출력 파이프라인, 공유 HBM과 XY 메시를 켜고 MLIR이 고른 후보를 CPU 시뮬레이터에서 검증합니다.
+
+```bash
+make -C minitriton/npu/mlir
+.venv/bin/python -m examples.npu_profile
+.venv/bin/python -m pytest tests/test_npu_profile.py
+```
+
+`build/npu/matrix.html`과 `build/npu/vector.html`을 브라우저에서 열면 타일·블록별 실행 구간과
+자원별 대기 시간을 볼 수 있습니다. 행렬곱 예제의 `autotune_top_k=12`는 정적 비용 순위 상위 12개만
+실행해 비교합니다. 수치는 가상 NPU의 사이클입니다.
+
+직접 실행한 커널은 `trace=True`로 기록한 뒤 `mt.profile_npu(stats)`로 집계하고
+`mt.write_npu_timeline(kernel, "build/npu/run.html")`로 저장할 수 있습니다.
+[MLIR 설정](docs/NPU_MLIR.md#l5-l8)과 [카운터 해석](docs/NPU_SIMULATOR_SPECS.md#profile)을 참고하세요.
+
 ## 기본 MiniTriton 컴파일 파이프라인 (GPU와 NPU 분기)
 
 ```text
@@ -316,6 +335,13 @@ minitriton/
 │   └── cubin_to_sass.py        # Layer 7 (GPU): CUBIN -> SASS (nvdisasm / cuobjdump)
 ├── npu/
 │   ├── frontends.py            # compile_torch, compile_triton, npu_backend
+│   ├── mlir/                   # 네이티브 NPU dialect, 비용 모델과 컴파일 패스
+│   ├── matmul_npu.py           # 행렬곱 컴파일과 실행 기반 후보 선택
+│   ├── matmul_simulator.py     # 행렬곱, 부분합 병합, VPU 후처리와 저장
+│   ├── events.py               # 자원별 실행 구간과 완료 시각
+│   ├── sram.py                 # 뱅크별 동시 접근 및 포트 비용
+│   ├── fabric.py               # 공유 HBM과 XY 메시의 요청 처리
+│   ├── profile.py              # 자원 점유·중첩 집계와 HTML 보고서
 │   ├── ir.py                   # NPU-IR (VMEMSlot, NPUOp, VLIWBundle, NPUTargetConfig)
 │   ├── passes.py               # Layer 3 (NPU): lower_to_npuir, sram_tiling, static_sram_alloc, dma_double_buffer_vliw
 │   ├── codegen.py              # Layer 4/5 (NPU): VLIW -> .npuasm & 실행 바이너리
@@ -326,6 +352,7 @@ minitriton/
 
 examples/
 ├── npu_frontends.py                  # PyTorch와 Triton의 공통 NPU 경로
+├── npu_profile.py                    # 행렬곱과 벡터 연산의 타임라인 및 성능 카운터
 ├── vector_add.py                     # GPU 전체 레이어 출력 + 실행 스크립트
 ├── vector_add_gpu_vs_npu.py          # 동일 커널의 GPU vs NPU 분기 비교 스크립트
 ├── mlir_optimizations_demo.py        # MLIR 최적화(FMA/호이스팅/커널 융합/VMEM 재사용) 데모

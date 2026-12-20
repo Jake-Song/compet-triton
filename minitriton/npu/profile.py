@@ -1,0 +1,166 @@
+"""Profile a traced matrix or vector execution and export a standalone timeline."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+import json
+from pathlib import Path
+
+from minitriton.npu.events import NPUEvent
+from minitriton.npu.matmul_simulator import NPUMatMulStats
+from minitriton.npu.simulator import NPUSimStats
+
+
+@dataclass(frozen=True)
+class ResourceCounters:
+    core: int | None
+    resource: str
+    operations: int
+    busy_cycles: int
+    idle_cycles: int
+    transferred_bytes: int
+    queue_cycles: int
+    bank_stall_cycles: int
+
+    @property
+    def utilization(self) -> float:
+        return self.busy_cycles / max(1, self.busy_cycles + self.idle_cycles)
+
+
+@dataclass(frozen=True)
+class CoreCounters:
+    core: int
+    active_cycles: int
+    idle_cycles: int
+    dma_compute_overlap_cycles: int
+    mxu_vpu_overlap_cycles: int
+    mxu_vpu_store_overlap_cycles: int
+
+
+@dataclass(frozen=True)
+class NPUProfile:
+    total_cycles: int
+    hbm_bytes_read: int
+    hbm_bytes_written: int
+    dma_queue_stall_cycles: int
+    bank_read_stall_cycles: int
+    bank_write_stall_cycles: int
+    resources: tuple[ResourceCounters, ...]
+    cores: tuple[CoreCounters, ...]
+
+
+def _core_counters(core: int, events: list[NPUEvent], total: int) -> CoreCounters:
+    # Sweep half-open intervals. Multiple active input channels contribute
+    # once to the union. CTRL waits are not useful execution.
+    changes = defaultdict(list)
+    for e in events:
+        if e.duration and e.resource != "CTRL":
+            unit = e.resource.split(".")[0]
+            changes[e.start_cycle].append((unit, 1))
+            changes[e.end_cycle].append((unit, -1))
+    running = defaultdict(int)
+    previous = active = dma_compute = mxu_vpu = triple = 0
+    for cycle in sorted(changes):
+        delta = cycle - previous
+        if any(running.values()):
+            active += delta
+        if (running["DMA_LD"] or running["DMA_ST"]) and (running["MXU"] or running["VPU"]):
+            dma_compute += delta
+        if running["MXU"] and running["VPU"]:
+            mxu_vpu += delta
+            if running["DMA_ST"]:
+                triple += delta
+        for unit, change in changes[cycle]:
+            running[unit] += change
+        previous = cycle
+    return CoreCounters(core, active, total - active, dma_compute, mxu_vpu, triple)
+
+
+def profile_npu(stats: NPUMatMulStats | NPUSimStats) -> NPUProfile:
+    """Measure service, queueing and overlap in virtual cycles over the full makespan."""
+    if isinstance(stats, NPUMatMulStats):
+        cycles, count = stats.total_cycles, len(stats.core_cycles)
+        reads, writes = stats.hbm_bytes_read, stats.hbm_bytes_written
+        read_stalls = stats.bank_conflict_stall_cycles
+    elif isinstance(stats, NPUSimStats):
+        cycles, count = stats.vliw_cycles, 1
+        reads, writes = stats.dma_bytes_read, stats.dma_bytes_written
+        read_stalls = stats.bank_read_stall_cycles
+    else:
+        raise TypeError("Expected matrix or vector NPU simulation statistics")
+    if not stats.timeline:
+        raise ValueError("Run a nonempty kernel with trace=True before profiling")
+    units = defaultdict(list)
+    cores = defaultdict(list)
+    for event in stats.timeline:
+        units[event.core, event.resource].append(event)
+        if event.core is not None:
+            cores[event.core].append(event)
+    resources = []
+    for unit in stats.resource_stats:
+        events = units[unit.core, unit.resource]
+        resources.append(ResourceCounters(
+            unit.core, unit.resource, len(events), unit.busy_cycles, cycles - unit.busy_cycles,
+            sum(e.nbytes for e in events), sum(e.start_cycle - e.issue_cycle for e in events),
+            sum(e.bank_stall_cycles for e in events),
+        ))
+    return NPUProfile(cycles, reads, writes, stats.dma_queue_stall_cycles, read_stalls,
+                      stats.bank_write_stall_cycles, tuple(resources),
+                      tuple(_core_counters(i, cores[i], cycles) for i in range(count)))
+
+
+def write_npu_timeline(source, path: str | Path) -> Path:
+    """Write an offline HTML timeline from a kernel, an NPUProgram or traced stats.
+
+    Only simulator metadata and counters are exported. A compiled kernel also
+    supplies its selected schedule and any executed autotuning trials.
+    """
+    kernel = getattr(source, "kernel", source)
+    stats = getattr(kernel, "last_stats", getattr(kernel, "last_sim_stats", kernel))
+    if stats is None:
+        raise ValueError("Run the kernel with trace=True before exporting")
+    report = profile_npu(stats)
+    matrix = isinstance(stats, NPUMatMulStats)
+    data = dict(profile=asdict(report), matrix=matrix, events=[asdict(e) for e in stats.timeline],
+                vmem=stats.vmem_used_bytes, capacity=stats.vmem_capacity_bytes)
+    hw = getattr(kernel, "hw" if matrix else "target", None)
+    if hw:
+        data.update(dmaChannels=hw.dma_channels, queueDepth=hw.dma_queue_depth,
+                    sram=asdict(hw.sram) if hw.sram else None)
+    if matrix:
+        data.update(stages=stats.num_stages, outputs=stats.output_stages, split=stats.split_k,
+                    mapping=stats.core_mapping, reuse=stats.input_reuse, policy=stats.memory_policy,
+                    reused=stats.vmem_reused_bytes, noc=stats.noc_bytes, hbmWait=stats.hbm_wait_cycles,
+                    linkWait=stats.link_wait_cycles, dmaWait=stats.dma_wait_stall_cycles,
+                    outputWait=stats.output_wait_cycles, mxu=stats.mxu_utilization,
+                    aLoads=stats.a_loads, bLoads=stats.b_loads, shared=stats.shared_bytes_read,
+                    padding=stats.bank_padding_bytes, useful=stats.useful_mac_ratio, xor=stats.swizzled)
+        if hasattr(kernel, "ir"):
+            ir = kernel.ir
+            data.update(shape=[ir.m, ir.n, ir.k], tile=[ir.block_m, ir.block_n, ir.block_k])
+            if hw.fabric:
+                data.update(fabric=asdict(hw.fabric), order=kernel.grid.core_order)
+            if kernel.estimated_cost:
+                data["estimated"] = kernel.estimated_cost.total_cycles
+            summary = kernel.tuning_summary
+            if summary:
+                data["tuning"] = asdict(summary)
+                data["trials"] = [
+                    dict(rank=t.predicted_rank, estimated=t.candidate.total_cycles, measured=t.stats.total_cycles,
+                         error=t.prediction_error_pct, tile=t.candidate.tile, stages=t.candidate.num_stages,
+                         outputs=t.candidate.output_stages, split=t.candidate.split_k, swizzle=t.candidate.swizzle,
+                         mapping=t.candidate.core_mapping, reuse=t.candidate.input_reuse,
+                         policy=t.candidate.memory_policy, vmem=t.stats.vmem_used_bytes)
+                    for t in kernel.autotune_results
+                ]
+    else:
+        data.update(blocks=stats.blocks_executed, spill=stats.spill_cycles, speedup=stats.pipeline_speedup,
+                    reread=stats.input_reread_bytes, spillRead=stats.spill_bytes_read,
+                    spillWritten=stats.spill_bytes_written, vpuOps=stats.vpu_vector_ops)
+    template = Path(__file__).with_name("timeline.html").read_text(encoding="utf-8")
+    payload = json.dumps(data, separators=(",", ":"), allow_nan=False).replace("<", r"\u003c")
+    output = Path(path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(template.replace("__NPU_DATA__", payload), encoding="utf-8")
+    return output

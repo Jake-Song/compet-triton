@@ -159,28 +159,27 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
     swizzle = best.swizzle;
   } else {
     while (true) {
-      int64_t acc = bm * bn, pair = (bm + bn) * bk;
-      int64_t bias = !mm.getBias() ? 0 : (shape(mm.getBias()).size() == 1 ? bn : acc);
-      int64_t slots = availableSlots(budget, acc, pair, bias);
       int64_t panel = (problem.promotion & 1 ? std::min(problem.m, bm) : 0) +
                       (problem.promotion & 2 ? std::min(problem.n, bn) : 0);
       bool fitsPanel = problem.promotion < 1 || panel <= problem.shared / 4 / k;
-      if (slots >= std::max<int64_t>(1, stages) && fitsPanel && problem.split <= ceilRatio(k, bk)) {
-        if (!stages)
-          stages = std::min<int64_t>({3, slots, ceilRatio(k, bk)});
+      // Retained panels, output slots and live bias buffers consume VMEM too.
+      // Let the cost model check the complete layout before accepting a depth.
+      int64_t depth = stages ? stages : std::min<int64_t>(3, ceilRatio(k, bk));
+      if (fitsPanel && (!swizzle || (validXorWidth(bn) && validXorWidth(bk))))
+        for (; depth >= (stages ? stages : 1) && costs.empty(); --depth)
+          scoreTile(problem, bm, bn, bk, depth, swizzle, costs);
+      if (!costs.empty()) {
+        stages = costs.front().stages;
         break;
       }
       if (!autoTile || bk == 1) {
         if (!fitsPanel)
           return mm.emitOpError("shared SRAM overflow: insufficient capacity for an A/B panel");
-        return mm.emitOpError("MultiBufferPass SRAM overflow: insufficient VMEM for rings and accumulator");
+        return mm.emitOpError("MultiBufferPass SRAM overflow: selected schedule exceeds VMEM or cycle range");
       }
       bk /= 2;
       bm = bn = 2 * bk;
     }
-    scoreTile(problem, bm, bn, bk, stages, swizzle, costs);
-    if (costs.empty())
-      return mm.emitOpError("VMEM or cycle range overflow for the selected schedule");
     std::sort(costs.begin(), costs.end(), [](const auto &a, const auto &b) {
       return a.rank() < b.rank();
     });

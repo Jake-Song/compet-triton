@@ -53,9 +53,9 @@ torch.export → Torch-MLIR ────┐
 | 단계 | MLIR에서 하는 일 |
 |---|---|
 | `linalg.to_npu` | 정적 FP32 패턴의 연산과 피연산자를 검사하고, 행렬곱과 후처리를 `npu.matmul`에 담거나 벡터 연산을 DMA와 VPU의 SSA 연산으로 변환한다. |
-| `npu.tile` | BM, BN, BK, 슬롯 수, K 분할 수와 입력 패널의 메모리 공간을 확정한다. 코어별 VMEM과 공유 SRAM 용량을 검사하고 출력 타일에 논리 코어를 배정한다. |
+| `npu.tile` | BM, BN, BK, 입출력 슬롯 수, K 분할 수, 패널 배치와 뱅크 패딩을 정한다. VMEM과 공유 SRAM 용량을 검사하고 물리 코어 순서에 따라 출력 타일을 배정한다. |
 | `npu.layout` | A와 B의 XOR 주소 변환 폭을 정한다. 타일 너비에 맞지 않는 설정을 거부한다. |
-| `npu.allocate` | `npu.vmem_alloc`으로 A와 B의 링과 C 누산기를 배치한다. 각 결과는 `memref<슬롯x행x열xf32>` 타입이다. |
+| `npu.allocate` | `npu.vmem_alloc`으로 A와 B의 링과 C 누산기를 배치한다. 각 결과는 `memref<슬롯x행x열xf32>` 타입이며 상주 입력과 비동기 출력은 별도 수명을 갖는다. |
 | `npu.pipeline` | 각 K 구간을 `npu.dma_load_2d → npu.wait → npu.mxu_matmul`로 펼친다. 여러 구간이면 `npu.reduce`로 합산한 뒤 후처리를 거쳐 `npu.dma_store_2d`로 저장한다. |
 | `npu.sram_tiling` | 벡터 SSA 연산을 하위 타일별로 복제하고 피연산자와 결과 타입을 갱신한다. |
 | `npu.static_sram_alloc` | 벡터의 모든 사용과 DMA 완료를 반영해 수명을 구하고 64바이트 정렬 슬롯을 재사용한다. 허용된 경우 필요한 스필과 재로드를 삽입한다. |
@@ -144,7 +144,8 @@ NaN 전파를 명시한다. [벡터 테스트](../tests/test_minitriton_frontend
   각 차원을 절반으로 줄인다. Triton 기본 타일은 `(32, 32, 16)`이다. 명시한 타일과 Triton 타일은 고정한다.
 - 두 프런트엔드에서 탐색을 끄고 `num_stages`를 생략하면 VMEM에 들어가는 슬롯 수, K 타일 수, 3 중 최솟값을 사용한다.
   32×32×16 타일에서 VMEM 10 KiB는 단일 버퍼, 64 KiB는 K 타일이 충분할 때 트리플 버퍼를 선택한다.
-  K축 누산이 끝난 시점에 사용을 마친 A/B 영역을 bias에 재사용하고, VPU가 누산기에 직접 덧셈과 ReLU를 적용한다.
+  기본 배치는 K축 누산을 마친 A/B 영역을 bias에 재사용한다. 입력 상주 또는 출력 다중 버퍼링을 켜면
+  누산기와 별도 bias 공간까지 고려해 입력 슬롯 수를 정한다. VPU가 누산기에 직접 덧셈과 ReLU를 적용한다.
 - 벡터는 `tile=(512,)`처럼 블록 크기만 지정한다. 기본 블록은 1024원소다.
   `hw=mt.NPUTargetConfig(tile_elems=128)`로 VMEM 내부의 하위 타일을 제어한다.
   [VPU 변환](../minitriton/conversion/vector_to_npu.py)은 검증된 Linalg를 직접 NPU dialect로 내린다.
@@ -218,7 +219,8 @@ print(stats.core_cycles, stats.reduction_bytes, stats.total_cycles)
 | `load_balance=True` | 순환 배정과 긴 작업부터 일찍 비는 코어에 배정하는 방법을 비교한다. 후자의 총 사이클이 더 작을 때만 채택한다. `False`이면 순환 배정한다. |
 | `split_k` | 고정값은 1부터 `min(num_cores, ceil(K / BK))`까지다. 생략하면 일반 컴파일은 1, 비용 모델과 자동 튜닝은 가능한 모든 분할 수를 시도한다. |
 | `hw.shared_sram_bytes` | 기본값 0이면 HBM에서 코어별 VMEM으로 전송한다. 양수이면 기본적으로 A/B를 모두 공유한다. [L4 메모리 정책](#l4)으로 패널별 선택이 가능하다. |
-| `autotune=True` | 고정하지 않은 설정의 모든 합법적인 후보를 컴파일하고 실행한다. `cost_model=True`와 함께 쓰면 실행 결과로 최종 결정한다. |
+| `autotune=True` | 정적 탐색이 열거한 모든 후보를 컴파일하고 실행한다. `autotune_top_k`를 함께 지정하면 상위 후보만 실행한다. |
+| `autotune_top_k=N` | 양의 정수 N을 주면 단독으로도 자동 튜닝이 켜진다. 정적 순위 상위 N개 또는 후보가 더 적으면 전부 실행한다. |
 
 #### 공유 SRAM에서 MXU까지
 
@@ -233,7 +235,7 @@ HBM 입력 전송량이 가장 작은 크기를 고른다. 동점이면 그룹 �
 `shared_bytes_per_cycle` 속도로 BK 길이만큼 VMEM 링에 옮긴다. 공유 SRAM 읽기의 추가 시작 지연은 0이다.
 MXU는 VMEM의 A와 B를 읽어 최대 `mxu_dim × mxu_dim`인 출력 조각으로 나누어 누산한다.
 비용은 기존 처리량 모델에 따라 K 타일마다 `ceil(실행 MAC 수 / mxu_dim²)`로 계산한다.
-동시에 접근하는 코어 사이의 메모리 대역폭 경합과 물리 PE의 빈 레인은 모델링하지 않는다.
+`hw.fabric`을 설정하면 여러 코어가 HBM 포트와 링크를 공유한다. 공유 SRAM 자체의 포트 경합과 물리 PE의 빈 레인은 모델에서 제외한다.
 
 #### 코어 배정과 Split-K
 
@@ -243,7 +245,7 @@ K 타일 수가 8이고 `split_k=3`이면 세 코어가 각각 타일 0~2, 3~5, 
 첫 번째 코어로 모아 구간 순서대로 더한다. 합산이 끝나면 나머지 코어는 다음 작업을 시작할 수 있다.
 소유 코어가 bias, 활성화, 출력 저장을 한 번씩 수행한다. FP32 덧셈 순서에 따라 끝자리 오차가 달라질 수 있다.
 
-합산 대상 원소 수가 E라면 추가 부분합 하나의 비용은 아래 세 항의 합이다.
+합산 대상 원소 수가 E라면 추가 부분합 하나의 로컬 비용은 아래 세 항의 합이다. 메시를 켜면 코어 간 전송에 링크 시간과 경합 비용이 추가된다.
 
 - 전송 시작 지연 `interconnect_startup_cycles`
 - 전송 시간 `ceil(4 × E / interconnect_bytes_per_cycle)`
@@ -257,13 +259,16 @@ K 타일 수가 8이고 `split_k=3`이면 세 코어가 각각 타일 0~2, 3~5, 
 
 #### 실행 기반 자동 튜닝
 
-[자동 튜너](../minitriton/npu/matmul_npu.py#L291)는 컴파일 시 동일한 고정 시드의 FP32 입력을 생성해
-모든 후보를 실행하고 NumPy 결과와 대조한다. 타깃의 사이클 모델은 입력값과 무관하다.
-시뮬레이터 총 사이클, 코어당 VMEM 바이트, 분할 수, 슬롯 수, 타일 크기, 스위즐, 입력 배치 순으로 비교한다.
+[자동 튜너](../minitriton/npu/matmul_npu.py)는 컴파일 시 동일한 고정 시드의 FP32 입력을 생성해
+평가 대상 후보를 실행하고 NumPy 결과와 대조한다. 타깃의 사이클 모델은 입력값과 무관하다.
+시뮬레이터 총 사이클, 코어당 VMEM 바이트, 분할 수, 입력 슬롯 수, 타일 크기, 스위즐,
+공유 SRAM 사용 정책, VMEM 상주 입력, 출력 슬롯 수, 물리 코어 배치 순으로 비교한다.
 `kernel.cost_candidates`는 정적 예측 순위, `kernel.autotune_results`는 실행 순위이며
 각 항목의 `.candidate`와 `.stats`에서 예측과 측정을 대조할 수 있다.
 `kernel.estimated_cost`는 최종 선택한 설정의 예측값이다. `kernel.autotune_seconds`는
 후보 컴파일과 수치 검증을 포함한 호스트 탐색 시간이다. 컴파일된 커널을 다시 호출하면 탐색을 반복하지 않는다.
+`kernel.tuning_summary`는 실행 개수, 선택된 후보의 예측 순위, 정적 1위와 선택된 후보의 시뮬레이션 사이클,
+평균 절대 백분율 오차를 제공한다. [프로파일러](NPU_SIMULATOR_SPECS.md#profile)에서 후보별 차이를 확인할 수 있다.
 
 ```bash
 .venv/bin/python -m examples.npu_tiling
@@ -347,10 +352,28 @@ for cost in kernel.cost_candidates:
 `autotune=True`는 각 후보의 입력 배치를 고정해서 시뮬레이터로 실행한다.
 
 승격 비용에는 그룹 시작 시 HBM에서 공유 SRAM으로 패널을 읽는 시간이 포함된다.
-코어의 입력 DMA 포트는 한 번에 한 전송을 처리하므로 A와 B의 출처가 다르면 두 전송 시간을 합산한다.
+K 타일의 A와 B는 하나의 입력 DMA 요청을 구성한다. 두 입력의 출처가 다르면 두 전송 시간을 합산한다.
 HBM 직접 전송이 있을 때만 해당 DMA의 시작 지연을 더한다. 실행 뒤 `kernel.last_stats`에서
 `shared_sram_used_bytes`, `shared_bytes_read`, `hbm_bytes_read`로 용량과 전송량을 구분해 볼 수 있다.
 
 현재 벡터 경로는 단일 출력과 고정 폭의 FP32 연산 그래프를 대상으로 한다. 동적 제어 흐름과
 가변 크기 버퍼의 배치는 지원하지 않는다. 행렬곱의 입력 링과 누산기는 코어별 VMEM에 유지하며
 행렬 누산기를 HBM으로 스필하지 않는다.
+
+<a id="l5-l8"></a>
+### L5~L8 레이아웃과 실행 자원
+
+`compile_npu_matmul`, `compile_torch`, `compile_triton`의 행렬곱에서 아래 정책을 공통으로 쓴다.
+벡터는 `NPUTargetConfig`의 뱅크와 DMA 설정을 사용한다. [프로파일링 예제](../examples/npu_profile.py)는 두 경로를 모두 실행한다.
+
+| 계층 | 하드웨어와 정책 | 생성되는 프로그램 |
+|---|---|---|
+| [L5](NPU_SIMULATOR_SPECS.md#banks) | `hw.sram=mt.NPUSRAMConfig(...)`, `bank_aware=True` | [뱅크별 요청](../minitriton/npu/mlir/BankLayout.h)을 비교해 A/B 사이 패딩 또는 벡터 슬롯 간격을 정한다. `bank_aware=False`는 패딩 탐색만 끈다. |
+| [L6](NPU_SIMULATOR_SPECS.md#dma) | `hw.dma_channels`, `hw.dma_queue_depth`, `input_reuse="auto"` | 입력 채널과 미완료 요청 한도를 반영한다. 상주 입력은 K축 전체에 슬롯을 할당하고 코어별로 이미 보유한 타일의 전송을 생략한다. |
+| [L7](NPU_SIMULATOR_SPECS.md#outputs) | `output_stages=None` | 누산기 1~3개를 비교한다. `npu.output_stages`와 저장 연산의 `release_slots`가 일치해야 한다. 이전 출력이 완료된 슬롯에서 다음 타일을 시작한다. |
+| [L8](NPU_SIMULATOR_SPECS.md#fabric) | `hw.fabric=mt.NPUFabricConfig(...)`, `core_mapping="auto"` | `linear`, `compact`, `snake`의 링크 사용량과 예상 시간을 비교한다. 검증된 `npu.core_order`에 따라 물리 코어에 작업을 보낸다. |
+
+위 정책에서 `"auto"` 또는 `None`으로 지정한 축은 단독으로도 비교한다. 타일, K 분할, 입력 슬롯, XOR까지
+함께 탐색하려면 `cost_model=True` 또는 자동 튜닝을 켠다. 지정한 값은 유지한다.
+[정적 메시 비용](../minitriton/npu/mlir/FabricCost.h)은 링크와 HBM의 서비스 시간, 첫 패킷의 지연을 반영한다.
+[실행 모델](../minitriton/npu/fabric.py)은 각 요청이 공유 자원에 도착하는 순서까지 처리하므로 두 순위가 달라질 수 있다.

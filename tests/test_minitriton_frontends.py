@@ -276,3 +276,42 @@ def test_matrix_auto_promotion_on_both_frontends():
         torch.testing.assert_close(program(*data), Projection()(*data), atol=1e-4, rtol=1e-4)
         assert program.kernel.grid.memory_policy == "shared_a"
         assert program.kernel.estimated_cost.hbm_bytes_read == program.kernel.last_stats.hbm_bytes_read
+
+
+@pytest.mark.parametrize("opts", [{"input_reuse": "a"}, {"output_stages": 2}])
+def test_frontend_automatic_depth_accounts_for_live_output_and_residency(opts):
+    data = inputs()
+    hw = mt.NPUMatMulHWConfig(vmem_size_bytes=16 * 1024)
+    program = mt.compile_torch(Projection(), *data, hw=hw, **opts)
+    assert program.kernel.ir.block_m == 32
+    assert program.kernel.ir.num_stages == 1
+    torch.testing.assert_close(program(*data), Projection()(*data), atol=1e-4, rtol=1e-4)
+    with pytest.raises(MemoryError, match="VMEM"):
+        mt.compile_torch(Projection(), *data, hw=hw, num_stages=2, tile=(32, 32, 16), **opts)
+    small = mt.compile_torch(Projection(), *data, hw=mt.NPUMatMulHWConfig(vmem_size_bytes=8192), **opts)
+    assert small.kernel.ir.block_m == 16
+    torch.testing.assert_close(small(*data), Projection()(*data), atol=1e-4, rtol=1e-4)
+
+
+def test_profile_tuned_multicore_programs_on_both_frontends(tmp_path):
+    data = inputs(65, 63, 83)
+    hw = mt.NPUMatMulHWConfig(num_cores=4, dma_channels=2, dma_queue_depth=2,
+                              sram=mt.NPUSRAMConfig(), shared_sram_bytes=4 * 83 * 64,
+                              fabric=mt.NPUFabricConfig(memory_node=3))
+    opts = dict(hw=hw, tile=(32, 32, 16), num_stages=2, swizzle=True, split_k=2,
+                memory_policy="auto", input_reuse="auto", output_stages=None,
+                core_mapping="auto", tail_policy="shrink", autotune_top_k=5)
+    graph = mt.compile_torch(Projection(), *data, **opts)
+    kernel = mt.compile_triton(projection_kernel, *data, **opts)
+    assert graph.npuir == kernel.npuir
+    assert graph.kernel.autotune_results == kernel.kernel.autotune_results
+    for program in (graph, kernel):
+        torch.testing.assert_close(program(*data, trace=True), Projection()(*data), atol=1e-4, rtol=1e-4)
+        stats, cost = program.kernel.last_stats, program.kernel.estimated_cost
+        assert program.kernel.tuning_summary.evaluated_count == 5
+        assert program.kernel.tuning_summary.winner_cycles == stats.total_cycles
+        assert stats.vmem_used_bytes == cost.vmem_bytes
+        assert stats.output_stages == cost.output_stages
+        assert stats.noc_bytes == cost.noc_bytes
+        assert stats.hbm_bytes_read == cost.hbm_bytes_read
+        assert mt.write_npu_timeline(program, tmp_path / "program.html").is_file()

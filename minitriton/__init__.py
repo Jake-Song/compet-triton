@@ -6,12 +6,13 @@ from minitriton.compiler import CompiledKernel, JITFunction, compile_kernel, com
 from minitriton.ir.matmul_ir import MatMulIR, SwizzleEncoding, analyze_sram_bank_conflicts
 from minitriton.language import arange, constexpr, load, maximum, program_id, store
 from minitriton.npu import (
-    BufferLifetime, CompiledNPUKernel, NPUEvent, NPUFabricConfig, NPUResourceStats, NPUSRAMConfig, NPUSimStats, NPUTargetConfig,
-    VectorMemoryPlan, compile_npu_kernel, compile_npu_ttir_module,
+    BufferLifetime, CompiledNPUKernel, NPUEvent, NPUFabricConfig, NPUProfile,
+    NPUResourceStats, NPUSRAMConfig, NPUSimStats, NPUTargetConfig,
+    VectorMemoryPlan, compile_npu_kernel, compile_npu_ttir_module, profile_npu, write_npu_timeline,
 )
 from minitriton.npu.frontends import NPUProgram, compile_torch, compile_triton, npu_backend
 from minitriton.npu.matmul_npu import (
-    CompiledNPUMatMul, MatMulCost, MatMulEpilogue, MatMulTrial,
+    CompiledNPUMatMul, MatMulCost, MatMulEpilogue, MatMulTrial, MatMulTuningSummary,
     NPUMatMulHWConfig, NPUMatMulStats, compile_npu_matmul,
 )
 from minitriton.passes import fuse_ttir_kernels
@@ -28,11 +29,13 @@ __all__ = [
     "MatMulEpilogue",
     "MatMulIR",
     "MatMulTrial",
+    "MatMulTuningSummary",
     "NPUEvent",
     "NPUFabricConfig",
     "NPUMatMulHWConfig",
     "NPUMatMulStats",
     "NPUProgram",
+    "NPUProfile",
     "NPUResourceStats",
     "NPUSRAMConfig",
     "NPUSimStats",
@@ -57,6 +60,8 @@ __all__ = [
     "maximum",
     "npu_backend",
     "program_id",
+    "profile_npu",
     "run_matmul_mlir_pipeline",
     "store",
+    "write_npu_timeline",
 ]

@@ -74,7 +74,7 @@ def _compile(frontend, source, inputs, tile, num_stages, swizzle, hw, policy):
     vector = len(shapes[0]) == 1
     if vector:
         if policy != MatMulPolicy():
-            raise ValueError("cost_model, autotune, split_k, tail_policy, load_balance and memory_policy apply only to matrix kernels")
+            raise ValueError("cost_model, autotune, split_k and other matrix scheduling policies apply only to matrix kernels")
         if num_stages is not None or swizzle is False:
             raise ValueError("num_stages and swizzle apply only to matrix kernels")
         tile = (1024,) if tile is None else tile
@@ -110,10 +110,15 @@ def _compile(frontend, source, inputs, tile, num_stages, swizzle, hw, policy):
 
 def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=None, cost_model=False,
                   autotune=False, split_k=None, tail_policy="pad", load_balance=True, memory_policy=None,
-                  bank_aware=True, input_reuse="none", output_stages=1, core_mapping="linear") -> NPUProgram:
+                  bank_aware=True, input_reuse="none", output_stages=1, core_mapping="linear",
+                  autotune_top_k=None) -> NPUProgram:
     """Export a module or import an ExportedProgram for static FP32 inference."""
-    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy,
-                          bank_aware, input_reuse, output_stages, core_mapping)
+    policy = MatMulPolicy(
+        cost_model=cost_model, autotune=autotune, split_k=split_k, tail_policy=tail_policy,
+        load_balance=load_balance, memory_policy=memory_policy, bank_aware=bank_aware,
+        input_reuse=input_reuse, output_stages=output_stages, core_mapping=core_mapping,
+        autotune_top_k=autotune_top_k,
+    )
     return _compile("torch", model, inputs, tile, num_stages, swizzle, hw, policy)
 
 
@@ -130,8 +135,13 @@ def npu_backend(graph_module, example_inputs):
 
 def compile_triton(kernel, *inputs, tile=None, num_stages=None, swizzle=None, hw=None, cost_model=False,
                    autotune=False, split_k=None, tail_policy="pad", load_balance=True, memory_policy=None,
-                  bank_aware=True, input_reuse="none", output_stages=1, core_mapping="linear") -> NPUProgram:
+                  bank_aware=True, input_reuse="none", output_stages=1, core_mapping="linear",
+                  autotune_top_k=None) -> NPUProgram:
     """Import a masked vector kernel or a block-pointer GEMM from @triton.jit."""
-    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy,
-                          bank_aware, input_reuse, output_stages, core_mapping)
+    policy = MatMulPolicy(
+        cost_model=cost_model, autotune=autotune, split_k=split_k, tail_policy=tail_policy,
+        load_balance=load_balance, memory_policy=memory_policy, bank_aware=bank_aware,
+        input_reuse=input_reuse, output_stages=output_stages, core_mapping=core_mapping,
+        autotune_top_k=autotune_top_k,
+    )
     return _compile("triton", kernel, inputs, tile, num_stages, swizzle, hw, policy)

@@ -58,8 +58,11 @@ class MatMulPolicy:
     input_reuse: str = "none"
     output_stages: int | None = 1
     core_mapping: str = "linear"
+    autotune_top_k: int | None = None
 
     def __post_init__(self):
+        if self.autotune_top_k is not None and (type(self.autotune_top_k) is not int or self.autotune_top_k <= 0):
+            raise ValueError("autotune_top_k must be a positive integer")
         if self.core_mapping not in (*MAPPINGS, "auto"):
             raise ValueError("core_mapping must be linear, compact, snake or auto")
         if self.output_stages is not None and (type(self.output_stages) is not int or not 1 <= self.output_stages <= 16):
@@ -78,8 +81,12 @@ class MatMulPolicy:
             raise ValueError("tail_policy must be 'pad' or 'shrink'")
 
     @property
+    def tune(self):
+        return self.autotune or self.autotune_top_k is not None
+
+    @property
     def search(self):
-        return self.cost_model or self.autotune
+        return self.cost_model or self.tune
 
 
 @dataclass(frozen=True)
@@ -94,12 +101,31 @@ class MatMulEpilogue:
 class MatMulTrial:
     candidate: MatMulCost
     stats: NPUMatMulStats
+    predicted_rank: int = 1
+
+    @property
+    def prediction_error_pct(self) -> float:
+        return 100 * (self.candidate.total_cycles - self.stats.total_cycles) / self.stats.total_cycles
 
     def rank(self):
         c = self.candidate
         return (self.stats.total_cycles, self.stats.vmem_used_bytes, c.split_k, c.num_stages, c.tile,
                 c.swizzle, PLACEMENTS.index(c.memory_policy), RETENTION.index(c.input_reuse), c.output_stages,
                 MAPPINGS.index(c.core_mapping))
+
+
+@dataclass(frozen=True)
+class MatMulTuningSummary:
+    candidate_count: int
+    evaluated_count: int
+    winner_predicted_rank: int
+    baseline_cycles: int  # Simulated time of the static cost model's first choice.
+    winner_cycles: int
+    mean_absolute_error_pct: float
+
+    @property
+    def speedup(self) -> float:
+        return self.baseline_cycles / self.winner_cycles
 
 
 @dataclass
@@ -118,6 +144,18 @@ class CompiledNPUMatMul:
     cost_candidates: tuple[MatMulCost, ...] = ()
     autotune_results: tuple[MatMulTrial, ...] = ()
     autotune_seconds: float = 0.0
+
+    @property
+    def tuning_summary(self) -> MatMulTuningSummary | None:
+        trials = self.autotune_results
+        if not trials:
+            return None
+        baseline = next(t for t in trials if t.predicted_rank == 1)
+        return MatMulTuningSummary(
+            len(self.cost_candidates), len(trials), trials[0].predicted_rank,
+            baseline.stats.total_cycles, trials[0].stats.total_cycles,
+            sum(abs(t.prediction_error_pct) for t in trials) / len(trials),
+        )
 
     @property
     def split_k(self) -> int:
@@ -196,6 +234,7 @@ def compile_npu_matmul(
     input_reuse: str = "none",
     output_stages: int | None = 1,
     core_mapping: str = "linear",
+    autotune_top_k: int | None = None,
     hw: NPUMatMulHWConfig | None = None,
     epilogue: MatMulEpilogue = MatMulEpilogue(),
 ) -> CompiledNPUMatMul:
@@ -204,9 +243,16 @@ def compile_npu_matmul(
     Defaults to (32, 32, 16), two slots, XOR and one K partition. Search
     respects pinned settings and tries legal split counts on multicore targets.
     memory_policy="auto" compares direct DMA and feasible panel promotions.
+    input_reuse="auto", output_stages=None and core_mapping="auto" search
+    residency, output pipelining and physical placement, respectively.
+    autotune_top_k=N enables simulation for only the first N static candidates.
     """
-    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy,
-                          bank_aware, input_reuse, output_stages, core_mapping)
+    policy = MatMulPolicy(
+        cost_model=cost_model, autotune=autotune, split_k=split_k, tail_policy=tail_policy,
+        load_balance=load_balance, memory_policy=memory_policy, bank_aware=bank_aware,
+        input_reuse=input_reuse, output_stages=output_stages, core_mapping=core_mapping,
+        autotune_top_k=autotune_top_k,
+    )
     tile = (block_m, block_n, block_k)
     if not policy.search:
         tile = tuple(default if d is None else d for d, default in zip(tile, (32, 32, 16)))
@@ -330,14 +376,14 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
         epilogue=epilogue,
         cost_candidates=costs,
     )
-    if policy.autotune:
+    if policy.tune:
         kernel = _autotune(kernel, policy, module)
         kernel.autotune_seconds = (perf_counter_ns() - started) / 1e9
     return kernel
 
 
 def _autotune(initial, policy, module):
-    """Execute every legal program on the same reproducible FP32 workload."""
+    """Execute the selected prefix of the static ranking on one FP32 workload."""
     ir, ep = initial.ir, initial.epilogue
     rng = np.random.default_rng(0)
     a = rng.standard_normal((ir.m, ir.k), dtype=np.float32) / np.float32(ir.k ** 0.5)
@@ -351,18 +397,18 @@ def _autotune(initial, policy, module):
         np.maximum(expected, 0, out=expected)
     out = np.empty_like(expected)
     trials = []
-    for index, candidate in enumerate(initial.cost_candidates):
+    for index, candidate in enumerate(initial.cost_candidates[:policy.autotune_top_k]):
         kernel = initial if index == 0 else _compile_matmul(
             ir.name, ir.m, ir.n, ir.k, candidate.tile, candidate.num_stages, candidate.swizzle,
             initial.hw, ep, module,
-            policy=replace(policy, cost_model=True, autotune=False, split_k=candidate.split_k,
+            policy=replace(policy, cost_model=True, autotune=False, autotune_top_k=None, split_k=candidate.split_k,
                            memory_policy=candidate.memory_policy, input_reuse=candidate.input_reuse,
                            output_stages=candidate.output_stages, core_mapping=candidate.core_mapping),
         )
         out.fill(np.nan)
         stats = kernel.run(a, b, out, bias=bias)
         np.testing.assert_allclose(out, expected, atol=1e-4, rtol=1e-4, err_msg=str(candidate))
-        trial = MatMulTrial(candidate, stats)
+        trial = MatMulTrial(candidate, stats, index + 1)
         if not trials or trial.rank() < best.rank():
             winner, best = kernel, trial
         trials.append(trial)

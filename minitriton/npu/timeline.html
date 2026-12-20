@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MiniTriton · NPU profiler</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#152a42;--muted:#526881;--line:#d9e2eb;--accent:#006f67;--paper:#fff;--gutter:202px;
+  font:14px/1.5 system-ui,sans-serif;color:var(--ink);background:#f1f5f8;font-variant-numeric:tabular-nums}
+body{margin:0} main,header>div{width:min(1500px,95%);margin:auto}
+header{background:#10273f;color:white;padding:20px 0 25px}
+.brand{font:600 12px monospace;color:#77e1cc;letter-spacing:1.4px;text-transform:uppercase}
+h1{font-size:26px;margin:9px 0 4px;line-height:1.35} #meta{color:#cfdeeb;font-size:13px}
+h2{font-size:17px;margin:0} p{margin:6px 0 15px;color:var(--muted)}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0}
+article,.panel{background:var(--paper);border:1px solid var(--line);border-radius:10px}
+article{padding:15px 18px}article strong{display:block;font-size:24px;line-height:1.6;letter-spacing:-.4px}
+small,article,footer{color:var(--muted);font-size:12px}strong{color:var(--ink)}
+nav,.tools,.legend{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+nav{margin-bottom:10px;gap:4px}button,select{cursor:pointer;font:inherit;font-size:13px;
+ border:1px solid var(--line);border-radius:6px;padding:6px 12px;background:white;color:var(--ink)}
+button:hover,select:hover{border-color:var(--accent)}
+button:focus-visible,select:focus-visible{outline:3px solid #e69226;outline-offset:1px}
+button:disabled{opacity:.45;cursor:default}nav button{border:0;background:transparent;font-weight:600;padding:8px 16px}
+nav button[aria-pressed=true]{background:var(--ink);color:white}
+.panel{overflow:hidden;padding:16px 18px}.panel[hidden],button[hidden]{display:none}
+#trace{padding:0}.tools{padding:14px 16px 0}.tools h2{margin-right:auto}
+.legend{padding:12px 16px;gap:15px;font-size:12px;color:var(--muted)}.dot{border-radius:2px;width:10px;height:10px;display:inline-block;margin-right:5px}
+#zoom{text-align:center;min-width:32px;font:13px monospace}
+#scroll{max-height:55vh;overflow:auto;border-block:1px solid var(--line);isolation:isolate}
+#chart{min-width:680px}.row{display:grid;grid-template-columns:var(--gutter) 1fr;min-height:32px}
+.row+.row{border-top:1px solid #ebeff4}.row.group{border-top:1px solid #bacbda}
+.lane,.axis{display:flex;align-items:center;gap:7px;position:sticky;left:0;padding:0 12px;background:#f8fafc;
+ border-right:1px solid var(--line);font:12px monospace;white-space:nowrap;z-index:2}
+.lane span{color:var(--muted);font-size:11px;width:31px}.lane b{font-weight:600}.lane em{margin-left:auto;font-style:normal;color:#546a81}
+.row:first-child{position:sticky;top:0;background:white;z-index:3;border-bottom:1px solid var(--line)}
+.scale,.track{position:relative}.scale span{position:absolute;top:8px;font:11px monospace;color:var(--muted);transform:translateX(-50%)}
+.track{background:linear-gradient(90deg,#e6edf3 1px,transparent 1px);background-size:10% 100%}
+.bar{position:absolute;top:5px;bottom:5px;padding:0;min-width:1px;border-radius:3px;overflow:hidden;
+ border:0;border-right:1px solid #ffffff8c;color:white;text-align:center;font:11px/1.3 monospace;white-space:nowrap}
+.bar:hover,.bar:focus,.bar.selected{outline:2px solid var(--ink);z-index:1;outline-offset:1px}
+.bar.dim{opacity:.2}#info{padding:14px 16px;min-height:85px;background:#f8fafc;font-size:13px;color:var(--muted)}
+#info strong{font:600 14px monospace}#info div{display:flex;flex-wrap:wrap;gap:6px 20px;margin-top:7px}
+.wrap{overflow:auto}table{border-collapse:collapse;width:100%;font-size:13px;white-space:nowrap}
+th,td{padding:9px 12px;text-align:right;border-bottom:1px solid #e5ebf1}
+th{font-weight:600;background:#f5f8fb}td:first-child,th:first-child{text-align:left}
+tr.winner{background:#e1f6f1;color:#005f59;font-weight:650}tr:hover{background:#f3f7fb}
+.wrap+h2{margin-top:22px}footer{padding:15px 0 30px}
+#metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:10px;margin:14px 0 22px}
+#metrics>div{padding:12px 14px;border-radius:6px;background:#f4f7fa}
+#metrics strong{display:block;margin-bottom:6px;font-size:13px;color:var(--accent)}
+#metrics p{margin:3px 0 0;display:flex;justify-content:space-between;gap:12px;font-size:13px}
+#metrics b{font-weight:600;color:var(--ink)}
+@media(max-width:760px){:root{--gutter:155px}.cards{grid-template-columns:repeat(2,1fr);gap:8px;margin:12px 0}
+ article{padding:10px}article strong{font-size:20px}.tools h2{width:100%}.lane,.axis{padding:0 6px;gap:3px;font-size:11px}
+ .lane span{width:25px}.lane em{font-size:10px}.legend{gap:9px}.panel{padding:12px}h1{font-size:21px}button,select{padding:6px 9px}
+ .tools{gap:4px;padding:12px 10px 0}.tools button,.tools select{padding:6px}#zoom{min-width:22px}}
+</style>
+<header><div>
+  <div class="brand">MiniTriton &nbsp; / &nbsp; NPU profiler</div>
+  <h1 id="heading"></h1><div id="meta"></div>
+</div></header>
+<main>
+<div class="cards" id="cards"></div>
+<nav aria-label="성능 분석">
+  <button aria-pressed="true" data-panel="trace">타임라인</button>
+  <button aria-pressed="false" data-panel="counters">성능 카운터</button>
+  <button aria-pressed="false" data-panel="tuning" hidden>자동 튜닝</button>
+</nav>
+<section class="panel" id="trace">
+  <div class="tools">
+    <h2>자원별 실행 구간</h2>
+    <select aria-label="코어 선택" id="core"></select>
+    <select aria-label="타일 또는 블록 선택" id="work"></select>
+    <button id="less" aria-label="축소">−</button><span id="zoom"></span>
+    <button id="more" aria-label="확대">+</button><button id="reset">초기화</button>
+  </div>
+  <div class="legend" id="legend"></div>
+  <div id="scroll"><div id="chart"></div></div>
+  <div id="info" aria-live="polite"></div>
+</section>
+<section class="panel" id="counters" hidden>
+  <h2>대기 시간과 메모리 사용</h2>
+  <p id="hardware"></p>
+  <p>지연과 대기는 요청별로 합산합니다. 여러 코어의 대기 구간이 겹치므로 합계가 전체 실행 시간을 넘을 수 있습니다.</p>
+  <div id="metrics"></div>
+  <h2>코어별 실행 시간</h2>
+  <p>전체 실행 구간을 기준으로 계산합니다. 대기 명령은 활성 시간에서 제외하고, 동시에 동작한 채널의 시간은 한 번만 셉니다.</p>
+  <div id="cores" class="wrap"></div>
+  <h2>자원별 점유와 대기</h2>
+  <p>모든 시간은 가상 사이클입니다. 대기열 시간은 시작 시각에서 발행 시각을 뺀 합계입니다. 뱅크 지연은 점유 시간에 포함됩니다.</p>
+  <div id="resources" class="wrap"></div>
+</section>
+<section class="panel" id="tuning" hidden>
+  <h2>후보별 비용 예측과 실행 결과</h2>
+  <p id="summary"></p><div id="trials" class="wrap"></div>
+  <p>실행한 후보만 표시합니다. 오차는 (예측 − 실행) ÷ 실행입니다. 입력과 출력은 각각 DMA 프리페치와 누산기의 슬롯 수입니다.</p>
+</section>
+<footer>MiniTriton 가상 NPU · FP32 시뮬레이션 · 시간 단위는 사이클이며 실제 장치에서 측정한 지연 시간과 다를 수 있습니다.</footer>
+</main>
+<script type="application/json" id="data">__NPU_DATA__</script>
+<script>
+"use strict";
+const d=JSON.parse(document.getElementById("data").textContent), p=d.profile, total=p.total_cycles;
+const el=id=>document.getElementById(id), fmt=x=>x.toLocaleString("en-US"), pct=x=>(100*x).toFixed(1)+"%";
+function add(parent,tag,text,cls){
+  const n=document.createElement(tag);
+  if(text!==undefined)n.textContent=text;
+  if(cls)n.className=cls;
+  parent.append(n);
+  return n;
+}
+const colors={MXU:"#007c74",VPU:"#7756ae",DMA_LD:"#2966b2",DMA_ST:"#b15915",
+  HBM:"#254762",LINK:"#207c97",INTERCONNECT:"#207c97",SHARED_DMA:"#257885",CTRL:"#8292a4"};
+const kind=unit=>unit.split(".")[0], color=unit=>colors[kind(unit)]||"#546a81";
+const label=core=>core===null?"공유":"C"+core;
+const key=e=>label(e.core)+"/"+e.resource;
+const tag=e=>d.matrix?e.tile?.join(", "):String(e.block);
+const events=new Map();
+for(const e of d.events){
+  if(!events.has(key(e)))events.set(key(e),[]);
+  events.get(key(e)).push(e);
+}
+const order=Object.keys(colors);
+const lanes=p.resources.slice().sort((a,b)=>((a.core??-1)-(b.core??-1))||
+  (order.indexOf(kind(a.resource))-order.indexOf(kind(b.resource)))||a.resource.localeCompare(b.resource));
+el("heading").textContent=d.matrix?"행렬곱"+(d.shape?" · "+d.shape.join(" × "):""):"벡터 연산 · "+d.blocks+" 블록";
+el("meta").textContent=d.matrix?[
+  d.tile&&"타일 "+d.tile.join(" × "),p.cores.length+"코어","Split-K "+d.split,
+  "입력 "+d.stages+"슬롯","출력 "+d.outputs+"슬롯",d.xor?"XOR":"선형",d.mapping,
+  "VMEM 상주 "+(d.reuse==="none"?"없음":d.reuse.toUpperCase()),"입력 경로 "+d.policy
+].filter(Boolean).join("    /    "):"VLIW · FP32 · DMA / VPU";
+function card(title,value,note){
+  const a=add(el("cards"),"article");
+  add(a,"div",title);add(a,"strong",value);add(a,"small",note);
+}
+card("총 실행 시간",fmt(total)+" cycles",fmt(d.events.length)+"개 이벤트");
+card("HBM 전송량",fmt(p.hbm_bytes_read+p.hbm_bytes_written)+" B","읽기 "+fmt(p.hbm_bytes_read)+" · 쓰기 "+fmt(p.hbm_bytes_written));
+card("코어당 VMEM",pct(d.vmem/d.capacity),fmt(d.vmem)+" / "+fmt(d.capacity)+" B");
+if(d.matrix)card("MXU 연산 가동률",pct(d.mxu),"전체 코어 · 뱅크 지연 제외");
+else card("VLIW 실행 속도",d.speedup.toFixed(2)+"×","동일 명령의 순차 실행 대비");
+for(const b of document.querySelectorAll("nav button")){
+  if(b.dataset.panel==="tuning")b.hidden=!d.tuning;
+  b.onclick=()=>{
+    for(const x of document.querySelectorAll("nav button")){
+      x.setAttribute("aria-pressed",String(b===x));el(x.dataset.panel).hidden=b!==x;
+    }
+  };
+}
+const hw=[];
+if(d.dmaChannels)hw.push("입력 DMA "+d.dmaChannels+"채널","큐 깊이 "+(d.queueDepth||"무제한"));
+if(d.sram)hw.push("SRAM "+d.sram.banks+"뱅크","뱅크당 읽기 "+d.sram.read_ports+" / 쓰기 "+d.sram.write_ports+"포트");
+if(d.fabric)hw.push("메시 "+d.fabric.mesh_cols+"열","메모리 노드 C"+d.fabric.memory_node,
+  "HBM "+fmt(d.fabric.hbm_bytes_per_cycle)+" B/사이클","링크 "+fmt(d.fabric.link_bytes_per_cycle)+" B/사이클",
+  "물리 코어 순서 "+d.order.join(" → "));
+el("hardware").textContent=hw.join(" · ");
+function metrics(title,rows){
+  const panel=add(el("metrics"),"div");
+  add(panel,"strong",title);
+  for(const [k,v] of rows){
+    const row=add(panel,"p");
+    add(row,"span",k);add(row,"b",typeof v==="number"?fmt(v):v);
+  }
+}
+metrics("VMEM과 입력 큐 (사이클)",[
+  ["뱅크 읽기 지연",p.bank_read_stall_cycles],["뱅크 쓰기 지연",p.bank_write_stall_cycles],
+  ["DMA 큐 포화",p.dma_queue_stall_cycles]]);
+if(d.matrix){
+  metrics("전송 대기 (사이클)",[["입력 DMA 완료",d.dmaWait],["출력 슬롯 반환",d.outputWait],
+    ["HBM 포트",d.hbmWait],["NoC 링크",d.linkWait]]);
+  metrics("전송과 재사용",[["A / B 로드 횟수",fmt(d.aLoads)+" / "+fmt(d.bLoads)],
+    ["VMEM 재사용 (B)",d.reused],["공유 SRAM 읽기 (B)",d.shared],["NoC (B·홉)",d.noc]]);
+  metrics("선택한 스케줄",[["유효 MAC 비율",pct(d.useful)],["뱅크 패딩 (B)",d.padding],
+    ["예측 사이클",d.estimated??"—"],["실행 사이클",total]]);
+}else{
+  metrics("입력과 연산",[["입력 재전송 (B)",d.reread],["벡터 명령 수",d.vpuOps]]);
+  metrics("스필",[["쓰기 (B)",d.spillWritten],["다시 읽기 (B)",d.spillRead],["점유 사이클",d.spill]]);
+}
+function table(id,names,rows,highlight=false){
+  const t=add(el(id),"table"),heading=add(t,"tr");
+  for(const name of names)add(heading,"th",name);
+  rows.forEach((row,i)=>{
+    const tr=add(t,"tr",undefined,highlight&&i===0?"winner":"");
+    for(const v of row)add(tr,"td",typeof v==="number"?fmt(v):v);
+  });
+}
+table("cores",["코어","활성","유휴","DMA ∩ 연산","MXU ∩ VPU","MXU ∩ VPU ∩ 저장"],
+  p.cores.map(c=>[label(c.core),c.active_cycles,c.idle_cycles,c.dma_compute_overlap_cycles,c.mxu_vpu_overlap_cycles,c.mxu_vpu_store_overlap_cycles]));
+table("resources",["자원","이벤트","점유율","점유","유휴","대기열","뱅크 지연","전송량 (B)"],
+  lanes.map(r=>[key(r),r.operations,pct(r.busy_cycles/total),r.busy_cycles,r.idle_cycles,r.queue_cycles,r.bank_stall_cycles,r.transferred_bytes]));
+if(d.tuning){
+  const a=d.tuning;
+  el("summary").textContent="전체 "+fmt(a.candidate_count)+"개 중 "+fmt(a.evaluated_count)+"개 실행 · 정적 1위 대비 "+
+    fmt(a.baseline_cycles)+" → "+fmt(a.winner_cycles)+"사이클 · 평균 절대 백분율 오차 "+a.mean_absolute_error_pct.toFixed(2)+"%";
+  table("trials",["실행 순위","예측 순위","예측","실행","오차","타일","입력","출력","Split-K","배치","상주","메모리","XOR","VMEM (B)"],
+    d.trials.map((t,i)=>[i+1,t.rank,t.estimated,t.measured,t.error.toFixed(1)+"%",t.tile.join("×"),t.stages,t.outputs,
+      t.split,t.mapping,t.reuse,t.policy,t.swizzle?"Y":"N",t.vmem]),true);
+}
+const core=el("core"), work=el("work"), chart=el("chart"), info=el("info"), scroll=el("scroll");
+function option(parent,text,value){add(parent,"option",text).value=value}
+option(core,"모든 코어","all");
+if(lanes.some(r=>r.core===null))option(core,"공유 자원","shared");
+for(const c of p.cores)option(core,"코어 "+c.core,String(c.core));
+option(work,d.matrix?"전체 타일":"전체 블록","all");
+const seen=new Set();
+for(const e of d.events){
+  const t=tag(e);
+  if(t!==undefined&&!seen.has(t)){
+    seen.add(t);
+    option(work,d.matrix?"타일 ("+t+")":"블록 "+t,t);
+  }
+}
+for(const name of order.filter(n=>lanes.some(r=>kind(r.resource)===n))){
+  const item=add(el("legend"),"span");
+  add(item,"i",undefined,"dot").style.background=color(name);
+  add(item,"span",name==="CTRL"?"대기":name);
+}
+let zoom=1,selected=null;
+function detail(e){
+  info.replaceChildren();
+  if(!e){
+    add(info,"strong","실행 구간을 선택하세요");
+    add(info,"div","막대를 클릭하면 발행과 결과 준비 시각, 대기 및 전송량을 확인할 수 있습니다. 소요 시간이 0인 이벤트는 막대에서 생략합니다.");
+    return;
+  }
+  const context=[key(e),e.opcode,d.matrix?"타일 ("+tag(e)+")":"블록 "+e.block+" · 번들 "+e.bundle];
+  if(e.k_tile!==null)context.push("K "+e.k_tile);
+  if(e.slot!==null)context.push("입력 슬롯 "+e.slot);
+  if(e.output_slot!==null)context.push("출력 슬롯 "+e.output_slot);
+  if(e.peer!==null)context.push("연결 코어 "+e.peer);
+  add(info,"strong",context.join("  /  "));
+  const values=add(info,"div");
+  for(const [k,v] of [["발행",e.issue_cycle],["시작",e.start_cycle],["종료",e.end_cycle],["결과 준비",e.ready_cycle],
+    ["점유",e.end_cycle-e.start_cycle],["대기열",e.start_cycle-e.issue_cycle],["뱅크 지연",e.bank_stall_cycles],
+    ["전송 B",e.nbytes],["공유 SRAM 읽기 B",e.shared_bytes],["VMEM 재사용 B",e.reused_bytes]]){
+    const part=add(values,"span",k+" ");add(part,"b",fmt(v));
+  }
+}
+function render(){
+  chart.replaceChildren();chart.style.width=zoom*100+"%";
+  el("zoom").textContent=zoom+"×";
+  el("less").disabled=zoom===1;el("more").disabled=zoom===32;
+  const top=add(chart,"div",undefined,"row");
+  add(top,"div","자원  /  점유율","axis");
+  const scale=add(top,"div",undefined,"scale");
+  const ticks=Math.min(10*zoom,total);
+  for(let i=0;i<ticks;i++){
+    const tick=add(scale,"span",fmt(Math.round(total*i/ticks)));
+    tick.style.left=i*100/ticks+"%";
+    if(!i)tick.style.transform="translateX(6px)";
+  }
+  let prev;
+  for(const lane of lanes){
+    if(core.value==="shared"&&lane.core!==null)continue;
+    if(core.value!=="all"&&core.value!=="shared"&&lane.core!==null&&String(lane.core)!==core.value)continue;
+    const row=add(chart,"div",undefined,prev===lane.core?"row":"row group");
+    prev=lane.core;
+    const title=add(row,"div",undefined,"lane");
+    add(title,"span",label(lane.core));add(title,"b",lane.resource);add(title,"em",pct(lane.busy_cycles/total));
+    const track=add(row,"div",undefined,"track");
+    track.style.backgroundSize=100/ticks+"% 100%";
+    for(const e of events.get(key(lane))){
+      const length=e.end_cycle-e.start_cycle;
+      if(!length)continue;
+      const dim=(work.value!=="all"&&tag(e)!==work.value)||
+        (lane.core===null&&core.value!=="all"&&core.value!=="shared"&&e.peer!==null&&String(e.peer)!==core.value);
+      const bar=add(track,"button",length/total*zoom>.068?tag(e):"",dim?"bar dim":"bar");
+      bar.style.left=100*e.start_cycle/total+"%";
+      bar.style.width=100*length/total+"%";
+      bar.style.background=color(e.resource);
+      bar.title=key(e)+"  "+e.opcode+"  ["+e.start_cycle+", "+e.end_cycle+")  ·  "+length+" cycles";
+      bar.setAttribute("aria-label",bar.title);
+      bar.onclick=()=>{
+        const old=chart.querySelector(".selected");
+        if(old)old.classList.remove("selected");
+        selected=selected===e?null:e;
+        if(selected)bar.classList.add("selected");
+        detail(selected);
+      };
+      if(e===selected)bar.classList.add("selected");
+    }
+  }
+  detail(selected);
+}
+function resize(factor){
+  const anchor=(scroll.scrollLeft+scroll.clientWidth/2)/chart.offsetWidth;
+  zoom*=factor;render();
+  scroll.scrollLeft=anchor*chart.offsetWidth-scroll.clientWidth/2;
+}
+el("more").onclick=()=>resize(2);
+el("less").onclick=()=>resize(.5);
+core.onchange=work.onchange=()=>{selected=null;render()};
+el("reset").onclick=()=>{zoom=1;selected=null;work.value=core.value="all";render();scroll.scrollTo(0,0)};
+render();
+</script>
+</html>

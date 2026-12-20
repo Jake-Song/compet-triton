@@ -6,6 +6,7 @@ from minitriton.npu.events import NPUEvent, NPUResourceStats
 from minitriton.npu.fabric import NPUFabricConfig
 from minitriton.npu.ir import BufferLifetime, NPUModule, NPUOp, NPUTargetConfig, VectorMemoryPlan, VLIWBundle, VMEMSlot
 from minitriton.npu.passes import run_npu_pipeline, verify_vliw_hazards
+from minitriton.npu.profile import NPUProfile, profile_npu, write_npu_timeline
 from minitriton.npu.simulator import NPURuntime, NPUSimStats
 from minitriton.npu.sram import NPUSRAMConfig
 
@@ -17,6 +18,7 @@ __all__ = [
     "NPUModule",
     "NPUOp",
     "NPUProgramArtifact",
+    "NPUProfile",
     "NPUResourceStats",
     "NPURuntime",
     "NPUSRAMConfig",
@@ -28,6 +30,8 @@ __all__ = [
     "compile_npu_kernel",
     "compile_npu_ttir_module",
     "emit_npu_assembly_and_binary",
+    "profile_npu",
     "run_npu_pipeline",
     "verify_vliw_hazards",
+    "write_npu_timeline",
 ]
