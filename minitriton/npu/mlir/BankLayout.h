@@ -31,7 +31,7 @@ struct BankCost {
 
 // All offsets are FP32 words. The physical stride survives shrinking the tail.
 inline BankCost matrixBanks(const BankLayout &hw, bool swizzle, int64_t a, int64_t b,
-                            int64_t m, int64_t n, int64_t k, int64_t bk, int64_t bn) {
+                            int64_t m, int64_t n, int64_t k, int64_t bk, int64_t bn, int64_t hit) {
   BankGroup read, write;
   auto operand = [&](int64_t base, int64_t rows, int64_t cols, int64_t stride) {
     for (int64_t r = 0; r < std::min(rows, hw.lanes); ++r) {
@@ -41,8 +41,8 @@ inline BankCost matrixBanks(const BankLayout &hw, bool swizzle, int64_t a, int64
     for (int64_t i = 0; i < std::min(cols, hw.lanes); ++i)
       write.add(base + i, hw.banks);
   };
-  operand(a, m, k, bk);
-  operand(b, k, n, bn);
+  operand(a, m, hit == 1 ? 0 : k, bk);
+  operand(b, k, hit == 2 ? 0 : n, bn);
   return {read.stalls(hw.reads), write.stalls(hw.writes)};
 }
 } // namespace npu

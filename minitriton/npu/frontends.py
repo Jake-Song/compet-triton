@@ -110,9 +110,9 @@ def _compile(frontend, source, inputs, tile, num_stages, swizzle, hw, policy):
 
 def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=None, cost_model=False,
                   autotune=False, split_k=None, tail_policy="pad", load_balance=True, memory_policy=None,
-                  bank_aware=True) -> NPUProgram:
+                  bank_aware=True, input_reuse="none") -> NPUProgram:
     """Export a module or import an ExportedProgram for static FP32 inference."""
-    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy, bank_aware)
+    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy, bank_aware, input_reuse)
     return _compile("torch", model, inputs, tile, num_stages, swizzle, hw, policy)
 
 
@@ -129,7 +129,7 @@ def npu_backend(graph_module, example_inputs):
 
 def compile_triton(kernel, *inputs, tile=None, num_stages=None, swizzle=None, hw=None, cost_model=False,
                    autotune=False, split_k=None, tail_policy="pad", load_balance=True, memory_policy=None,
-                  bank_aware=True) -> NPUProgram:
+                  bank_aware=True, input_reuse="none") -> NPUProgram:
     """Import a masked vector kernel or a block-pointer GEMM from @triton.jit."""
-    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy, bank_aware)
+    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy, bank_aware, input_reuse)
     return _compile("triton", kernel, inputs, tile, num_stages, swizzle, hw, policy)

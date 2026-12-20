@@ -8,6 +8,7 @@ idle cycles. Functional execution stays in the matrix and vector interpreters.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from heapq import heappop, heappush
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +30,7 @@ class NPUEvent:
     nbytes: int = 0
     shared_bytes: int = 0
     bank_stall_cycles: int = 0
+    reused_bytes: int = 0
 
     @property
     def duration(self) -> int:
@@ -46,11 +48,17 @@ class NPUResourceStats:
 class EventEngine:
     """One FIFO per (core, resource), with explicit waits and group barriers."""
 
-    def __init__(self, num_cores: int = 1, *, trace: bool = False):
+    def __init__(self, num_cores: int = 1, *, trace: bool = False,
+                 dma_channels: int = 1, dma_queue_depth: int = 0):
         if type(num_cores) is not int or num_cores < 1:
             raise ValueError("num_cores must be a positive integer")
         if type(trace) is not bool:
             raise ValueError("trace must be boolean")
+        validate_dma(dma_channels, dma_queue_depth)
+        self._channels = tuple("DMA_LD" if i == 0 else f"DMA_LD.{i}" for i in range(dma_channels))
+        self._depth = dma_queue_depth
+        self._pending = [[] for _ in range(num_cores)]
+        self.queue_stalls = 0
         self._cursor = [0] * num_cores  # Earliest issue time on each core.
         self._done = [0] * num_cores    # Includes outstanding asynchronous work.
         self._free: dict[tuple[int | None, str], int] = {}
@@ -66,7 +74,7 @@ class EventEngine:
         asynchronous: bool = False, min_latency: int = 0,
         tile: tuple[int, int] | None = None, k_tile: int | None = None, slot: int | None = None,
         block: int | None = None, bundle: int | None = None, nbytes: int = 0, shared_bytes: int = 0,
-        bank_stall_cycles: int = 0,
+        bank_stall_cycles: int = 0, reused_bytes: int = 0,
     ) -> int:
         """Reserve a unit and return the cycle when the result becomes usable.
 
@@ -101,8 +109,29 @@ class EventEngine:
                 core, resource, opcode, issue, start, end, ready,
                 tile=tile, k_tile=k_tile, slot=slot, block=block, bundle=bundle,
                 nbytes=nbytes, shared_bytes=shared_bytes,
-                bank_stall_cycles=bank_stall_cycles,
+                bank_stall_cycles=bank_stall_cycles, reused_bytes=reused_bytes,
             ))
+        return ready
+
+    def load(self, core: int, opcode: str, cycles: int, **details) -> int:
+        """Enqueue a read on the first available channel. A ticket occupies
+        a queue entry until the data arrives, even if the bus is free earlier.
+        """
+        self._check_core(core)
+        pending = self._pending[core]
+        if self._depth:
+            while pending and pending[0] <= self._cursor[core]:
+                heappop(pending)
+            if len(pending) == self._depth:
+                stall = heappop(pending) - self._cursor[core]
+                self.queue_stalls += stall
+                self.issue(core, "CTRL", "npu.dma_queue_wait", stall,
+                           tile=details.get("tile"), k_tile=details.get("k_tile"),
+                           block=details.get("block"), bundle=details.get("bundle"))
+        channel = min(self._channels, key=lambda name: self._free.get((core, name), 0))
+        ready = self.issue(core, channel, opcode, cycles, asynchronous=True, **details)
+        if self._depth:
+            heappush(pending, ready)
         return ready
 
     def wait(self, core: int, ready: int, *, tile: tuple[int, int] | None = None,
@@ -142,3 +171,10 @@ class EventEngine:
         if self._events is None:
             return ()
         return tuple(sorted(self._events, key=lambda event: event.start_cycle))
+
+
+def validate_dma(channels, depth):
+    if type(channels) is not int or not 1 <= channels <= 256:
+        raise ValueError("dma_channels must be an integer in [1, 256]")
+    if type(depth) is not int or not 0 <= depth <= 2**31 - 1:
+        raise ValueError("dma_queue_depth must be a nonnegative 32-bit integer")

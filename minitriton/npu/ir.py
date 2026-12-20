@@ -27,6 +27,8 @@ class NPUTargetConfig:
     sram: NPUSRAMConfig | None = None
     bank_conflict_penalty: int = 1
     bank_aware: bool = True
+    dma_channels: int = 1
+    dma_queue_depth: int = 0
 
 
 @dataclass(frozen=True)

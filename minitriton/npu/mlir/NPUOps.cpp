@@ -89,11 +89,15 @@ LogicalResult Load2DOp::verify() {
   if (!ring(getARing()) || !ring(getBRing()))
     return emitOpError("expected two static VMEM rings");
   auto a = shape(getARing()), b = shape(getBRing());
-  if (a[0] != b[0] || a[2] != b[1] || getSlot() != getKTile() % a[0])
-    return emitOpError("ring dimensions or slot mismatch");
   if (!validShape(getA()) || !validShape(getB()) || shape(getA())[1] != shape(getB())[0] ||
       getKTile() > (shape(getA())[1] - 1) / a[2])
     return emitOpError("invalid K tile");
+  auto module = (*this)->getParentOfType<ModuleOp>();
+  int64_t stages = number(module, "npu.stages", a[0]), keep = number(module, "npu.retain");
+  int64_t full = std::max(stages, ceilRatio(shape(getA())[1], a[2]));
+  if (stages < 1 || keep < 0 || keep > 2 || a[0] != (keep == 1 ? full : stages) ||
+      b[0] != (keep == 2 ? full : stages) || a[2] != b[1] || getSlot() != getKTile() % stages)
+    return emitOpError("ring dimensions or slot mismatch");
   return success();
 }
 
@@ -124,6 +128,16 @@ LogicalResult BiasOp::verify() {
   if (!validShape(getBias()) || (shape(getBias()).size() != 1 && shape(getBias()).size() != 2) ||
       getAcc().getType() != getResult().getType())
     return emitOpError("expected a vector or matrix bias and matching accumulator");
+  auto module = (*this)->getParentOfType<ModuleOp>();
+  if (number(module, "npu.retain")) {
+    SmallVector<AllocOp> allocs((*this)->getBlock()->getOps<AllocOp>());
+    int64_t offset = number(module, "npu.bias_offset", -1);
+    int64_t bytes = 4 * shape(getAcc())[1] * (shape(getBias()).size() == 2 ? shape(getAcc())[0] : 1);
+    if (allocs.size() != 3 || offset < 0 || offset % 4 ||
+        offset < allocs[1].getOffset() + 4 * allocs[1].getBuffer().getType().getNumElements() ||
+        allocs[2].getOffset() < bytes || offset > allocs[2].getOffset() - bytes)
+      return emitOpError("bias overlaps retained VMEM or accumulator");
+  }
   return success();
 }
 

@@ -9,6 +9,7 @@ from minitriton.npu.mlir import compile_module
 
 # Bits 0 and 1 of the native promotion mask select A and B respectively.
 PLACEMENTS = ("direct", "shared_a", "shared_b", "shared")
+RETENTION = ("none", "a", "b")
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,9 @@ class MatMulCost:
     hbm_bytes_read: int = 0
     bank_padding_bytes: int = 0
     bank_write_stall_cycles: int = 0
+    input_reuse: str = "none"
+    vmem_reused_bytes: int = 0
+    dma_queue_stall_cycles: int = 0
 
     @property
     def total_cycles(self) -> int:
@@ -40,7 +44,7 @@ class MatMulCost:
             return self.makespan
         return (self.mxu_compute_cycles + self.bank_conflict_stall_cycles +
                 self.dma_wait_stall_cycles + self.epilogue_cycles + self.store_cycles +
-                self.reduction_cycles + self.shared_load_cycles)
+                self.reduction_cycles + self.shared_load_cycles + self.dma_queue_stall_cycles)
 
 
 @dataclass(frozen=True)
@@ -60,6 +64,8 @@ class MatrixGrid:
     balanced: bool
     shrink: bool
     memory_policy: str
+    input_reuse: str
+    bias_offset: int
 
     @property
     def promote_a(self):
@@ -99,6 +105,8 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
                    promotion=-1 if placement == "auto" else PLACEMENTS.index(placement),
                    mxu_dim=hw.mxu_dim, vpu_width=hw.vpu_width, num_cores=hw.num_cores,
                    dma_startup_cycles=hw.dma_startup_cycles, dma_bytes_per_cycle=hw.dma_bytes_per_cycle,
+                   dma_channels=hw.dma_channels, dma_queue_depth=hw.dma_queue_depth,
+                   retain=-1 if policy.input_reuse == "auto" else RETENTION.index(policy.input_reuse),
                    bank_conflict_penalty=hw.bank_conflict_penalty,
                    interconnect_startup_cycles=hw.interconnect_startup_cycles,
                    interconnect_bytes_per_cycle=hw.interconnect_bytes_per_cycle,
@@ -125,11 +133,13 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
         for entry in plan["costs"]:
             entry["tile"] = tuple(entry["tile"])
             entry["memory_policy"] = PLACEMENTS[entry.pop("promotion")]
+            entry["input_reuse"] = RETENTION[entry.pop("retain")]
         costs = tuple(MatMulCost(**c) for c in plan["costs"])
         swizzle = costs[0].swizzle
     ops = plan["ops"]
     a, b, c = (op for op in ops if op["op"] == "npu.vmem_alloc")
-    slots, bm, bk = a["shape"]
+    a_slots, bm, bk = a["shape"]
+    slots, b_slots = plan["stages"], b["shape"][0]
     bn = b["shape"][2]
     a_bytes, b_bytes = bm * bk * 4, bk * bn * 4
     sa = SwizzleEncoding(max_phase=a["phase"]) if swizzle else None
@@ -139,8 +149,8 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
     ir = MatMulIR(
         name, m, n, k, block_m=bm, block_n=bn, block_k=bk, tiled=True,
         num_stages=slots, pipelined=slots > 1, swizzle_a=sa, swizzle_b=sb,
-        smem_a_bytes=slots * a_bytes, smem_b_bytes=slots * b_bytes,
-        total_sram_bytes=slots * (a_bytes + b_bytes),
+        smem_a_bytes=a_slots * a_bytes, smem_b_bytes=b_slots * b_bytes,
+        total_sram_bytes=a_slots * a_bytes + b_slots * b_bytes,
         bank_conflicts_a_before=analyze_sram_bank_conflicts(bm, bk, **banks),
         bank_conflicts_b_before=analyze_sram_bank_conflicts(bk, bn, **banks),
         bank_conflicts_a_after=analyze_sram_bank_conflicts(bm, bk, swizzle=sa, **banks),
@@ -172,9 +182,10 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
         else:
             raise ValueError(f"Unknown NPU operation {command}")
         partitions[-1].append(MatrixStep(command, load["kTile"], load["slot"]))
-    a_offsets = [a["offset"] + i * a_bytes for i in range(slots)]
-    b_offsets = [b["offset"] + i * b_bytes for i in range(slots)]
+    a_offsets = [a["offset"] + i * a_bytes for i in range(a_slots)]
+    b_offsets = [b["offset"] + i * b_bytes for i in range(b_slots)]
     grid = MatrixGrid(tuple(plan["group"]), tuple(map(tuple, plan["grid"])),
-                      tuple(map(tuple, partitions)), plan["balanced"], plan["shrink"], PLACEMENTS[plan["promotion"]])
+                      tuple(map(tuple, partitions)), plan["balanced"], plan["shrink"], PLACEMENTS[plan["promotion"]],
+                      RETENTION[plan["retain"]], plan["bias_offset"])
     return (ir, trace, grid, a_offsets, b_offsets, c["offset"], plan["bytes"],
             type(epilogue)(bias, activation), costs)

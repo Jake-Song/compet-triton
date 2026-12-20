@@ -39,6 +39,7 @@ class NPUSimStats:
     input_reread_bytes: int = 0
     bank_read_stall_cycles: int = 0
     bank_write_stall_cycles: int = 0
+    dma_queue_stall_cycles: int = 0
     resource_stats: tuple[NPUResourceStats, ...] = ()
     timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
 
@@ -128,7 +129,8 @@ class NPURuntime:
                 raise MemoryError(f"VMEM out-of-bounds access: [{offset}, {end}) > {vmem_cap}")
             return np.frombuffer(vmem, dtype=np.float32, count=n, offset=offset)
 
-        engine = EventEngine(trace=trace)
+        engine = EventEngine(trace=trace, dma_channels=target.get("dma_channels", 1),
+                             dma_queue_depth=target.get("dma_queue_depth", 0))
         dma_bytes_read = 0
         dma_bytes_written = 0
         vpu_vector_ops = 0
@@ -219,8 +221,8 @@ class NPURuntime:
                         opcode = "npu.reload" if "spill_offset" in ld else "npu.dma_load"
                         if ld.get("reread"):
                             opcode = "npu.reread"
-                        engine.issue(0, "DMA_LD", opcode, cycles, asynchronous=True,
-                                     block=pid, bundle=step, nbytes=nbytes, bank_stall_cycles=stalls)
+                        engine.load(0, opcode, cycles, block=pid, bundle=step,
+                                    nbytes=nbytes, bank_stall_cycles=stalls)
                         if "spill_offset" in ld:
                             spill_read += nbytes
                             spill_cycles += cycles
@@ -239,7 +241,8 @@ class NPURuntime:
         return NPUSimStats(
             blocks_executed=num_blocks,
             vliw_cycles=engine.core_cycles[0],
-            unpipelined_cycles=sum(unit.busy_cycles for unit in resources),
+            unpipelined_cycles=sum(unit.busy_cycles for unit in resources if unit.resource != "CTRL"),
+            dma_queue_stall_cycles=engine.queue_stalls,
             dma_bytes_read=dma_bytes_read,
             dma_bytes_written=dma_bytes_written,
             vpu_vector_ops=vpu_vector_ops,

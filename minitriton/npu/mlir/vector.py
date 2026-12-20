@@ -7,6 +7,7 @@ import struct
 from minitriton.npu.ir import BufferLifetime, NPUModule, NPUOp, VectorMemoryPlan, VLIWBundle, VMEMSlot
 from minitriton.npu.mlir import compile_module
 from minitriton.npu.sram import NPUSRAMConfig
+from minitriton.npu.events import validate_dma
 
 
 class VectorBuilder:
@@ -43,6 +44,7 @@ class VectorBuilder:
 
 def lower_vector_ir(body, target, block_size, name, params, length, reuse, origin, *, pattern=None):
     """Translate the final, verified SSA schedule into simulator operands."""
+    validate_dma(target.dma_channels, target.dma_queue_depth)
     dims = (block_size, target.tile_elems, target.vpu_width, target.dma_bytes_per_cycle, target.vmem_size_bytes)
     if any(type(d) is not int or d <= 0 for d in dims):
         raise ValueError("NPU vector dimensions, capacity and bandwidth must be positive integers")

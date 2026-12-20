@@ -123,11 +123,15 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
       number(module, "npu.promotion", number(module, "npu.shared_sram_bytes") ? 3 : 0),
       {number(module, "npu.banks"), number(module, "npu.read_ports", 1),
        number(module, "npu.write_ports", 1), number(module, "npu.bank_lanes", 16),
-       bool(number(module, "npu.bank_aware"))}};
+       bool(number(module, "npu.bank_aware"))},
+      number(module, "npu.dma_channels", 1), number(module, "npu.dma_queue_depth"),
+      number(module, "npu.retain")};
   int64_t swizzle = number(module, "npu.swizzle");
   if (!problem.layout.valid() || budget <= 0 || problem.mxu <= 0 || problem.vpu <= 0 || problem.bandwidth <= 0 ||
       problem.startup < 0 || problem.bankPenalty < 0 || swizzle < (search ? -1 : 0) || swizzle > 1 ||
       problem.promotion < -1 || problem.promotion > 3 ||
+      problem.channels < 1 || problem.channels > 256 || problem.depth < 0 ||
+      problem.retain < -1 || problem.retain > 2 ||
       problem.shared < 0 || problem.sharedBandwidth <= 0 || problem.linkStartup < 0 ||
       problem.linkBandwidth <= 0 || problem.cores <= 0 ||
       std::max({problem.m, problem.n, k, problem.mxu, problem.startup, problem.linkStartup,
@@ -172,16 +176,17 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
     }
     scoreTile(problem, bm, bn, bk, stages, swizzle, costs);
     if (costs.empty())
-      return mm.emitOpError("cycle range overflow");
+      return mm.emitOpError("VMEM or cycle range overflow for the selected schedule");
     std::sort(costs.begin(), costs.end(), [](const auto &a, const auto &b) {
       return a.rank() < b.rank();
     });
   }
   const auto &best = costs.front();
-  if (problem.cores > 1 || best.promotion) {
+  if (problem.cores > 1 || best.promotion || best.retain) {
     MatrixCost selected{bm, bn, bk, stages, bool(swizzle), best.bytes,
                         best.split, best.groupM, best.groupN, best.promotion};
     selected.padding = best.padding;
+    selected.retain = best.retain;
     scheduleGrid(problem, selected, best.balanced, &grid);
   }
   set(module, "npu.num_cores", problem.cores);
@@ -194,7 +199,10 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
   set(module, "npu.promotion", best.promotion);
   set(module, "npu.shared_bytes", best.sharedBytes);
   set(module, "npu.bank_padding", best.padding);
-  if (search || problem.promotion == -1)
+  set(module, "npu.retain", best.retain);
+  set(module, "npu.a_slots", ringSlots(problem, best, 1));
+  set(module, "npu.b_slots", ringSlots(problem, best, 2));
+  if (search || problem.promotion == -1 || problem.retain == -1)
     set(module, "npu.estimated_cycles", best.makespan);
   else
     costs.clear();
@@ -233,11 +241,13 @@ static LogicalResult allocateMatrix(ModuleOp module) {
     b.create<AllocOp>(mm.getLoc(), ty, cursor, phase);
     cursor += 4 * slots * rows * cols;
   };
-  alloc(stages, bm, bk, number(mm, "phase_a"));
+  alloc(number(module, "npu.a_slots"), bm, bk, number(mm, "phase_a"));
   cursor += number(module, "npu.bank_padding");
-  alloc(stages, bk, bn, number(mm, "phase_b"));
-  if (mm.getBias() && shape(mm.getBias()).size() == 2)
-    cursor = std::max(cursor, 4 * bm * bn);
+  alloc(number(module, "npu.b_slots"), bk, bn, number(mm, "phase_b"));
+  int64_t biasOffset = number(module, "npu.retain") ? cursor : 0;
+  set(module, "npu.bias_offset", biasOffset);
+  if (mm.getBias())
+    cursor = std::max(cursor, biasOffset + 4 * (shape(mm.getBias()).size() == 2 ? bm * bn : bn));
   alloc(1, bm, bn, 1);
   set(module, "npu.bytes", cursor);
   return success();
@@ -466,6 +476,9 @@ LogicalResult compile(ModuleOp m) {
     plan["balanced"] = bool(number(m, "npu.balanced"));
     plan["shrink"] = bool(number(m, "npu.shrink"));
     plan["promotion"] = number(m, "npu.promotion");
+    plan["retain"] = number(m, "npu.retain");
+    plan["stages"] = number(m, "npu.stages");
+    plan["bias_offset"] = number(m, "npu.bias_offset");
   }
   if (!costs.empty()) {
     Array ranking;
@@ -475,6 +488,7 @@ LogicalResult compile(ModuleOp m) {
                                {"vmem_bytes", c.bytes}, {"mxu_compute_cycles", c.mxu},
                                {"bank_conflict_stall_cycles", c.bank},
                                {"bank_padding_bytes", c.padding}, {"bank_write_stall_cycles", c.writeStalls},
+                               {"retain", c.retain}, {"vmem_reused_bytes", c.reused}, {"dma_queue_stall_cycles", c.queue},
                                {"dma_wait_stall_cycles", c.wait},
                                {"epilogue_cycles", c.epilogue}, {"store_cycles", c.store},
                                {"split_k", c.split}, {"reduction_cycles", c.reduction},

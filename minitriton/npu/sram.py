@@ -46,11 +46,12 @@ class NPUSRAMConfig:
 
         return (full * cost(lanes) if full else 0) + (cost(tail) if tail else 0)
 
-    def matrix(self, a, b, rows, cols, width, bk, bn, swizzle_a, swizzle_b):
+    def matrix(self, a, b, rows, cols, width, bk, bn, swizzle_a, swizzle_b, hit="none"):
         """Sample one joint column read and one joint ingress row per K step."""
         reads, writes = [], []
         for base, height, length, stride, layout in (
-            (a, rows, width, bk, swizzle_a), (b, width, cols, bn, swizzle_b)
+            (a, rows, 0 if hit == "a" else width, bk, swizzle_a),
+            (b, width, 0 if hit == "b" else cols, bn, swizzle_b)
         ):
             for r in range(min(height, self.lanes)):
                 col = layout.swizzle_col(r, 0) if layout else 0

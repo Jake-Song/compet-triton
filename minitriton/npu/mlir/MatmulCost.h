@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <numeric>
+#include <queue>
 #include <tuple>
 #include <vector>
 
@@ -18,6 +19,7 @@ struct MatrixProblem {
   bool shrink, balance;
   int64_t promotion; // -1: compare, 0: direct, bit 0: A, bit 1: B
   BankLayout layout;
+  int64_t channels, depth, retain; // -1: compare, 0: neither, 1: A, 2: B
 };
 
 struct MatrixCost {
@@ -29,9 +31,10 @@ struct MatrixCost {
   int64_t reduction = 0, staging = 0, makespan = 0;
   bool balanced = false;
   int64_t padding = 0, writeStalls = 0;
+  int64_t retain = 0, reused = 0, queue = 0;
 
   auto rank() const {
-    return std::make_tuple(makespan, bytes, split, stages, bm, bn, bk, swizzle, promotion);
+    return std::make_tuple(makespan, bytes, split, stages, bm, bn, bk, swizzle, promotion, retain);
   }
 };
 
@@ -102,13 +105,26 @@ inline bool chooseGroup(const MatrixProblem &p, MatrixCost &c) {
   return c.groupM > 0;
 }
 
+inline int64_t ringSlots(const MatrixProblem &p, const MatrixCost &c, int operand) {
+  return c.retain == operand ? std::max(c.stages, ceilRatio(p.k, c.bk)) : c.stages;
+}
+
+inline int64_t inputWords(const MatrixProblem &p, const MatrixCost &c) {
+  return (ringSlots(p, c, 1) * c.bm + ringSlots(p, c, 2) * c.bn) * c.bk;
+}
+
+inline int64_t storage(const MatrixCost &c, int64_t words, int64_t bias) {
+  // Retained inputs are live across the bias load.
+  return 4 * (c.bm * c.bn + (c.retain ? words + bias : std::max(words, bias)));
+}
+
 inline BankCost accessCost(const MatrixProblem &p, const MatrixCost &c, int64_t t,
-                           int64_t m, int64_t n, int64_t k) {
+                           int64_t m, int64_t n, int64_t k, int64_t hit = 0) {
   if (!p.layout.banks)
     return {bankWays(m, c.bk, c.swizzle) + bankWays(k, c.bn, c.swizzle) - 2, 0};
-  int64_t a = (t % c.stages) * c.bm * c.bk;
-  int64_t b = c.stages * c.bm * c.bk + c.padding / 4 + (t % c.stages) * c.bk * c.bn;
-  return matrixBanks(p.layout, c.swizzle, a, b, m, n, k, c.bk, c.bn);
+  int64_t a = (t % ringSlots(p, c, 1)) * c.bm * c.bk;
+  int64_t b = ringSlots(p, c, 1) * c.bm * c.bk + c.padding / 4 + (t % ringSlots(p, c, 2)) * c.bk * c.bn;
+  return matrixBanks(p.layout, c.swizzle, a, b, m, n, k, c.bk, c.bn, hit);
 }
 
 // One bank period covers every possible phase of B relative to A.
@@ -116,9 +132,9 @@ inline void placeRings(const MatrixProblem &p, MatrixCost &c, int64_t bias) {
   if (!p.layout.banks || !p.layout.optimize || !p.bankPenalty)
     return;
   int64_t best = INT64_MAX, selected = 0;
-  int64_t words = c.stages * (c.bm + c.bn) * c.bk;
+  int64_t words = inputWords(p, c);
   for (int64_t i = 0; i < p.layout.banks; ++i) {
-    int64_t bytes = 4 * (c.bm * c.bn + std::max(words + i, bias));
+    int64_t bytes = storage(c, words + i, bias);
     if (bytes > p.capacity)
       break;
     c.padding = 4 * i;
@@ -138,54 +154,99 @@ inline void placeRings(const MatrixProblem &p, MatrixCost &c, int64_t bias) {
   c.padding = selected;
 }
 
-struct TileWork {
-  std::vector<int64_t> partials;
-  int64_t writeStalls = 0;
-  int64_t mxu = 0, bank = 0, wait = 0, epilogue = 0, store = 0, reduce = 0, hbmRead = 0;
+struct PartitionWork {
+  int64_t cycles = 0, queue = 0, mxu = 0, bank = 0, writeStalls = 0, wait = 0;
+  int64_t hbmRead = 0, reused = 0;
 
-  int64_t duration() const {
-    return *std::max_element(partials.begin(), partials.end()) + reduce + epilogue + store;
+  void account(MatrixCost &c, int64_t copies = 1) const {
+    c.mxu += copies * mxu;
+    c.bank += copies * bank;
+    c.writeStalls += copies * writeStalls;
+    c.wait += copies * wait;
+    c.queue += copies * queue;
+    c.hbmRead += copies * hbmRead;
+    c.reused += copies * reused;
   }
 };
+
+struct TileWork {
+  std::vector<PartitionWork> cold, warm;
+  int64_t compute = 0, bias = 0, epilogue = 0, store = 0, reduce = 0;
+  int64_t duration() const { return compute + reduce + epilogue + store; }
+
+  void account(MatrixCost &c, int64_t copies = 1) const {
+    c.hbmRead += copies * bias;
+    c.epilogue += copies * epilogue;
+    c.store += copies * store;
+    c.reduction += copies * reduce;
+  }
+};
+
+// Resolve the ring of outstanding DMA tickets before consuming each K tile.
+// A port is reusable at the end of transfer, a queue entry at result arrival.
+inline PartitionWork partitionWork(const MatrixProblem &p, const MatrixCost &c, int64_t m,
+                                   int64_t n, int64_t begin, int64_t end, int64_t hit) {
+  PartitionWork w;
+  std::vector<int64_t> ready(std::min(c.stages, end - begin), 0), ports(p.channels, 0);
+  std::priority_queue<int64_t, std::vector<int64_t>, std::greater<int64_t>> pending;
+  int64_t next = begin;
+  for (int64_t t = begin; t < end; ++t) {
+    while (next < std::min(end, t + c.stages)) {
+      int64_t i = next++;
+      int64_t k = p.shrink ? std::min(c.bk, p.k - i * c.bk) : c.bk;
+      int64_t rows = hit == 1 ? 0 : m, cols = hit == 2 ? 0 : n;
+      int64_t shared = 4 * k * ((c.promotion & 1 ? rows : 0) + (c.promotion & 2 ? cols : 0));
+      int64_t direct = 4 * (rows + cols) * k - shared;
+      w.hbmRead += direct;
+      w.reused += 4 * (m + n - rows - cols) * k;
+      int64_t write = p.layout.banks ? accessCost(p, c, i, m, n, k, hit).write * p.bankPenalty : 0;
+      w.writeStalls += write;
+      int64_t transfer = ceilRatio(direct, p.bandwidth) + ceilRatio(shared, p.sharedBandwidth) + write;
+      if (p.depth) {
+        while (!pending.empty() && pending.top() <= w.cycles)
+          pending.pop();
+        if (pending.size() == p.depth) {
+          w.queue += pending.top() - w.cycles;
+          w.cycles = pending.top();
+          pending.pop();
+        }
+      }
+      auto &port = *std::min_element(ports.begin(), ports.end());
+      port = std::max(port, w.cycles) + transfer;
+      int64_t done = std::max(port, w.cycles + (direct ? p.startup : 0));
+      ready[(i - begin) % c.stages] = done;
+      if (p.depth)
+        pending.push(done);
+    }
+    int64_t k = p.shrink ? std::min(c.bk, p.k - t * c.bk) : c.bk;
+    int64_t mxu = ceilRatio(m * n * k, p.mxu * p.mxu);
+    int64_t bank = accessCost(p, c, t, m, n, k).read * p.bankPenalty;
+    int64_t wait = std::max<int64_t>(0, ready[(t - begin) % c.stages] - w.cycles);
+    w.wait += wait;
+    w.mxu += mxu;
+    w.bank += bank;
+    w.cycles += wait + mxu + bank;
+  }
+  return w;
+}
 
 // A grid has at most four distinct output shapes, including the corner.
 inline TileWork tileWork(const MatrixProblem &p, const MatrixCost &c, int64_t m, int64_t n) {
   TileWork w;
   int64_t count = ceilRatio(p.k, c.bk), acc = m * n;
-  int64_t bias = p.biasRank == 2 ? acc : (p.biasRank == 1 ? n : 0);
+  w.bias = 4 * (p.biasRank == 2 ? acc : (p.biasRank == 1 ? n : 0));
   int64_t vpu = ceilRatio(acc, p.vpu);
-  w.hbmRead = 4 * bias;
-  w.epilogue = bias ? p.startup + ceilRatio(4 * bias, p.bandwidth) + vpu : 0;
+  w.epilogue = w.bias ? p.startup + ceilRatio(w.bias, p.bandwidth) + vpu : 0;
   if (p.activation)
     w.epilogue += vpu;
   w.store = p.startup + ceilRatio(4 * acc, p.bandwidth);
   w.reduce = (c.split - 1) * (p.linkStartup + ceilRatio(4 * acc, p.linkBandwidth) + vpu);
   for (int64_t part = 0; part < c.split; ++part) {
     int64_t begin = splitStart(count, c.split, part), end = splitStart(count, c.split, part + 1);
-    std::vector<int64_t> release(std::min(end - begin, c.stages), 0);
-    int64_t core = 0, bus = 0;
-    for (int64_t t = begin; t < end; ++t) {
-      int64_t k = p.shrink ? std::min(c.bk, p.k - t * c.bk) : c.bk;
-      // One input DMA port serializes both legs of a mixed-source pair.
-      int64_t shared = 4 * k * ((c.promotion & 1 ? m : 0) + (c.promotion & 2 ? n : 0));
-      int64_t direct = 4 * (m + n) * k - shared;
-      w.hbmRead += direct;
-      int64_t transfer = ceilRatio(direct, p.bandwidth) + ceilRatio(shared, p.sharedBandwidth);
-      int64_t mxu = ceilRatio(acc * k, p.mxu * p.mxu);
-      auto access = accessCost(p, c, t, m, n, k);
-      int64_t bank = access.read * p.bankPenalty;
-      transfer += access.write * p.bankPenalty;
-      w.writeStalls += access.write * p.bankPenalty;
-      // DMA can issue when the previous occupant of this slot retires.
-      int64_t &issue = release[(t - begin) % c.stages];
-      bus = std::max(bus, issue) + transfer;
-      int64_t ready = std::max({core, issue + (direct ? p.startup : 0), bus});
-      w.wait += ready - core;
-      w.mxu += mxu;
-      w.bank += bank;
-      issue = core = ready + mxu + bank;
-    }
-    w.partials.push_back(core);
+    w.cold.push_back(partitionWork(p, c, m, n, begin, end, 0));
+    w.compute = std::max(w.compute, w.cold.back().cycles);
+    if (c.retain)
+      w.warm.push_back(partitionWork(p, c, m, n, begin, end, c.retain));
   }
   return w;
 }
@@ -198,27 +259,22 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
   int64_t rows = ceilRatio(p.m, c.bm), cols = ceilRatio(p.n, c.bn);
   bool tailM = p.shrink && p.m % c.bm, tailN = p.shrink && p.n % c.bn;
   TileWork work[2][2];
-  int64_t serial = 0;
+  bool simple = p.cores == 1 && !c.promotion && !c.retain;
   for (int i = 0; i <= tailM; ++i)
     for (int j = 0; j <= tailN; ++j) {
       auto &w = work[i][j];
       w = tileWork(p, c, i ? p.m % c.bm : c.bm, j ? p.n % c.bn : c.bn);
       int64_t copies = (i ? 1 : rows - tailM) * (j ? 1 : cols - tailN);
-      c.hbmRead += copies * w.hbmRead;
-      c.mxu += copies * w.mxu;
-      c.bank += copies * w.bank;
-      c.writeStalls += copies * w.writeStalls;
-      c.wait += copies * w.wait;
-      c.reduction += copies * w.reduce;
-      c.epilogue += copies * w.epilogue;
-      c.store += copies * w.store;
-      serial += copies * w.duration();
+      if (simple) {
+        w.account(c, copies);
+        w.cold.front().account(c, copies);
+        c.makespan += copies * w.duration();
+      }
     }
-  if (p.cores == 1 && !c.promotion) {
-    c.makespan = serial;
+  if (simple)
     return;
-  }
 
+  std::vector<int64_t> resident(c.retain ? p.cores * c.split : 0, -1);
   std::vector<int64_t> clocks(p.cores, 0), ids(p.cores);
   std::iota(ids.begin(), ids.end(), 0);
   int64_t next = 0;
@@ -240,6 +296,10 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
       for (int64_t i = r; i < endM; ++i)
         for (int64_t j = s; j < endN; ++j)
           jobs.push_back({i, j, &work[tailM && i == rows - 1][tailN && j == cols - 1]});
+      if (c.retain == 2)
+        std::stable_sort(jobs.begin(), jobs.end(), [](const Job &a, const Job &b) {
+          return a.col < b.col;
+        });
       if (balance)
         std::stable_sort(jobs.begin(), jobs.end(), [](const Job &a, const Job &b) {
           return a.work->duration() > b.work->duration();
@@ -254,8 +314,19 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
             ids[i] = next++ % p.cores;
         const auto &w = *job.work;
         int64_t ready = 0;
-        for (int64_t i = 0; i < c.split; ++i)
-          ready = std::max(ready, clocks[ids[i]] + w.partials[i]);
+        w.account(c);
+        for (int64_t i = 0; i < c.split; ++i) {
+          bool hit = false;
+          if (c.retain) {
+            auto &tag = resident[ids[i] * c.split + i];
+            int64_t panel = c.retain == 1 ? job.row : job.col;
+            hit = tag == panel;
+            tag = panel;
+          }
+          const auto &part = hit ? w.warm[i] : w.cold[i];
+          part.account(c);
+          ready = std::max(ready, clocks[ids[i]] + part.cycles);
+        }
         for (int64_t i = 0; i < c.split; ++i)
           clocks[ids[i]] = ready + w.reduce;
         clocks[ids[0]] += w.epilogue + w.store;
@@ -288,26 +359,36 @@ inline void scoreTile(const MatrixProblem &p, int64_t bm, int64_t bn, int64_t bk
       continue;
     if (mode && !p.shared)
       continue;
-    MatrixCost base{bm, bn, bk, stages, swizzle, bytes, 1, 0, 0, mode};
-    placeRings(p, base, bias);
-    if (!chooseGroup(p, base))
-      continue;
-    // Only tiles in the same group see the staged panel before it is replaced.
-    bool reuse = ((mode & 1) && base.groupN > 1) || ((mode & 2) && base.groupM > 1);
-    if (p.promotion == -1 && mode && !reuse)
-      continue;
-    for (int64_t split = p.split ? p.split : 1; split <= (p.split ? p.split : limit); ++split) {
-      base.split = split;
-      MatrixCost cyclic = base;
-      scheduleGrid(p, cyclic, false);
-      bool uneven = p.shrink && (p.m % bm || p.n % bn);
-      if (p.balance && p.cores > 1 && (uneven || split > 1)) {
-        MatrixCost greedy = base;
-        scheduleGrid(p, greedy, true);
-        if (greedy.makespan < cyclic.makespan)
-          cyclic = greedy;
+    for (int64_t retain = 0; retain <= 2; ++retain) {
+      if (p.retain != -1 && p.retain != retain)
+        continue;
+      if (p.retain == -1 && ((retain == 1 && p.n <= bn) || (retain == 2 && p.m <= bm)))
+        continue;
+      MatrixCost base{bm, bn, bk, stages, swizzle, bytes, 1, 0, 0, mode};
+      base.retain = retain;
+      int64_t words = inputWords(p, base);
+      if (words > p.capacity / 4 || (base.bytes = storage(base, words, bias)) > p.capacity)
+        continue;
+      placeRings(p, base, bias);
+      if (!chooseGroup(p, base))
+        continue;
+      // Only tiles in the same group see the staged panel before it is replaced.
+      bool reuse = ((mode & 1) && base.groupN > 1) || ((mode & 2) && base.groupM > 1);
+      if (p.promotion == -1 && mode && !reuse)
+        continue;
+      for (int64_t split = p.split ? p.split : 1; split <= (p.split ? p.split : limit); ++split) {
+        base.split = split;
+        MatrixCost cyclic = base;
+        scheduleGrid(p, cyclic, false);
+        bool uneven = p.shrink && (p.m % bm || p.n % bn);
+        if (p.balance && p.cores > 1 && (uneven || split > 1)) {
+          MatrixCost greedy = base;
+          scheduleGrid(p, greedy, true);
+          if (greedy.makespan < cyclic.makespan)
+            cyclic = greedy;
+        }
+        costs.push_back(cyclic);
       }
-      costs.push_back(cyclic);
     }
   }
 }

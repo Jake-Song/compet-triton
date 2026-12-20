@@ -17,7 +17,8 @@ import numpy as np
 
 from minitriton.ir.matmul_ir import MatMulIR
 from minitriton.npu.matmul_simulator import NPUMatMulStats, simulate_npu_matmul
-from minitriton.npu.mlir.matrix import PLACEMENTS, MatMulCost, MatrixGrid, MatrixStep, lower_matrix
+from minitriton.npu.events import validate_dma
+from minitriton.npu.mlir.matrix import PLACEMENTS, RETENTION, MatMulCost, MatrixGrid, MatrixStep, lower_matrix
 from minitriton.npu.sram import NPUSRAMConfig
 from minitriton.passes.pass_manager import PassSnapshot
 
@@ -39,6 +40,8 @@ class NPUMatMulHWConfig:
     interconnect_startup_cycles: int = 20
     interconnect_bytes_per_cycle: int = 128
     sram: NPUSRAMConfig | None = None
+    dma_channels: int = 1
+    dma_queue_depth: int = 0
 
 
 @dataclass(frozen=True)
@@ -50,8 +53,11 @@ class MatMulPolicy:
     load_balance: bool = True
     memory_policy: str | None = None
     bank_aware: bool = True
+    input_reuse: str = "none"
 
     def __post_init__(self):
+        if self.input_reuse not in (*RETENTION, "auto"):
+            raise ValueError("input_reuse must be none, a, b or auto")
         if type(self.bank_aware) is not bool:
             raise ValueError("bank_aware must be boolean")
         if any(type(v) is not bool for v in (self.cost_model, self.autotune, self.load_balance)):
@@ -84,7 +90,7 @@ class MatMulTrial:
     def rank(self):
         c = self.candidate
         return (self.stats.total_cycles, self.stats.vmem_used_bytes, c.split_k, c.num_stages, c.tile,
-                c.swizzle, PLACEMENTS.index(c.memory_policy))
+                c.swizzle, PLACEMENTS.index(c.memory_policy), RETENTION.index(c.input_reuse))
 
 
 @dataclass
@@ -178,6 +184,7 @@ def compile_npu_matmul(
     load_balance: bool = True,
     memory_policy: str | None = None,
     bank_aware: bool = True,
+    input_reuse: str = "none",
     hw: NPUMatMulHWConfig | None = None,
     epilogue: MatMulEpilogue = MatMulEpilogue(),
 ) -> CompiledNPUMatMul:
@@ -187,7 +194,7 @@ def compile_npu_matmul(
     respects pinned settings and tries legal split counts on multicore targets.
     memory_policy="auto" compares direct DMA and feasible panel promotions.
     """
-    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy, bank_aware)
+    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy, bank_aware, input_reuse)
     tile = (block_m, block_n, block_k)
     if not policy.search:
         tile = tuple(default if d is None else d for d, default in zip(tile, (32, 32, 16)))
@@ -197,6 +204,7 @@ def compile_npu_matmul(
 
 
 def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, module=None, *, policy):
+    validate_dma(cfg.dma_channels, cfg.dma_queue_depth)
     if cfg.sram is not None and not isinstance(cfg.sram, NPUSRAMConfig):
         raise TypeError("Expected NPUSRAMConfig for sram")
     dims = (m, n, k, *(d for d in tile or () if d is not None),
@@ -251,6 +259,8 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
         lines.append(f"  DMA.STAGE {panels}, group={grid.group}, K={k}")
     source_a = "shared" if grid.promote_a else "hbm"
     source_b = "shared" if grid.promote_b else "hbm"
+    if grid.input_reuse != "none":
+        lines.append(f"  VMEM.RETAIN {grid.input_reuse.upper()}, full_k={num_k_tiles}")
     for part, schedule in enumerate(grid.partitions):
         if len(grid.partitions) > 1:
             lines.append(f"  .partition {part}")
@@ -259,19 +269,22 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
             slot, t = step.slot, step.tile
             if step.opcode == "npu.dma_load_2d":
                 load = "DMA.LD.2D.ASYNC" if num_stages > 1 else "DMA.LD.2D"
-                lines.append(f"  {load} %a_s{slot}, {source_a}[A, pid_m, {t * block_k}], {swz_tag}")
-                lines.append(f"  {load} %b_s{slot}, {source_b}[B, {t * block_k}, pid_n], {swz_tag}")
+                a_slot, b_slot = t % len(a_offsets), t % len(b_offsets)
+                load_a = load + ".IF_MISS" if grid.input_reuse == "a" else load
+                load_b = load + ".IF_MISS" if grid.input_reuse == "b" else load
+                lines.append(f"  {load_a} %a_s{a_slot}, {source_a}[A, pid_m, {t * block_k}], {swz_tag}")
+                lines.append(f"  {load_b} %b_s{b_slot}, {source_b}[B, {t * block_k}, pid_n], {swz_tag}")
             elif step.opcode == "npu.wait":
                 lines.append(f"  WAIT_DMA({t})")
             elif step.opcode == "npu.mxu_matmul":
-                lines.append(f"  MXU.MATMUL %c_acc += %a_s{slot} @ %b_s{slot}, micro={cfg.mxu_dim}")
+                lines.append(f"  MXU.MATMUL %c_acc += %a_s{t % len(a_offsets)} @ %b_s{t % len(b_offsets)}, micro={cfg.mxu_dim}")
     if len(grid.partitions) > 1:
         lines.append(f"  REDUCE.ADD.F32 %c_acc, parts={len(grid.partitions)}")
 
     if bias_bytes:
         indices = "pid_n" if epilogue.bias == "column" else "pid_m, pid_n"
-        lines.append(f"  DMA.LD  vmem[0x0000], hbm[bias, {indices}] ; {bias_bytes}B after K loop")
-        lines.append(f"  VPU.VADD.F32 %c_acc, %c_acc, vmem[0x0000] ; {epilogue.bias}")
+        lines.append(f"  DMA.LD  vmem[0x{grid.bias_offset:04x}], hbm[bias, {indices}] ; {bias_bytes}B after K loop")
+        lines.append(f"  VPU.VADD.F32 %c_acc, %c_acc, vmem[0x{grid.bias_offset:04x}] ; {epilogue.bias}")
     if epilogue.activation != "none":
         op = "VMAXNUM" if epilogue.activation == "maxnum" else "VMAX"
         lines.append(f"  VPU.{op}.F32 %c_acc, %c_acc, #0.0")
@@ -317,7 +330,7 @@ def _autotune(initial, policy, module):
             ir.name, ir.m, ir.n, ir.k, candidate.tile, candidate.num_stages, candidate.swizzle,
             initial.hw, ep, module,
             policy=replace(policy, cost_model=True, autotune=False, split_k=candidate.split_k,
-                           memory_policy=candidate.memory_policy),
+                           memory_policy=candidate.memory_policy, input_reuse=candidate.input_reuse),
         )
         out.fill(np.nan)
         stats = kernel.run(a, b, out, bias=bias)

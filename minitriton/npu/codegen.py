@@ -135,6 +135,8 @@ def emit_npu_assembly_and_binary(mod: NPUModule) -> NPUProgramArtifact:
             "tile_elems": mod.target.tile_elems,
             "dma_bytes_per_cycle": mod.target.dma_bytes_per_cycle,
             "dma_startup_cycles": mod.target.dma_startup_cycles,
+            "dma_channels": mod.target.dma_channels,
+            "dma_queue_depth": mod.target.dma_queue_depth,
             "vpu_op_latency": mod.target.vpu_op_latency,
             "sram": asdict(mod.target.sram) if mod.target.sram else None,
             "bank_conflict_penalty": mod.target.bank_conflict_penalty,

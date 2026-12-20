@@ -45,6 +45,11 @@ class NPUMatMulStats:
     mxu_tiles: int = 0
     bank_padding_bytes: int = 0
     bank_write_stall_cycles: int = 0
+    input_reuse: str = "none"
+    vmem_reused_bytes: int = 0
+    dma_queue_stall_cycles: int = 0
+    a_loads: int = 0
+    b_loads: int = 0
     resource_stats: tuple[NPUResourceStats, ...] = ()
     timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
 
@@ -91,7 +96,10 @@ class _Simulator:
     def __init__(self, kernel, *, trace):
         self.kernel = kernel
         self.ir, self.hw = kernel.ir, kernel.hw
-        self.engine = EventEngine(self.hw.num_cores, trace=trace)
+        self.engine = EventEngine(self.hw.num_cores, trace=trace, dma_channels=self.hw.dma_channels,
+                                  dma_queue_depth=self.hw.dma_queue_depth)
+        self.resident = [{} for _ in range(self.hw.num_cores)]
+        self.reused = self.a_loads = self.b_loads = 0
         self.counts = [0] * self.hw.num_cores
         self.vmem = [bytearray(kernel.total_vmem_bytes) for _ in range(self.hw.num_cores)]
         self.shared = None
@@ -144,16 +152,35 @@ class _Simulator:
             width = min(bk, ir.k - start) if kernel.grid.shrink else bk
             # The active rectangle can shrink in all three axes. The physical
             # strides and XOR phases are still those of the allocated rings.
-            lhs = _view(vmem, kernel.a_slot_offsets[slot], bm, bk)
-            rhs = _view(vmem, kernel.b_slot_offsets[slot], bk, bn)
+            a_offset = kernel.a_slot_offsets[t % len(kernel.a_slot_offsets)]
+            b_offset = kernel.b_slot_offsets[t % len(kernel.b_slot_offsets)]
+            lhs = _view(vmem, a_offset, bm, bk)
+            rhs = _view(vmem, b_offset, bk, bn)
             ai = _indices(rows, width, ir.swizzle_a)
             bi = _indices(width, cols, ir.swizzle_b)
             if step.opcode == "npu.dma_load_2d":
-                _load(lhs, ai, a[:, start:start + width], (rows, width))
-                _load(rhs, bi, b[start:start + width, :], (width, cols))
-                shared = 4 * width * ((rows if kernel.grid.promote_a else 0) +
-                                      (cols if kernel.grid.promote_b else 0))
-                direct = 4 * (rows + cols) * width - shared
+                # Each retained K tile has its own physical slot and global panel tag.
+                # A different Split-K partition may have executed here last.
+                keep = kernel.grid.input_reuse
+                hit = "none"
+                if keep != "none":
+                    panel = tile[0 if keep == "a" else 1]
+                    if self.resident[core].get(t) == panel:
+                        hit = keep
+                    self.resident[core][t] = panel
+                a_bytes = b_bytes = 0
+                if hit != "a":
+                    _load(lhs, ai, a[:, start:start + width], (rows, width))
+                    a_bytes = 4 * width * rows
+                    self.a_loads += 1
+                if hit != "b":
+                    _load(rhs, bi, b[start:start + width, :], (width, cols))
+                    b_bytes = 4 * width * cols
+                    self.b_loads += 1
+                reused = 4 * (rows + cols) * width - a_bytes - b_bytes
+                self.reused += reused
+                shared = (a_bytes if kernel.grid.promote_a else 0) + (b_bytes if kernel.grid.promote_b else 0)
+                direct = a_bytes + b_bytes - shared
                 self.read += direct
                 self.shared_read += shared
                 startup = hw.dma_startup_cycles if direct else 0
@@ -161,14 +188,13 @@ class _Simulator:
                 write = 0
                 if hw.sram:
                     reads, writes = hw.sram.matrix(
-                        kernel.a_slot_offsets[slot], kernel.b_slot_offsets[slot],
-                        rows, cols, width, bk, bn, ir.swizzle_a, ir.swizzle_b,
+                        a_offset, b_offset, rows, cols, width, bk, bn, ir.swizzle_a, ir.swizzle_b, hit,
                     )
                     read_stalls[t] = reads
                     write = writes * hw.bank_conflict_penalty
                     self.bank_write += write
-                ready[t] = self.engine.issue(
-                    core, "DMA_LD", step.opcode, transfer + write, asynchronous=True, min_latency=startup,
+                ready[t] = self.engine.load(
+                    core, step.opcode, transfer + write, min_latency=startup, reused_bytes=reused,
                     tile=tile, k_tile=t, slot=slot, nbytes=direct + shared, shared_bytes=shared,
                     bank_stall_cycles=write,
                 )
@@ -214,9 +240,9 @@ class _Simulator:
             self.engine.barrier(ids)
 
         if bias is not None:
-            # The owner's now-dead input ring holds the bias.
+            # Retained input slots must survive the epilogue.
             rows, cols = acc.shape
-            buf = _view(self.vmem[owner], 0, 1 if ep.bias == "column" else rows, cols)
+            buf = _view(self.vmem[owner], self.kernel.grid.bias_offset, 1 if ep.bias == "column" else rows, cols)
             buf.fill(0)
             buf[:out.shape[0], :out.shape[1]] = bias
             acc += buf
@@ -273,6 +299,8 @@ class _Simulator:
             executed_macs=self.macs, mxu_tiles=self.microtiles,
             bank_padding_bytes=self.kernel.b_slot_offsets[0] - ir.smem_a_bytes,
             bank_write_stall_cycles=self.bank_write,
+            input_reuse=grid.input_reuse, vmem_reused_bytes=self.reused,
+            dma_queue_stall_cycles=self.engine.queue_stalls, a_loads=self.a_loads, b_loads=self.b_loads,
             resource_stats=self.engine.resource_stats, timeline=self.engine.timeline,
         )
 
