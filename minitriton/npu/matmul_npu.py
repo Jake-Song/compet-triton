@@ -18,7 +18,8 @@ import numpy as np
 from minitriton.ir.matmul_ir import MatMulIR
 from minitriton.npu.matmul_simulator import NPUMatMulStats, simulate_npu_matmul
 from minitriton.npu.events import validate_dma
-from minitriton.npu.mlir.matrix import PLACEMENTS, RETENTION, MatMulCost, MatrixGrid, MatrixStep, lower_matrix
+from minitriton.npu.fabric import NPUFabricConfig
+from minitriton.npu.mlir.matrix import MAPPINGS, PLACEMENTS, RETENTION, MatMulCost, MatrixGrid, MatrixStep, lower_matrix
 from minitriton.npu.sram import NPUSRAMConfig
 from minitriton.passes.pass_manager import PassSnapshot
 
@@ -42,6 +43,7 @@ class NPUMatMulHWConfig:
     sram: NPUSRAMConfig | None = None
     dma_channels: int = 1
     dma_queue_depth: int = 0
+    fabric: NPUFabricConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -55,8 +57,11 @@ class MatMulPolicy:
     bank_aware: bool = True
     input_reuse: str = "none"
     output_stages: int | None = 1
+    core_mapping: str = "linear"
 
     def __post_init__(self):
+        if self.core_mapping not in (*MAPPINGS, "auto"):
+            raise ValueError("core_mapping must be linear, compact, snake or auto")
         if self.output_stages is not None and (type(self.output_stages) is not int or not 1 <= self.output_stages <= 16):
             raise ValueError("output_stages must be None or an integer in [1, 16]")
         if self.input_reuse not in (*RETENTION, "auto"):
@@ -93,7 +98,8 @@ class MatMulTrial:
     def rank(self):
         c = self.candidate
         return (self.stats.total_cycles, self.stats.vmem_used_bytes, c.split_k, c.num_stages, c.tile,
-                c.swizzle, PLACEMENTS.index(c.memory_policy), RETENTION.index(c.input_reuse), c.output_stages)
+                c.swizzle, PLACEMENTS.index(c.memory_policy), RETENTION.index(c.input_reuse), c.output_stages,
+                MAPPINGS.index(c.core_mapping))
 
 
 @dataclass
@@ -189,6 +195,7 @@ def compile_npu_matmul(
     bank_aware: bool = True,
     input_reuse: str = "none",
     output_stages: int | None = 1,
+    core_mapping: str = "linear",
     hw: NPUMatMulHWConfig | None = None,
     epilogue: MatMulEpilogue = MatMulEpilogue(),
 ) -> CompiledNPUMatMul:
@@ -199,7 +206,7 @@ def compile_npu_matmul(
     memory_policy="auto" compares direct DMA and feasible panel promotions.
     """
     policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy,
-                          bank_aware, input_reuse, output_stages)
+                          bank_aware, input_reuse, output_stages, core_mapping)
     tile = (block_m, block_n, block_k)
     if not policy.search:
         tile = tuple(default if d is None else d for d, default in zip(tile, (32, 32, 16)))
@@ -210,6 +217,10 @@ def compile_npu_matmul(
 
 def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, module=None, *, policy):
     validate_dma(cfg.dma_channels, cfg.dma_queue_depth)
+    if cfg.fabric is not None and not isinstance(cfg.fabric, NPUFabricConfig):
+        raise TypeError("Expected NPUFabricConfig for fabric")
+    if cfg.fabric is None and policy.core_mapping != "linear":
+        raise ValueError("Physical core_mapping requires a fabric")
     if cfg.sram is not None and not isinstance(cfg.sram, NPUSRAMConfig):
         raise TypeError("Expected NPUSRAMConfig for sram")
     dims = (m, n, k, *(d for d in tile or () if d is not None),
@@ -223,6 +234,8 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
         raise ValueError("Startup cycles, bank penalty and shared SRAM must be nonnegative integers")
     if any(type(d) is not int or d <= 0 for d in dims):
         raise ValueError("Matrix dimensions, tile sizes and hardware dimensions must be positive integers")
+    if cfg.fabric and cfg.fabric.memory_node >= cfg.num_cores:
+        raise ValueError("memory_node must be an active core ID")
     if num_stages is not None and (type(num_stages) is not int or num_stages < 1):
         raise ValueError("num_stages must be a positive integer")
     if epilogue.bias not in ("none", "column", "matrix") or epilogue.activation not in ("none", "relu", "maxnum"):
@@ -251,6 +264,8 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
         "",
         "; --- Static VMEM Ring-Buffer Allocation ---",
     ]
+    if cfg.fabric:
+        lines.append(f".mesh columns={cfg.fabric.mesh_cols}, mapping={grid.core_mapping}, order={grid.core_order}")
     for i, off in enumerate(a_offsets):
         lines.append(f".vmem %a_s{i:<2} = 0x{off:04x}  ; {block_m}x{block_k}xf32 ({a_bytes}B, {swz_tag})")
     for i, off in enumerate(b_offsets):
@@ -342,7 +357,7 @@ def _autotune(initial, policy, module):
             initial.hw, ep, module,
             policy=replace(policy, cost_model=True, autotune=False, split_k=candidate.split_k,
                            memory_policy=candidate.memory_policy, input_reuse=candidate.input_reuse,
-                           output_stages=candidate.output_stages),
+                           output_stages=candidate.output_stages, core_mapping=candidate.core_mapping),
         )
         out.fill(np.nan)
         stats = kernel.run(a, b, out, bias=bias)

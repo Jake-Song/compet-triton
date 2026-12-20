@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from minitriton.ir.matmul_ir import MatMulIR, SwizzleEncoding, analyze_sram_bank_conflicts
 from minitriton.npu.mlir import compile_module
@@ -10,6 +10,7 @@ from minitriton.npu.mlir import compile_module
 # Bits 0 and 1 of the native promotion mask select A and B respectively.
 PLACEMENTS = ("direct", "shared_a", "shared_b", "shared")
 RETENTION = ("none", "a", "b")
+MAPPINGS = ("linear", "compact", "snake")
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,10 @@ class MatMulCost:
     dma_queue_stall_cycles: int = 0
     output_stages: int = 1
     output_wait_cycles: int = 0
+    core_mapping: str = "linear"
+    hbm_service_cycles: int = 0
+    noc_bytes: int = 0
+    busiest_link_cycles: int = 0
 
     @property
     def total_cycles(self) -> int:
@@ -69,6 +74,8 @@ class MatrixGrid:
     input_reuse: str
     bias_offset: int
     output_stages: int
+    core_mapping: str
+    core_order: tuple[int, ...]
 
     @property
     def promote_a(self):
@@ -119,6 +126,9 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
                    shrink=policy.tail_policy == "shrink", load_balance=policy.load_balance)
     if hw.sram is not None:
         options.update(**hw.sram.options(), bank_aware=policy.bank_aware)
+    if hw.fabric is not None:
+        mapping = -1 if policy.core_mapping == "auto" else MAPPINGS.index(policy.core_mapping)
+        options.update(**asdict(hw.fabric), core_mapping=mapping)
     if policy.search:
         bm, bn, bk = tile or (None, None, None)
         options.update(cost_model=True, bm=bm or 0, bn=bn or 0, bk=bk or 0,
@@ -138,6 +148,7 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
             entry["tile"] = tuple(entry["tile"])
             entry["memory_policy"] = PLACEMENTS[entry.pop("promotion")]
             entry["input_reuse"] = RETENTION[entry.pop("retain")]
+            entry["core_mapping"] = MAPPINGS[entry.pop("mapping")]
         costs = tuple(MatMulCost(**c) for c in plan["costs"])
         swizzle = costs[0].swizzle
     ops = plan["ops"]
@@ -190,6 +201,7 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
     b_offsets = [b["offset"] + i * b_bytes for i in range(b_slots)]
     grid = MatrixGrid(tuple(plan["group"]), tuple(map(tuple, plan["grid"])),
                       tuple(map(tuple, partitions)), plan["balanced"], plan["shrink"], PLACEMENTS[plan["promotion"]],
-                      RETENTION[plan["retain"]], plan["bias_offset"], c["shape"][0])
+                      RETENTION[plan["retain"]], plan["bias_offset"], c["shape"][0],
+                      MAPPINGS[plan["mapping"]], tuple(plan.get("core_order", range(hw.num_cores))))
     return (ir, trace, grid, a_offsets, b_offsets, c["offset"], plan["bytes"],
             type(epilogue)(bias, activation), costs)

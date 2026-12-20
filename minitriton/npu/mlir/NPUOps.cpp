@@ -168,6 +168,15 @@ LogicalResult Store2DOp::verify() {
   int64_t split = hasGrid ? attr("npu.split_k") : 1;
   if (split < 1 || (hasGrid && split > attr("npu.num_cores")))
     return emitOpError("invalid Split-K core count");
+  if (attr("npu.hbm_bytes_per_cycle")) {
+    int64_t cores = attr("npu.num_cores");
+    FabricSpec fabric{attr("npu.mesh_cols"), attr("npu.memory_node"), attr("npu.hbm_bytes_per_cycle"),
+                      attr("npu.link_bytes_per_cycle"), attr("npu.hop_cycles"), attr("npu.core_mapping")};
+    auto order = module->getAttrOfType<DenseI64ArrayAttr>("npu.core_order");
+    if (!fabric.valid(cores) || fabric.mapping < 0 || !order || order.size() != cores ||
+        !llvm::equal(order.asArrayRef(), fabric.order(cores, fabric.mapping)))
+      return emitOpError("invalid physical core mapping");
+  }
   llvm::DenseMap<uint64_t, Value> live;
   SmallVector<Value> partials;
   bool reduced = split == 1, biased = false, activated = false;

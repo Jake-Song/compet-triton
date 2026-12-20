@@ -10,6 +10,7 @@ import numpy as np
 
 from minitriton.ir.matmul_ir import analyze_sram_bank_conflicts
 from minitriton.npu.events import EventEngine, NPUEvent, NPUResourceStats
+from minitriton.npu.fabric import FabricEngine
 
 if TYPE_CHECKING:
     from minitriton.npu.matmul_npu import CompiledNPUMatMul
@@ -52,6 +53,10 @@ class NPUMatMulStats:
     b_loads: int = 0
     output_stages: int = 1
     output_wait_cycles: int = 0
+    core_mapping: str = "linear"
+    hbm_wait_cycles: int = 0
+    link_wait_cycles: int = 0
+    noc_bytes: int = 0
     resource_stats: tuple[NPUResourceStats, ...] = ()
     timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
 
@@ -98,8 +103,11 @@ class _Simulator:
     def __init__(self, kernel, *, trace):
         self.kernel = kernel
         self.ir, self.hw = kernel.ir, kernel.hw
-        self.engine = EventEngine(self.hw.num_cores, trace=trace, dma_channels=self.hw.dma_channels,
-                                  dma_queue_depth=self.hw.dma_queue_depth)
+        if self.hw.fabric:
+            self.engine = FabricEngine(self.hw, trace=trace)
+        else:
+            self.engine = EventEngine(self.hw.num_cores, trace=trace, dma_channels=self.hw.dma_channels,
+                                      dma_queue_depth=self.hw.dma_queue_depth)
         self.resident = [{} for _ in range(self.hw.num_cores)]
         self.reused = self.a_loads = self.b_loads = 0
         self.counts = [0] * self.hw.num_cores
@@ -241,9 +249,9 @@ class _Simulator:
             self.engine.barrier(ids, drain=False)
             size = acc.nbytes
             transfer = hw.interconnect_startup_cycles + _ceil(size, hw.interconnect_bytes_per_cycle)
-            for partial in partials[1:]:
+            for peer, partial in zip(ids[1:], partials[1:], strict=True):
                 acc += partial
-                self.engine.issue(owner, "INTERCONNECT", "npu.reduce", transfer, tile=tile, nbytes=size)
+                self.engine.issue(owner, "INTERCONNECT", "npu.reduce", transfer, tile=tile, nbytes=size, peer=peer)
                 self.engine.issue(owner, "VPU", "npu.reduce", vpu, tile=tile)
                 self.reduce += transfer + vpu
                 self.reduce_bytes += size
@@ -300,6 +308,10 @@ class _Simulator:
             if bias is not None:
                 tile_bias = bias[c:c+bn] if bias.ndim == 1 else bias[r:r+bm, c:c+bn]
             self.finish(ids, partials, tile_bias, dst, tile)
+        fabric = self.engine if isinstance(self.engine, FabricEngine) else None
+        if fabric:
+            fabric.finish()
+            self.wait, self.output_wait = fabric.input_wait, fabric.output_wait
         clocks = self.engine.core_cycles
         return NPUMatMulStats(
             total_cycles=max(clocks), core_cycles=clocks, core_tile_counts=tuple(self.counts),
@@ -317,6 +329,8 @@ class _Simulator:
             input_reuse=grid.input_reuse, vmem_reused_bytes=self.reused,
             dma_queue_stall_cycles=self.engine.queue_stalls, a_loads=self.a_loads, b_loads=self.b_loads,
             output_stages=grid.output_stages, output_wait_cycles=self.output_wait,
+            core_mapping=grid.core_mapping, hbm_wait_cycles=fabric.hbm_wait if fabric else 0,
+            link_wait_cycles=fabric.link_wait if fabric else 0, noc_bytes=fabric.link_bytes if fabric else 0,
             resource_stats=self.engine.resource_stats, timeline=self.engine.timeline,
         )
 

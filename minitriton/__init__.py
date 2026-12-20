@@ -6,7 +6,7 @@ from minitriton.compiler import CompiledKernel, JITFunction, compile_kernel, com
 from minitriton.ir.matmul_ir import MatMulIR, SwizzleEncoding, analyze_sram_bank_conflicts
 from minitriton.language import arange, constexpr, load, maximum, program_id, store
 from minitriton.npu import (
-    BufferLifetime, CompiledNPUKernel, NPUEvent, NPUResourceStats, NPUSRAMConfig, NPUSimStats, NPUTargetConfig,
+    BufferLifetime, CompiledNPUKernel, NPUEvent, NPUFabricConfig, NPUResourceStats, NPUSRAMConfig, NPUSimStats, NPUTargetConfig,
     VectorMemoryPlan, compile_npu_kernel, compile_npu_ttir_module,
 )
 from minitriton.npu.frontends import NPUProgram, compile_torch, compile_triton, npu_backend
@@ -29,6 +29,7 @@ __all__ = [
     "MatMulIR",
     "MatMulTrial",
     "NPUEvent",
+    "NPUFabricConfig",
     "NPUMatMulHWConfig",
     "NPUMatMulStats",
     "NPUProgram",

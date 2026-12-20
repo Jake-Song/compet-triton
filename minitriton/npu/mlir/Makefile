@@ -15,7 +15,7 @@ $(OUT)/npu-opt: $(OUT)/NPU.o $(OUT)/NPUOps.o $(OUT)/VectorMemory.o
 	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@.tmp
 	mv $@.tmp $@
 
-$(OUT)/NPU.o $(OUT)/NPUOps.o: MatmulCost.h
+$(OUT)/NPU.o $(OUT)/NPUOps.o: MatmulCost.h FabricCost.h
 $(OUT)/NPU.o $(OUT)/NPUOps.o $(OUT)/VectorMemory.o: BankLayout.h
 $(OUT)/NPUOps.o $(OUT)/VectorMemory.o: VectorMemory.h
 

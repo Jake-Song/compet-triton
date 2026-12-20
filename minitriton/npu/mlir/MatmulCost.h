@@ -1,6 +1,7 @@
 // Static costs and logical core assignment for the FP32 npu.pipeline program.
 #pragma once
 #include "BankLayout.h"
+#include "FabricCost.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -21,6 +22,7 @@ struct MatrixProblem {
   BankLayout layout;
   int64_t channels, depth, retain; // -1: compare, 0: neither, 1: A, 2: B
   int64_t outputs; // 0: search the accumulator ring depth
+  FabricSpec fabric;
 };
 
 struct MatrixCost {
@@ -34,9 +36,10 @@ struct MatrixCost {
   int64_t padding = 0, writeStalls = 0;
   int64_t retain = 0, reused = 0, queue = 0;
   int64_t outputs = 1, outputWait = 0;
+  int64_t mapping = 0, hbmService = 0, nocBytes = 0, busiestLink = 0;
 
   auto rank() const {
-    return std::make_tuple(makespan, bytes, split, stages, bm, bn, bk, swizzle, promotion, retain, outputs);
+    return std::make_tuple(makespan, bytes, split, stages, bm, bn, bk, swizzle, promotion, retain, outputs, mapping);
   }
 };
 
@@ -160,6 +163,7 @@ inline void placeRings(const MatrixProblem &p, MatrixCost &c, int64_t bias) {
 struct PartitionWork {
   int64_t cycles = 0, queue = 0, mxu = 0, bank = 0, writeStalls = 0, wait = 0;
   int64_t hbmRead = 0, reused = 0;
+  int64_t service = 0, traffic = 0, packets = 0, firstHBM = 0, firstLink = 0, slack = 0;
 
   void account(MatrixCost &c, int64_t copies = 1) const {
     c.mxu += copies * mxu;
@@ -176,6 +180,7 @@ struct TileWork {
   std::vector<PartitionWork> cold, warm;
   int64_t compute = 0, bias = 0, epilogue = 0, store = 0, reduce = 0;
   int64_t biasLoad = 0, vpu = 0;
+  int64_t outputBytes = 0;
   int64_t duration() const { return compute + reduce + epilogue + store; }
 
   void account(MatrixCost &c, int64_t copies = 1) const {
@@ -206,6 +211,16 @@ inline PartitionWork partitionWork(const MatrixProblem &p, const MatrixCost &c, 
       int64_t write = p.layout.banks ? accessCost(p, c, i, m, n, k, hit).write * p.bankPenalty : 0;
       w.writeStalls += write;
       int64_t transfer = ceilRatio(direct, p.bandwidth) + ceilRatio(shared, p.sharedBandwidth) + write;
+      if (p.fabric.hbm) {
+        w.service += p.fabric.service(direct);
+        w.traffic += direct + shared;
+        w.packets += p.fabric.packet(direct + shared);
+        if (i == begin) {
+          w.firstHBM = w.service;
+          w.firstLink = w.packets;
+          w.slack = direct ? std::max<int64_t>(0, p.startup - transfer) : 0;
+        }
+      }
       if (p.depth) {
         while (!pending.empty() && pending.top() <= w.cycles)
           pending.pop();
@@ -246,6 +261,7 @@ inline TileWork tileWork(const MatrixProblem &p, const MatrixCost &c, int64_t m,
   if (p.activation)
     w.epilogue += vpu;
   w.store = p.startup + ceilRatio(4 * acc, p.bandwidth);
+  w.outputBytes = 4 * acc;
   w.reduce = (c.split - 1) * (p.linkStartup + ceilRatio(4 * acc, p.linkBandwidth) + vpu);
   for (int64_t part = 0; part < c.split; ++part) {
     int64_t begin = splitStart(count, c.split, part), end = splitStart(count, c.split, part + 1);
@@ -265,7 +281,7 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
   int64_t rows = ceilRatio(p.m, c.bm), cols = ceilRatio(p.n, c.bn);
   bool tailM = p.shrink && p.m % c.bm, tailN = p.shrink && p.n % c.bn;
   TileWork work[2][2];
-  bool simple = p.cores == 1 && !c.promotion && !c.retain && c.outputs == 1;
+  bool simple = p.cores == 1 && !c.promotion && !c.retain && c.outputs == 1 && !p.fabric.hbm;
   for (int i = 0; i <= tailM; ++i)
     for (int j = 0; j <= tailN; ++j) {
       auto &w = work[i][j];
@@ -281,6 +297,9 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
     return;
 
   std::vector<int64_t> resident(c.retain ? p.cores * c.split : 0, -1);
+  auto physical = p.fabric.order(p.cores, c.mapping);
+  int64_t home = p.fabric.home;
+  FabricCost network{p.fabric};
   std::vector<int64_t> clocks(p.cores, 0), ids(p.cores);
   std::vector<int64_t> vpuFree(p.cores), storeFree(p.cores), visits(p.cores);
   std::vector<int64_t> released(p.cores * c.outputs);
@@ -297,7 +316,7 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
         c.hbmRead += size;
         int64_t load = p.startup + ceilRatio(size, p.bandwidth);
         c.staging += load;
-        std::fill(clocks.begin(), clocks.end(), c.makespan + load);
+        std::fill(clocks.begin(), clocks.end(), c.makespan + load + network.memory(size));
       }
       struct Job { int64_t row, col; const TileWork *work; };
       std::vector<Job> jobs;
@@ -336,31 +355,48 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
           int64_t id = ids[i], slot = visits[id]++ % c.outputs;
           int64_t start = std::max(clocks[id], released[id * c.outputs + slot]);
           c.outputWait += start - clocks[id];
-          ready = std::max(ready, start + part.cycles);
+          // Only the first read is necessarily exposed. Bound the remaining
+          // packets by aggregate port loads instead of simulating arbitration.
+          network.hbm += part.service;
+          int64_t hops = network.route(home, physical[id], part.traffic, part.packets);
+          int64_t extra = std::max<int64_t>(0, part.firstHBM + hops * part.firstLink - part.slack);
+          ready = std::max(ready, start + part.cycles + extra);
         }
         int64_t owner = ids[0];
         if (c.split > 1) {
           int64_t link = w.reduce / (c.split - 1) - w.vpu;
-          for (int64_t i = 1; i < c.split; ++i)
+          for (int64_t i = 1; i < c.split; ++i) {
+            ready += network.transfer(physical[ids[i]], physical[owner], w.outputBytes);
             ready = std::max(ready + link, vpuFree[owner]) + w.vpu;
+          }
           vpuFree[owner] = ready;
         }
         for (int64_t i = 0; i < c.split; ++i)
           clocks[ids[i]] = ready;
         // The input port fetches bias before the next K loop. The VPU and
         // output channel retire independently until the same C slot is needed.
-        ready = clocks[owner] += w.biasLoad;
+        clocks[owner] += w.biasLoad + network.memory(w.bias) + network.transfer(home, physical[owner], w.bias);
+        ready = clocks[owner];
         if (w.epilogue > w.biasLoad)
           ready = vpuFree[owner] = std::max(ready, vpuFree[owner]) + w.epilogue - w.biasLoad;
-        auto done = storeFree[owner] = std::max(ready, storeFree[owner]) + w.store;
+        storeFree[owner] = std::max(ready, storeFree[owner]) + w.store;
+        int64_t done = storeFree[owner] + network.transfer(physical[owner], home, w.outputBytes) +
+                       network.memory(w.outputBytes);
         released[owner * c.outputs + (visits[owner] - 1) % c.outputs] = done;
         if (c.outputs == 1)
           clocks[owner] = done;
         c.makespan = std::max(c.makespan, done);
-        if (plan)
-          plan->push_back({job.row, job.col, {ids.begin(), ids.begin() + c.split}});
+        if (plan) {
+          plan->push_back({job.row, job.col, {}});
+          for (int64_t i = 0; i < c.split; ++i)
+            plan->back().cores.push_back(physical[ids[i]]);
+        }
       }
     }
+  c.hbmService = network.hbm;
+  c.nocBytes = network.bytes;
+  c.busiestLink = network.busiest;
+  c.makespan = std::max({c.makespan, network.hbm, network.busiest});
 }
 
 inline void scoreTile(const MatrixProblem &p, int64_t bm, int64_t bn, int64_t bk,
@@ -378,6 +414,8 @@ inline void scoreTile(const MatrixProblem &p, int64_t bm, int64_t bn, int64_t bk
   // Bound all serialized work (including staging and reduction) before i64 arithmetic.
   __int128 perStep = __int128(acc) * bk + (p.layout.banks ? 4 * p.layout.lanes : 30) * p.bankPenalty + 8 * pair +
                      2 * p.startup + p.linkStartup + 5 * acc;
+  if (p.fabric.hbm)
+    perStep += (__int128(p.cores) + 1) * (16 * pair + 16 * acc + 4 * p.fabric.hop);
   if ((perStep * count + 10 * acc + 2 * p.startup) > INT64_MAX / outputs)
     return;
   for (int64_t mode = 0; mode <= 3; ++mode) {
@@ -405,18 +443,23 @@ inline void scoreTile(const MatrixProblem &p, int64_t bm, int64_t bn, int64_t bk
         bool reuse = ((mode & 1) && base.groupN > 1) || ((mode & 2) && base.groupM > 1);
         if (p.promotion == -1 && mode && !reuse)
           continue;
-        for (int64_t split = p.split ? p.split : 1; split <= (p.split ? p.split : limit); ++split) {
-          base.split = split;
-          MatrixCost cyclic = base;
-          scheduleGrid(p, cyclic, false);
-          bool uneven = p.shrink && (p.m % bm || p.n % bn);
-          if (p.balance && p.cores > 1 && (uneven || split > 1)) {
-            MatrixCost greedy = base;
-            scheduleGrid(p, greedy, true);
-            if (greedy.makespan < cyclic.makespan)
-              cyclic = greedy;
+        for (int64_t mapping = 0; mapping <= 2; ++mapping) {
+          if (p.fabric.mapping != -1 && p.fabric.mapping != mapping)
+            continue;
+          base.mapping = mapping;
+          for (int64_t split = p.split ? p.split : 1; split <= (p.split ? p.split : limit); ++split) {
+            base.split = split;
+            MatrixCost cyclic = base;
+            scheduleGrid(p, cyclic, false);
+            bool uneven = p.shrink && (p.m % bm || p.n % bn);
+            if (p.balance && p.cores > 1 && (uneven || split > 1)) {
+              MatrixCost greedy = base;
+              scheduleGrid(p, greedy, true);
+              if (greedy.makespan < cyclic.makespan)
+                cyclic = greedy;
+            }
+            costs.push_back(cyclic);
           }
-          costs.push_back(cyclic);
         }
       }
     }

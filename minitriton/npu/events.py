@@ -15,7 +15,7 @@ from heapq import heappop, heappush
 class NPUEvent:
     """A resource is occupied on [start_cycle, end_cycle). Its result can arrive later."""
 
-    core: int | None  # None denotes a collective transfer.
+    core: int | None  # None denotes a shared resource.
     resource: str
     opcode: str
     issue_cycle: int
@@ -32,6 +32,7 @@ class NPUEvent:
     bank_stall_cycles: int = 0
     reused_bytes: int = 0
     output_slot: int | None = None
+    peer: int | None = None
 
     @property
     def duration(self) -> int:
@@ -46,15 +47,36 @@ class NPUResourceStats:
     available_cycle: int
 
 
-class EventEngine:
+class ResourceTimeline:
+    """Common occupancy counters and optional event capture for both timing modes."""
+
+    def __init__(self, trace):
+        if type(trace) is not bool:
+            raise ValueError("trace must be boolean")
+        self._free: dict[tuple[int | None, str], int] = {}
+        self._busy: dict[tuple[int | None, str], int] = {}
+        self._events: list[NPUEvent] | None = [] if trace else None
+
+    @property
+    def resource_stats(self) -> tuple[NPUResourceStats, ...]:
+        return tuple(NPUResourceStats(core, unit, busy, self._free[core, unit])
+                     for (core, unit), busy in self._busy.items())
+
+    @property
+    def timeline(self) -> tuple[NPUEvent, ...]:
+        if self._events is None:
+            return ()
+        return tuple(sorted(self._events, key=lambda event: event.start_cycle))
+
+
+class EventEngine(ResourceTimeline):
     """One FIFO per (core, resource), with explicit waits and group barriers."""
 
     def __init__(self, num_cores: int = 1, *, trace: bool = False,
                  dma_channels: int = 1, dma_queue_depth: int = 0):
         if type(num_cores) is not int or num_cores < 1:
             raise ValueError("num_cores must be a positive integer")
-        if type(trace) is not bool:
-            raise ValueError("trace must be boolean")
+        super().__init__(trace)
         validate_dma(dma_channels, dma_queue_depth)
         self._channels = tuple("DMA_LD" if i == 0 else f"DMA_LD.{i}" for i in range(dma_channels))
         self._depth = dma_queue_depth
@@ -63,9 +85,6 @@ class EventEngine:
         self._output_slot: list[int | None] = [None] * num_cores
         self._cursor = [0] * num_cores  # Earliest issue time on each core.
         self._done = [0] * num_cores    # Includes outstanding asynchronous work.
-        self._free: dict[tuple[int | None, str], int] = {}
-        self._busy: dict[tuple[int | None, str], int] = {}
-        self._events: list[NPUEvent] | None = [] if trace else None
 
     def _check_core(self, core: int) -> None:
         if type(core) is not int or not 0 <= core < len(self._cursor):
@@ -77,6 +96,7 @@ class EventEngine:
         tile: tuple[int, int] | None = None, k_tile: int | None = None, slot: int | None = None,
         block: int | None = None, bundle: int | None = None, nbytes: int = 0, shared_bytes: int = 0,
         bank_stall_cycles: int = 0, reused_bytes: int = 0,
+        peer: int | None = None,
     ) -> int:
         """Reserve a unit and return the cycle when the result becomes usable.
 
@@ -115,6 +135,7 @@ class EventEngine:
                 nbytes=nbytes, shared_bytes=shared_bytes,
                 bank_stall_cycles=bank_stall_cycles, reused_bytes=reused_bytes,
                 output_slot=self._output_slot[core] if core is not None else None,
+                peer=peer,
             ))
         return ready
 
@@ -173,19 +194,6 @@ class EventEngine:
     @property
     def core_cycles(self) -> tuple[int, ...]:
         return tuple(self._done)
-
-    @property
-    def resource_stats(self) -> tuple[NPUResourceStats, ...]:
-        return tuple(NPUResourceStats(core, unit, busy, self._free[core, unit])
-                     for (core, unit), busy in self._busy.items())
-
-    @property
-    def timeline(self) -> tuple[NPUEvent, ...]:
-        # The interpreter visits independent cores in grid order. Preserve
-        # submission order for simultaneous starts, including zero-cycle waits.
-        if self._events is None:
-            return ()
-        return tuple(sorted(self._events, key=lambda event: event.start_cycle))
 
 
 def validate_dma(channels, depth):

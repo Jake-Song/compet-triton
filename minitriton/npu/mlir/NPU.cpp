@@ -125,14 +125,17 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
        number(module, "npu.write_ports", 1), number(module, "npu.bank_lanes", 16),
        bool(number(module, "npu.bank_aware"))},
       number(module, "npu.dma_channels", 1), number(module, "npu.dma_queue_depth"),
-      number(module, "npu.retain"), number(module, "npu.output_stages", 1)};
+      number(module, "npu.retain"), number(module, "npu.output_stages", 1),
+      {number(module, "npu.mesh_cols", 1), number(module, "npu.memory_node"),
+       number(module, "npu.hbm_bytes_per_cycle"), number(module, "npu.link_bytes_per_cycle", 1),
+       number(module, "npu.hop_cycles"), number(module, "npu.core_mapping")}};
   int64_t swizzle = number(module, "npu.swizzle");
   if (!problem.layout.valid() || budget <= 0 || problem.mxu <= 0 || problem.vpu <= 0 || problem.bandwidth <= 0 ||
       problem.startup < 0 || problem.bankPenalty < 0 || swizzle < (search ? -1 : 0) || swizzle > 1 ||
       problem.promotion < -1 || problem.promotion > 3 ||
       problem.channels < 1 || problem.channels > 256 || problem.depth < 0 ||
       problem.retain < -1 || problem.retain > 2 ||
-      problem.outputs < 0 || problem.outputs > 16 ||
+      problem.outputs < 0 || problem.outputs > 16 || !problem.fabric.valid(problem.cores) ||
       problem.shared < 0 || problem.sharedBandwidth <= 0 || problem.linkStartup < 0 ||
       problem.linkBandwidth <= 0 || problem.cores <= 0 ||
       std::max({problem.m, problem.n, k, problem.mxu, problem.startup, problem.linkStartup,
@@ -189,6 +192,7 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
     selected.padding = best.padding;
     selected.retain = best.retain;
     selected.outputs = best.outputs;
+    selected.mapping = best.mapping;
     scheduleGrid(problem, selected, best.balanced, &grid);
   }
   set(module, "npu.num_cores", problem.cores);
@@ -205,7 +209,11 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
   set(module, "npu.a_slots", ringSlots(problem, best, 1));
   set(module, "npu.b_slots", ringSlots(problem, best, 2));
   set(module, "npu.output_stages", best.outputs);
-  if (search || problem.promotion == -1 || problem.retain == -1 || !problem.outputs)
+  set(module, "npu.core_mapping", best.mapping);
+  if (problem.fabric.hbm)
+    module->setAttr("npu.core_order", Builder(module).getDenseI64ArrayAttr(
+                    problem.fabric.order(problem.cores, best.mapping)));
+  if (search || problem.promotion == -1 || problem.retain == -1 || !problem.outputs || problem.fabric.mapping == -1)
     set(module, "npu.estimated_cycles", best.makespan);
   else
     costs.clear();
@@ -482,6 +490,13 @@ LogicalResult compile(ModuleOp m) {
     plan["promotion"] = number(m, "npu.promotion");
     plan["retain"] = number(m, "npu.retain");
     plan["stages"] = number(m, "npu.stages");
+    plan["mapping"] = number(m, "npu.core_mapping");
+    if (auto order = m->getAttrOfType<DenseI64ArrayAttr>("npu.core_order")) {
+      Array sequence;
+      for (auto id : order.asArrayRef())
+        sequence.push_back(id);
+      plan["core_order"] = std::move(sequence);
+    }
     plan["bias_offset"] = number(m, "npu.bias_offset");
   }
   if (!costs.empty()) {
@@ -494,6 +509,8 @@ LogicalResult compile(ModuleOp m) {
                                {"bank_padding_bytes", c.padding}, {"bank_write_stall_cycles", c.writeStalls},
                                {"retain", c.retain}, {"vmem_reused_bytes", c.reused}, {"dma_queue_stall_cycles", c.queue},
                                {"output_stages", c.outputs}, {"output_wait_cycles", c.outputWait},
+                               {"mapping", c.mapping}, {"hbm_service_cycles", c.hbmService},
+                               {"noc_bytes", c.nocBytes}, {"busiest_link_cycles", c.busiestLink},
                                {"dma_wait_stall_cycles", c.wait},
                                {"epilogue_cycles", c.epilogue}, {"store_cycles", c.store},
                                {"split_k", c.split}, {"reduction_cycles", c.reduction},
