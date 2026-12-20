@@ -55,17 +55,17 @@ class NPUProgram:
     def npuasm(self) -> str:
         return self.kernel.npuasm
 
-    def __call__(self, *inputs: torch.Tensor) -> torch.Tensor:
+    def __call__(self, *inputs: torch.Tensor, trace: bool = False) -> torch.Tensor:
         if _shapes(inputs) != self.shapes:
             raise ValueError(f"Program was compiled for static shapes {self.shapes}")
         a, b, *bias = inputs
         if isinstance(self.kernel, CompiledNPUKernel):
             out = a.new_empty(a.shape)
             block = self.kernel.constexprs["BLOCK_SIZE"]
-            self.kernel.launch((a.numel() + block - 1) // block, [*inputs, out, a.numel()])
+            self.kernel.launch((a.numel() + block - 1) // block, [*inputs, out, a.numel()], trace=trace)
             return out
         out = a.new_empty((a.shape[0], b.shape[1]))
-        self.kernel.run(a, b, out, bias=bias[0] if bias else None)
+        self.kernel.run(a, b, out, bias=bias[0] if bias else None, trace=trace)
         return out
 
 

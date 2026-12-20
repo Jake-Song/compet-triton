@@ -1,0 +1,141 @@
+"""Event timing for statically ordered NPU programs.
+
+Instructions arrive in program order on each logical core. With fixed service
+times we can resolve completion tickets at issue time, without stepping through
+idle cycles. Functional execution stays in the matrix and vector interpreters.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class NPUEvent:
+    """A resource is occupied on [start_cycle, end_cycle). Its result can arrive later."""
+
+    core: int | None  # None denotes a collective transfer.
+    resource: str
+    opcode: str
+    issue_cycle: int
+    start_cycle: int
+    end_cycle: int
+    ready_cycle: int
+    tile: tuple[int, int] | None = None
+    k_tile: int | None = None
+    slot: int | None = None
+    block: int | None = None
+    bundle: int | None = None
+    nbytes: int = 0
+    shared_bytes: int = 0
+
+    @property
+    def duration(self) -> int:
+        return self.end_cycle - self.start_cycle
+
+
+@dataclass(frozen=True, slots=True)
+class NPUResourceStats:
+    core: int | None
+    resource: str
+    busy_cycles: int
+    available_cycle: int
+
+
+class EventEngine:
+    """One FIFO per (core, resource), with explicit waits and group barriers."""
+
+    def __init__(self, num_cores: int = 1, *, trace: bool = False):
+        if type(num_cores) is not int or num_cores < 1:
+            raise ValueError("num_cores must be a positive integer")
+        if type(trace) is not bool:
+            raise ValueError("trace must be boolean")
+        self._cursor = [0] * num_cores  # Earliest issue time on each core.
+        self._done = [0] * num_cores    # Includes outstanding asynchronous work.
+        self._free: dict[tuple[int | None, str], int] = {}
+        self._busy: dict[tuple[int | None, str], int] = {}
+        self._events: list[NPUEvent] | None = [] if trace else None
+
+    def _check_core(self, core: int) -> None:
+        if type(core) is not int or not 0 <= core < len(self._cursor):
+            raise ValueError("Invalid core index")
+
+    def issue(
+        self, core: int | None, resource: str, opcode: str, cycles: int, *,
+        asynchronous: bool = False, min_latency: int = 0,
+        tile: tuple[int, int] | None = None, k_tile: int | None = None, slot: int | None = None,
+        block: int | None = None, bundle: int | None = None, nbytes: int = 0, shared_bytes: int = 0,
+    ) -> int:
+        """Reserve a unit and return the cycle when the result becomes usable.
+
+        A collective (core=None) fences all cores before and after its transfer.
+        Asynchronous instructions leave the issuing core free to issue again.
+        """
+        if type(cycles) is not int or type(min_latency) is not int or cycles < 0 or min_latency < 0:
+            raise ValueError("Event duration and latency must be nonnegative integers")
+        if core is None:
+            if asynchronous:
+                raise ValueError("Collective transfers must be synchronous")
+            issue = max(self._done)
+        else:
+            self._check_core(core)
+            issue = self._cursor[core]
+
+        key = (core, resource)
+        start = max(issue, self._free.get(key, 0))
+        end = start + cycles
+        ready = max(end, issue + min_latency)
+        self._free[key] = end
+        self._busy[key] = self._busy.get(key, 0) + cycles
+        if core is None:
+            self._cursor = [ready] * len(self._cursor)
+            self._done = self._cursor.copy()
+        else:
+            self._done[core] = max(self._done[core], ready)
+            if not asynchronous:
+                self._cursor[core] = ready
+        if self._events is not None:
+            self._events.append(NPUEvent(
+                core, resource, opcode, issue, start, end, ready,
+                tile=tile, k_tile=k_tile, slot=slot, block=block, bundle=bundle,
+                nbytes=nbytes, shared_bytes=shared_bytes,
+            ))
+        return ready
+
+    def wait(self, core: int, ready: int, *, tile: tuple[int, int] | None = None,
+             k_tile: int | None = None, slot: int | None = None) -> int:
+        """Wait for one completion ticket. Other requests may still be in flight."""
+        self._check_core(core)
+        if type(ready) is not int or ready < 0:
+            raise ValueError("Expected a nonnegative completion cycle")
+        stall = max(0, ready - self._cursor[core])
+        self.issue(core, "CTRL", "npu.wait", stall, tile=tile, k_tile=k_tile, slot=slot)
+        return stall
+
+    def barrier(self, cores: tuple[int, ...] | list[int]) -> None:
+        """Retire all pending events in a VLIW bundle or a Split-K group."""
+        if not cores:
+            raise ValueError("A barrier requires at least one core")
+        ready = 0
+        for i in cores:
+            self._check_core(i)
+            ready = max(ready, self._done[i])
+        for i in cores:
+            self._cursor[i] = self._done[i] = ready
+
+    @property
+    def core_cycles(self) -> tuple[int, ...]:
+        return tuple(self._done)
+
+    @property
+    def resource_stats(self) -> tuple[NPUResourceStats, ...]:
+        return tuple(NPUResourceStats(core, unit, busy, self._free[core, unit])
+                     for (core, unit), busy in self._busy.items())
+
+    @property
+    def timeline(self) -> tuple[NPUEvent, ...]:
+        # The interpreter visits independent cores in grid order. Preserve
+        # submission order for simultaneous starts, including zero-cycle waits.
+        if self._events is None:
+            return ()
+        return tuple(sorted(self._events, key=lambda event: event.start_cycle))

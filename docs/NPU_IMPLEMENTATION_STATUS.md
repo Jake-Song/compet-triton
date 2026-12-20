@@ -84,7 +84,7 @@
 | 레이아웃 전파 | 미구현 | 인접 연산이 같은 물리 레이아웃을 공유하도록 결정해야 한다. |
 | 레이아웃 변환 제거 | 미구현 | 중복 재배열을 제거하거나 생산자가 소비자의 레이아웃으로 직접 쓰게 해야 한다. |
 
-근거는 [레이아웃 패스](../minitriton/npu/mlir/NPU.cpp#L207), [뱅크 충돌 분석](../minitriton/ir/matmul_ir.py#L41), [VMEM 쓰기와 읽기](../minitriton/npu/matmul_simulator.py#L77)에서 확인할 수 있다.
+근거는 [레이아웃 패스](../minitriton/npu/mlir/NPU.cpp#L207), [뱅크 충돌 분석](../minitriton/ir/matmul_ir.py#L41), [VMEM 쓰기와 읽기](../minitriton/npu/matmul_simulator.py#L76)에서 확인할 수 있다.
 
 <a id="l6"></a>
 ## L6. 데이터 이동
@@ -105,7 +105,7 @@
 같은 M 구간에서 N 방향으로 출력 타일 두 개를 계산하면 두 타일이 A를 공유한다.
 A를 공유 SRAM에 올리면 같은 그룹에서 A를 HBM에서 한 번만 읽는다. 그룹을 바꾸면 공유 SRAM을 덮어쓴다.
 
-근거는 [DMA 연산 정의](../minitriton/npu/mlir/NPUOps.td#L45), [프리페치와 누산](../minitriton/npu/mlir/NPU.cpp#L242), [출력 타일별 DMA 처리](../minitriton/npu/matmul_simulator.py#L123)에서 확인할 수 있다.
+근거는 [DMA 연산 정의](../minitriton/npu/mlir/NPUOps.td#L45), [프리페치와 누산](../minitriton/npu/mlir/NPU.cpp#L242), [출력 타일별 DMA 처리](../minitriton/npu/matmul_simulator.py#L126)에서 확인할 수 있다.
 
 <a id="l7"></a>
 ## L7. 실행 스케줄링
@@ -216,22 +216,25 @@ A를 공유하면 HBM 읽기가 43.75% 줄어든다. 16 B/사이클에서는 총
 
 ## 다음 구현 순서 제안
 
-현재 시뮬레이터에서 결과를 확인하기 쉬운 작업부터 정렬했다. 순위는 개발 제안이며 성능 개선 폭은 아직 검증하지 않았다.
+행렬곱과 벡터가 공통 [이벤트 엔진](../minitriton/npu/events.py)을 사용한다. [회귀 테스트](../tests/test_npu_events.py)는 자원별 실행 순서, DMA 완료 시각, 코어 간 동기화와 벡터 번들 경계를 확인한다.
+다음 순위는 개발 제안이며 성능 개선 폭은 아직 검증하지 않았다.
 
 | 순위 | 작업 | 계층 | 시뮬레이터에 필요한 변경 | 우선 확인할 지표 |
 |---:|---|---|---|---|
-| 1 | VMEM 내 출력 타일 간 입력 재사용 | L6 | 타일 간 VMEM 버퍼 유지와 재로드 횟수 집계 | A/B 재로드 횟수, HBM 바이트, 총 사이클 |
-| 2 | 뱅크를 고려한 버퍼 배치 | L5 | 여러 버퍼의 동시 접근과 포트 경합 모델 추가 | 뱅크 충돌 대기 사이클 |
-| 3 | MXU·VPU·출력 DMA 중첩 | L7 | 유닛별 실행 시각과 출력 버퍼 수명 추적 | 전체 완료 시간, 유닛별 유휴 시간 |
+| 1 | 뱅크를 고려한 버퍼 배치 | L5 | 여러 버퍼의 동시 접근과 포트 경합 모델 추가 | 뱅크 충돌 대기 사이클 |
+| 2 | VMEM 내 출력 타일 간 입력 재사용 | L6 | 타일 간 VMEM 버퍼 유지와 재로드 횟수 집계 | A/B 재로드 횟수, HBM 바이트, 총 사이클 |
+| 3 | MXU·VPU·출력 DMA 중첩 | L7 | 출력 타일 간 의존성과 누산기·출력 버퍼 수명 추적 | 전체 완료 시간, 유닛별 유휴 시간 |
 | 4 | 자원 기반 스케줄링 | L7 | DMA 채널, 큐 깊이, 공유 포트 모델 추가 | 자원 대기 시간과 총 사이클 |
 | 5 | 물리 코어 배치 | L8 | 코어 좌표와 공유 대역폭 경합 모델 추가 | 가장 늦게 끝나는 코어의 완료 시간과 부하 편차 |
 | 6 | NoC 라우팅 | L8 | 네트워크 연결 구조와 링크 경합 모델 추가 | 링크별 전송량, 통신 대기 시간 |
 
 ## 현재 확인할 수 있는 성능 지표
 
+두 경로 모두 `resource_stats`로 자원별 점유 시간을 제공한다. 실행할 때 `trace=True`를 지정하면 [자원별 타임라인](NPU_SIMULATOR_SPECS.md#timeline)을 확인할 수 있다.
+
 | 경로 | 실행 후 통계 | 해석 시 주의할 점 |
 |---|---|---|
 | [행렬곱 MXU](../minitriton/npu/matmul_simulator.py) | `kernel.last_stats`에서 코어별 완료 시각, 연산과 대기, 합산 비용, HBM 전송량, VMEM과 공유 SRAM 사용량 확인 | `mxu_utilization`은 전체 코어 가용 시간 대비 MXU 연산 시간의 비율이다. `useful_mac_ratio`로 패딩 영향을 확인한다. |
-| [벡터 VPU](../minitriton/npu/simulator.py#L24) | `kernel.last_sim_stats`에서 DMA 읽기·쓰기, 입력 재전송, 스필 전송량과 비용, 벡터 연산 수와 사이클 확인. `kernel.memory_plan`에 수명, 최대 동시 사용량, 정렬 여백과 스필 공간 기록 | 한 번들의 시간은 로드, 벡터 연산, 저장 중 가장 긴 시간으로 계산한다. 실제 포트 경합은 반영하지 않는다. |
+| [벡터 VPU](../minitriton/npu/simulator.py#L25) | `kernel.last_sim_stats`에서 DMA 읽기·쓰기, 입력 재전송, 스필 전송량과 비용, 벡터 연산 수와 사이클 확인. `kernel.memory_plan`에 수명, 최대 동시 사용량, 정렬 여백과 스필 공간 기록 | 한 번들의 시간은 로드, 벡터 연산, 저장 중 가장 긴 시간으로 계산한다. 실제 포트 경합은 반영하지 않는다. |
 
 행렬곱의 `dma_wait_stall_cycles`는 **입력 DMA 완료를 기다린 시간**이다. bias 로드 비용은 후처리에 포함되고 결과 저장 비용은 총 사이클에 포함된다. 두 시뮬레이터의 사이클 수는 모두 가상 하드웨어 설정에 따른 추정치다.

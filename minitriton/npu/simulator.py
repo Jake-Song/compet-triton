@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
 from minitriton.npu.codegen import _BINARY_MAGIC
+from minitriton.npu.events import EventEngine, NPUEvent, NPUResourceStats
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,8 @@ class NPUSimStats:
     spill_bytes_read: int = 0
     spill_cycles: int = 0
     input_reread_bytes: int = 0
+    resource_stats: tuple[NPUResourceStats, ...] = ()
+    timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
 
     @property
     def pipeline_speedup(self) -> float:
@@ -65,6 +68,8 @@ class NPURuntime:
         grid: tuple[int, int, int],
         param_names: list[str],
         runtime_args: list[Any],
+        *,
+        trace: bool = False,
     ) -> NPUSimStats:
         prog = self._decode_binary(binary)
         target = prog["target"]
@@ -117,8 +122,7 @@ class NPURuntime:
                 raise MemoryError(f"VMEM out-of-bounds access: [{offset}, {end}) > {vmem_cap}")
             return np.frombuffer(vmem, dtype=np.float32, count=n, offset=offset)
 
-        total_vliw_cycles = 0
-        total_seq_cycles = 0
+        engine = EventEngine(trace=trace)
         dma_bytes_read = 0
         dma_bytes_written = 0
         vpu_vector_ops = 0
@@ -129,11 +133,9 @@ class NPURuntime:
             block_base = pid * block_size
 
             for bundle in prog["bundles"]:
-                # Cycle accounting for this VLIW bundle:
-                # DMA_LD, VPU, and DMA_ST execute in parallel inside the same bundle!
-                ld_cycles = 0
-                vpu_cycles = 0
-                st_cycles = 0
+                # All units issue from the same cursor. The engine serializes
+                # operations on each unit and the barrier retires the bundle.
+                step = bundle["step"]
 
                 # Snapshot reads/writes within a VLIW bundle (in hardware, all units read
                 # their disjoint ping-pong VMEM slots concurrently before SYNC.BARRIER).
@@ -164,7 +166,7 @@ class NPURuntime:
                         raise NotImplementedError(f"Unsupported VPU op: {opc}")
                     n_vec_insts = math.ceil(n / vpu_width)
                     vpu_vector_ops += n_vec_insts
-                    vpu_cycles += vpu_lat + n_vec_insts
+                    engine.issue(0, "VPU", opc, vpu_lat + n_vec_insts, asynchronous=True, block=pid, bundle=step)
 
                 # 2. Store to the output or a private HBM spill slot.
                 for st in bundle["dma_stores"]:
@@ -174,7 +176,9 @@ class NPURuntime:
                         nbytes = len(region) * 4
                         cycles = dma_startup + math.ceil(nbytes / dma_bw)
                         dma_bytes_written += nbytes
-                        st_cycles += cycles
+                        opcode = "npu.spill" if "spill_offset" in st else "npu.dma_store"
+                        engine.issue(0, "DMA_ST", opcode, cycles, asynchronous=True,
+                                     block=pid, bundle=step, nbytes=nbytes)
                         if "spill_offset" in st:
                             spill_written += nbytes
                             spill_cycles += cycles
@@ -189,17 +193,18 @@ class NPURuntime:
                         nbytes = len(region) * 4
                         cycles = dma_startup + math.ceil(nbytes / dma_bw)
                         dma_bytes_read += nbytes
-                        ld_cycles += cycles
+                        opcode = "npu.reload" if "spill_offset" in ld else "npu.dma_load"
+                        if ld.get("reread"):
+                            opcode = "npu.reread"
+                        engine.issue(0, "DMA_LD", opcode, cycles, asynchronous=True,
+                                     block=pid, bundle=step, nbytes=nbytes)
                         if "spill_offset" in ld:
                             spill_read += nbytes
                             spill_cycles += cycles
                         if ld.get("reread"):
                             reread += nbytes
 
-                # In VLIW, concurrent units overlap: bundle latency = max(units)
-                total_vliw_cycles += max(ld_cycles, vpu_cycles, st_cycles)
-                # Without VLIW / double-buffering, all three run sequentially
-                total_seq_cycles += ld_cycles + vpu_cycles + st_cycles
+                engine.barrier((0,))
 
         # Copy results back into original PyTorch tensors (CPU or CUDA) if applicable
         for pname, orig_torch in torch_outputs.items():
@@ -207,10 +212,11 @@ class NPURuntime:
 
             orig_torch.copy_(torch.from_numpy(hbm[pname]).to(device=orig_torch.device, dtype=orig_torch.dtype))
 
+        resources = engine.resource_stats
         return NPUSimStats(
             blocks_executed=num_blocks,
-            vliw_cycles=total_vliw_cycles,
-            unpipelined_cycles=total_seq_cycles,
+            vliw_cycles=engine.core_cycles[0],
+            unpipelined_cycles=sum(unit.busy_cycles for unit in resources),
             dma_bytes_read=dma_bytes_read,
             dma_bytes_written=dma_bytes_written,
             vpu_vector_ops=vpu_vector_ops,
@@ -221,4 +227,6 @@ class NPURuntime:
             spill_bytes_read=spill_read,
             spill_cycles=spill_cycles,
             input_reread_bytes=reread,
+            resource_stats=resources,
+            timeline=engine.timeline,
         )

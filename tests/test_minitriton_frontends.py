@@ -38,8 +38,10 @@ def test_same_linalg_and_npu_execution(shape):
         assert asm.index("MXU.MATMUL") < asm.index("VPU.VADD") < asm.index("VPU.VMAX") < asm.index("DMA.ST")
         assert asm.count("DMA.ST") == 1
         for args in (data, (-data[0], data[1], data[2] + 1)):
-            torch.testing.assert_close(program(*args), model(*args), atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(program(*args, trace=True), model(*args), atol=1e-4, rtol=1e-4)
         assert program.kernel.last_stats.epilogue_cycles > 0
+        assert program.kernel.last_stats.timeline[-1].resource == "DMA_ST"
+    assert graph.kernel.last_stats.timeline == kernel.kernel.last_stats.timeline
     assert graph.kernel.ir.num_stages == min(3, (shape[2] + 15) // 16)
 
 
@@ -178,12 +180,14 @@ def test_vector_paths(affine):
     assert any(s.pass_name == "linalg.to_npu" for s in graph.pass_trace)
     assert graph.kernel.binary == kernel.kernel.binary
     for program in (graph, kernel):
-        torch.testing.assert_close(program(*data), model(*data), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(program(*data, trace=True), model(*data), atol=1e-6, rtol=1e-6)
         stats = program.kernel.last_sim_stats
+        assert stats.timeline[-1].resource == "DMA_ST"
         assert stats.dma_bytes_read == len(data) * n * 4
         assert stats.dma_bytes_written == n * 4
         if affine:
             assert "VPU.VFMA" in program.kernel.npuasm
+    assert graph.kernel.last_sim_stats.timeline == kernel.kernel.last_sim_stats.timeline
 
 
 def test_native_tile_selection_with_small_vmem():

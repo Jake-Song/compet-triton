@@ -10,6 +10,7 @@ MXU만 16×16에서 64×64로 키울 때는 1.68배, HBM 대역폭도 64에서 2
 - [행렬곱 실행 결과](#results)에서 [MXU와 HBM 조합](#mxu-hbm), [코어 수와 VMEM](#cores-vmem), [DMA와 뱅크 충돌](#dma-banks)을 비교한다.
 - [공유 SRAM과 코어 간 통신](#sharing)에서 입력 배치와 Split-K 분할 수를 비교한다.
 - [벡터 실행 결과](#vector-results)에서 연산과 DMA의 중첩, VMEM 부족에 따른 스필 비용을 확인한다.
+- [자원별 타임라인](#timeline)에서 명령 발행, 전송, 결과 준비와 대기 시간을 구분한다.
 - [모델의 한계](#limits)에서 고정된 가정과 통계 해석 방법을 확인한다.
 
 <a id="config"></a>
@@ -113,7 +114,7 @@ VMEM 바이트     = 4 × (BM × BN + max(입력 링 원소 수, bias 원소 수
 | 32×32 | 1,024 | 4× | 2,768 | 64×64×32 / 2 | 1,508 | 1.68× |
 | 64×64 | 4,096 | 16× | 2,720 | 64×64×64 / 1 | 1,508 | 1.68× |
 
-**MXU가 빨라지면 DMA 대기가 더 많이 드러난다.** [행렬 시뮬레이터](../minitriton/npu/matmul_simulator.py#L123)는
+**MXU가 빨라지면 DMA 대기가 더 많이 드러난다.** [행렬 시뮬레이터](../minitriton/npu/matmul_simulator.py#L126)는
 K 타일마다 `ceil(실행 MAC 수 / D²)`로 연산 비용을 계산한다. 타일을 고정하고 D를 16에서 32로 키우면
 연산은 2,048 → 512, 입력 대기는 832 → 1,600, 저장은 656 → 656이다.
 타일을 다시 고르면 출력 타일이 4개에서 1개로 줄고 HBM 읽기도 131,072 B에서 65,536 B로 줄어든다.
@@ -243,7 +244,7 @@ A 전체가 `32 × 256 × 4 = 32,768 B`여서 공유 SRAM에 들어가고, 출�
 
 **Split-K**는 출력 타일 하나를 여러 코어에 나눌 때 유용하다.
 `M=N=32, K=512`, 4코어에서 타일 `32×32×16`, 2슬롯과 XOR을 고정하고 K 분할 수만 탐색했다.
-[부분합 하나의 병합 비용](../minitriton/npu/matmul_simulator.py#L180)은 출력 원소 수가 E일 때
+[부분합 하나의 병합 비용](../minitriton/npu/matmul_simulator.py#L181)은 출력 원소 수가 E일 때
 `통신 시작 지연 + ceil(4E / 통신 대역폭) + ceil(E / VPU 폭)`이다.
 기본 통신 사양에서 4분할의 병합 비용은 `3 × (20 + 32 + 8) = 180`사이클이다.
 
@@ -263,7 +264,7 @@ A 전체가 `32 × 256 × 4 = 32,768 B`여서 공유 SRAM에 들어가고, 출�
 ### 벡터에서 VPU 폭을 늘려도 시간이 같은 경우
 
 [`branches`](../examples/npu_memory.py#L9)에 FP32 원소 4,096개를 넣고 `BLOCK_SIZE=1024`로 네 블록을 실행했다.
-[벡터 시뮬레이터](../minitriton/npu/simulator.py#L126)는 각 번들에서 로드, VPU, 저장의 유닛별 소요 시간 중 최댓값을 취한다.
+[벡터 시뮬레이터](../minitriton/npu/simulator.py#L135)는 각 번들에서 로드, VPU, 저장의 유닛별 소요 시간 중 최댓값을 취한다.
 각 유닛에 속한 여러 명령의 시간은 합산한다.
 
 속도 배수는 기본 사양의 중첩 실행 시간인 864사이클을 각 행의 중첩 실행 사이클로 나눈 값이다.
@@ -304,6 +305,46 @@ VPU 폭을 두 배로 늘리면 25사이클로 줄어도 DMA가 36사이클을 �
 
 2,560 B에서는 입력 주소를 재사용해도 연산과 DMA를 겹칠 수 있다. 1,024 B에서는 중간값을 HBM에 저장했다가
 다시 읽는다. [메모리 관리 검증 결과](NPU_IMPLEMENTATION_STATUS.md#l4-results)에서 임시 저장 공간과 전송량을 비교할 수 있다.
+
+<a id="timeline"></a>
+## 자원별 타임라인
+
+[이벤트 엔진](../minitriton/npu/events.py)은 컴파일된 명령 순서에 따라 자원별 점유 구간과 결과 준비 시각을 계산한다.
+모든 실행에서 `stats.resource_stats`로 코어·자원별 누적 점유 시간(`busy_cycles`)과 마지막 점유 종료 시각(`available_cycle`)을 확인할 수 있다.
+실행할 때 `trace=True`를 주면 `stats.timeline`에 시작 시각순으로 상세 기록도 남는다. 기본값은 빈 튜플이다.
+
+```python
+import numpy as np
+import minitriton as mt
+
+kernel = mt.compile_npu_matmul(32, 32, 64, num_stages=3)
+a = np.ones((32, 64), dtype=np.float32)
+out = np.empty((32, 32), dtype=np.float32)
+stats = kernel.run(a, a.T, out, trace=True)
+np.testing.assert_array_equal(out, 64)
+assert stats.total_cycles == 520
+for e in stats.timeline:
+    print(e.core, e.resource, e.k_tile, e.issue_cycle, e.start_cycle, e.end_cycle, e.ready_cycle)
+```
+
+| 자원 | K 타일 | 발행 | 점유 시작 | 점유 종료 | 결과 준비 |
+|---|---:|---:|---:|---:|---:|
+| DMA_LD | 0 | 0 | 0 | 64 | 100 |
+| CTRL (대기) | 0 | 0 | 0 | 100 | 100 |
+| DMA_LD | 1 | 0 | 64 | 128 | 128 |
+| MXU | 0 | 100 | 100 | 164 | 164 |
+
+처음 네 이벤트다. 첫 DMA는 4,096 B를 64 B/사이클로 전송한다. 64사이클에 포트가 비어 두 번째 전송이 시작된다.
+첫 입력은 시작 지연 때문에 100사이클에 준비된다. MXU가 이 입력을 사용할 때 두 번째 전송과 28사이클 겹친다.
+행렬 입력 DMA의 준비 시각은 `max(점유 종료, 발행 + HBM 시작 지연)`이다. 공유 SRAM에서만 읽으면 HBM 시작 지연은 0이다.
+
+- 행렬곱은 `tile=(pid_m, pid_n)`, `k_tile`, `slot`으로 명령을 구분한다. `nbytes`는 전송량이고 `shared_bytes`는 그중 공유 SRAM에서 읽은 양이다.
+  `core=None`인 패널 적재는 전체 코어를 동기화한다. Split-K는 참여 코어끼리 동기화하며 소유 코어가 부분합을 병합하고 후처리와 저장을 수행한다.
+- 벡터는 컴파일한 커널의 `kernel.launch(grid, runtime_args, trace=True)`를 호출한다. 같은 `block`과 `bundle`의 명령은 함께 발행된다.
+  같은 자원은 순차 실행하고 가장 늦게 끝난 명령까지 기다린 뒤 다음 번들을 발행한다.
+- PyTorch·Triton 경로에서는 `program(*inputs, trace=True)`를 실행하고 `program.kernel.last_stats` 또는 `program.kernel.last_sim_stats`를 읽는다.
+- MXU 점유 시간에는 뱅크 충돌 대기가 포함된다. `CTRL`은 입력 DMA를 기다린 구간이며 대기가 없으면 길이가 0이다.
+  자원별 구간은 겹칠 수 있으므로 총 실행 시간은 행렬곱의 `total_cycles`, 벡터의 `vliw_cycles`로 확인한다.
 
 <a id="limits"></a>
 ## 모델의 한계와 통계 읽기

@@ -117,8 +117,9 @@ class CompiledNPUMatMul:
     def npuir(self) -> str:
         return self.pass_trace[-1].ir_text
 
-    def run(self, a: Any, b: Any, c: Any, *, bias: Any = None) -> NPUMatMulStats:
-        stats = simulate_npu_matmul(self, a, b, c, bias=bias)
+    def run(self, a: Any, b: Any, c: Any, *, bias: Any = None, trace: bool = False) -> NPUMatMulStats:
+        """Execute the grid. Set trace=True to retain per-instruction resource timings."""
+        stats = simulate_npu_matmul(self, a, b, c, bias=bias, trace=trace)
         self.last_stats = stats
         return stats
 

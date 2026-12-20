@@ -1,14 +1,15 @@
-"""Execute the verified output grid with independent logical NPU core clocks."""
+"""Execute the verified output grid on the NPU event engine."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from minitriton.ir.matmul_ir import analyze_sram_bank_conflicts
+from minitriton.npu.events import EventEngine, NPUEvent, NPUResourceStats
 
 if TYPE_CHECKING:
     from minitriton.npu.matmul_npu import CompiledNPUMatMul
@@ -42,6 +43,8 @@ class NPUMatMulStats:
     useful_macs: int = 0
     executed_macs: int = 0
     mxu_tiles: int = 0
+    resource_stats: tuple[NPUResourceStats, ...] = ()
+    timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
 
     @property
     def useful_mac_ratio(self) -> float:
@@ -83,19 +86,19 @@ def _load(buf, indices, src, shape):
 
 
 class _Simulator:
-    def __init__(self, kernel):
+    def __init__(self, kernel, *, trace):
         self.kernel = kernel
         self.ir, self.hw = kernel.ir, kernel.hw
-        self.clocks = [0] * self.hw.num_cores
+        self.engine = EventEngine(self.hw.num_cores, trace=trace)
         self.counts = [0] * self.hw.num_cores
-        self.vmem = [bytearray(kernel.total_vmem_bytes) for _ in self.clocks]
+        self.vmem = [bytearray(kernel.total_vmem_bytes) for _ in range(self.hw.num_cores)]
         self.shared = None
         self.shared_read = 0
         self.compute = self.wait = self.bank = self.epilogue = self.store = 0
         self.reduce = self.reduce_bytes = self.stage = self.peak_shared = 0
         self.read = self.written = self.macs = self.microtiles = 0
 
-    def stage_panels(self, a, b):
+    def stage_panels(self, a, b, tile):
         # A barrier protects the single shared allocation between groups.
         grid = self.kernel.grid
         a_bytes = a.nbytes if grid.promote_a else 0
@@ -106,7 +109,7 @@ class _Simulator:
         self.read += size
         cycles = self.hw.dma_startup_cycles + _ceil(size, self.hw.dma_bytes_per_cycle)
         self.stage += cycles
-        self.clocks = [max(self.clocks) + cycles] * self.hw.num_cores
+        self.engine.issue(None, "SHARED_DMA", "npu.stage", cycles, tile=tile, nbytes=size)
         # The first group is the largest. Reuse its storage for every edge group.
         if self.shared is None:
             self.shared = bytearray(size)
@@ -120,21 +123,18 @@ class _Simulator:
             b = rhs
         return a, b
 
-    def partition(self, core, schedule, a, b, rows, cols):
+    def partition(self, core, schedule, a, b, rows, cols, tile):
         hw, ir, kernel = self.hw, self.ir, self.kernel
         bm, bn, bk = ir.block_m, ir.block_n, ir.block_k
         vmem = self.vmem[core]
         acc = _view(vmem, kernel.c_acc_offset, bm, bn)[:rows, :cols]
         acc.fill(0)
-        clock = bus = self.clocks[core]
         ready = {}
         self.counts[core] += 1
         for step in schedule:
             t, slot = step.tile, step.slot
             if step.opcode == "npu.wait":
-                stall = max(0, ready.pop(t) - clock)
-                self.wait += stall
-                clock += stall
+                self.wait += self.engine.wait(core, ready.pop(t), tile=tile, k_tile=t, slot=slot)
                 continue
             start = t * bk
             width = min(bk, ir.k - start) if kernel.grid.shrink else bk
@@ -153,9 +153,11 @@ class _Simulator:
                 self.read += direct
                 self.shared_read += shared
                 startup = hw.dma_startup_cycles if direct else 0
-                bus = (max(bus, clock) + _ceil(direct, hw.dma_bytes_per_cycle)
-                       + _ceil(shared, hw.shared_bytes_per_cycle))
-                ready[t] = max(clock + startup, bus)
+                transfer = _ceil(direct, hw.dma_bytes_per_cycle) + _ceil(shared, hw.shared_bytes_per_cycle)
+                ready[t] = self.engine.issue(
+                    core, "DMA_LD", step.opcode, transfer, asynchronous=True, min_latency=startup,
+                    tile=tile, k_tile=t, slot=slot, nbytes=direct + shared, shared_bytes=shared,
+                )
                 continue
             if step.opcode != "npu.mxu_matmul":
                 raise ValueError(f"Unknown matrix instruction {step.opcode}")
@@ -173,28 +175,26 @@ class _Simulator:
             self.macs += macs
             self.compute += compute
             self.bank += penalty
-            clock += compute + penalty
-        self.clocks[core] = clock
+            self.engine.issue(core, "MXU", step.opcode, compute + penalty, tile=tile, k_tile=t, slot=slot)
         return acc
 
-    def finish(self, ids, partials, bias, out):
+    def finish(self, ids, partials, bias, out, tile):
         hw, ep = self.hw, self.kernel.epilogue
         acc = partials[0]
+        owner = ids[0]
         vpu = _ceil(acc.size, hw.vpu_width)
         if len(ids) > 1:
+            self.engine.barrier(ids)
+            size = acc.nbytes
+            transfer = hw.interconnect_startup_cycles + _ceil(size, hw.interconnect_bytes_per_cycle)
             for partial in partials[1:]:
                 acc += partial
-            size = acc.nbytes
-            cycles = (len(ids) - 1) * (hw.interconnect_startup_cycles +
-                                       _ceil(size, hw.interconnect_bytes_per_cycle) + vpu)
-            self.reduce += cycles
-            self.reduce_bytes += (len(ids) - 1) * size
-            barrier = max(self.clocks[i] for i in ids) + cycles
-            for core in ids:
-                self.clocks[core] = barrier
+                self.engine.issue(owner, "INTERCONNECT", "npu.reduce", transfer, tile=tile, nbytes=size)
+                self.engine.issue(owner, "VPU", "npu.reduce", vpu, tile=tile)
+                self.reduce += transfer + vpu
+                self.reduce_bytes += size
+            self.engine.barrier(ids)
 
-        owner = ids[0]
-        extra = 0
         if bias is not None:
             # The owner's now-dead input ring holds the bias.
             rows, cols = acc.shape
@@ -203,17 +203,20 @@ class _Simulator:
             buf[:out.shape[0], :out.shape[1]] = bias
             acc += buf
             self.read += buf.nbytes
-            extra += hw.dma_startup_cycles + _ceil(buf.nbytes, hw.dma_bytes_per_cycle) + vpu
+            load = hw.dma_startup_cycles + _ceil(buf.nbytes, hw.dma_bytes_per_cycle)
+            self.engine.issue(owner, "DMA_LD", "npu.dma_load_bias", load, tile=tile, nbytes=buf.nbytes)
+            self.engine.issue(owner, "VPU", "npu.vpu_bias", vpu, tile=tile)
+            self.epilogue += load + vpu
         if ep.activation != "none":
             maximum = np.fmax if ep.activation == "maxnum" else np.maximum
             maximum(acc, 0, out=acc)
-            extra += vpu
+            self.engine.issue(owner, "VPU", "npu.vpu_relu", vpu, tile=tile)
+            self.epilogue += vpu
         out[:] = acc[:out.shape[0], :out.shape[1]]
         store = hw.dma_startup_cycles + _ceil(acc.nbytes, hw.dma_bytes_per_cycle)
         self.written += acc.nbytes
         self.store += store
-        self.epilogue += extra
-        self.clocks[owner] += extra + store
+        self.engine.issue(owner, "DMA_ST", "npu.dma_store_2d", store, tile=tile, nbytes=acc.nbytes)
 
     def run(self, a, b, out, bias):
         hw, ir, grid = self.hw, self.ir, self.kernel.grid
@@ -222,23 +225,25 @@ class _Simulator:
         panel = None
         lhs, rhs, base_m, base_n = a, b, 0, 0
         for pm, pn, *ids in grid.jobs(ir):
+            tile = (pm, pn)
             if (grid.promote_a or grid.promote_b) and panel != (pm // gm, pn // gn):
                 panel = pm // gm, pn // gn
                 base_m, base_n = panel[0] * gm * bm, panel[1] * gn * bn
-                lhs, rhs = self.stage_panels(a[base_m:base_m + gm * bm], b[:, base_n:base_n + gn * bn])
+                lhs, rhs = self.stage_panels(a[base_m:base_m + gm * bm], b[:, base_n:base_n + gn * bn], tile)
             r, c = pm * bm, pn * bn
             x = lhs[r - base_m:r - base_m + bm]
             y = rhs[:, c - base_n:c - base_n + bn]
             dst = out[r:r+bm, c:c+bn]
             rows, cols = dst.shape if grid.shrink else (bm, bn)
-            partials = [self.partition(core, steps, x, y, rows, cols)
+            partials = [self.partition(core, steps, x, y, rows, cols, tile)
                         for core, steps in zip(ids, grid.partitions, strict=True)]
             tile_bias = None
             if bias is not None:
                 tile_bias = bias[c:c+bn] if bias.ndim == 1 else bias[r:r+bm, c:c+bn]
-            self.finish(ids, partials, tile_bias, dst)
+            self.finish(ids, partials, tile_bias, dst, tile)
+        clocks = self.engine.core_cycles
         return NPUMatMulStats(
-            total_cycles=max(self.clocks), core_cycles=tuple(self.clocks), core_tile_counts=tuple(self.counts),
+            total_cycles=max(clocks), core_cycles=clocks, core_tile_counts=tuple(self.counts),
             mxu_compute_cycles=self.compute, bank_conflict_stall_cycles=self.bank, dma_wait_stall_cycles=self.wait,
             bank_conflicts_a=ir.bank_conflicts_a_after, bank_conflicts_b=ir.bank_conflicts_b_after,
             vmem_used_bytes=self.kernel.total_vmem_bytes, vmem_capacity_bytes=hw.vmem_size_bytes,
@@ -248,11 +253,12 @@ class _Simulator:
             shared_bytes_read=self.shared_read, memory_policy=grid.memory_policy,
             hbm_bytes_read=self.read, hbm_bytes_written=self.written, useful_macs=ir.m * ir.n * ir.k,
             executed_macs=self.macs, mxu_tiles=self.microtiles,
+            resource_stats=self.engine.resource_stats, timeline=self.engine.timeline,
         )
 
 
 def simulate_npu_matmul(compiled: CompiledNPUMatMul, a_in: Any, b_in: Any, c_out: Any,
-                        *, bias: Any = None) -> NPUMatMulStats:
+                        *, bias: Any = None, trace: bool = False) -> NPUMatMulStats:
     def to_np(x):
         if hasattr(x, "detach") and hasattr(x, "cpu") and hasattr(x, "numpy"):
             return x.detach().cpu().numpy().astype(np.float32, copy=True)
@@ -267,7 +273,7 @@ def simulate_npu_matmul(compiled: CompiledNPUMatMul, a_in: Any, b_in: Any, c_out
     expected_bias = {"none": None, "column": (ir.n,), "matrix": (ir.m, ir.n)}[compiled.epilogue.bias]
     if (None if bias_arr is None else bias_arr.shape) != expected_bias:
         raise ValueError(f"Expected bias shape {expected_bias}")
-    stats = _Simulator(compiled).run(a, b, out, bias_arr)
+    stats = _Simulator(compiled, trace=trace).run(a, b, out, bias_arr)
     if hasattr(c_out, "detach"):
         import torch
 

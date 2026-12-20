@@ -41,7 +41,9 @@ class CompiledNPUKernel:
     last_sim_stats: NPUSimStats | None = None
     memory_plan: VectorMemoryPlan | None = None
 
-    def launch(self, grid: tuple[int, ...] | int, runtime_args: list[Any], sync: bool = True) -> NPUSimStats:
+    def launch(self, grid: tuple[int, ...] | int, runtime_args: list[Any], sync: bool = True,
+               *, trace: bool = False) -> NPUSimStats:
+        """Execute VLIW bundles. Set trace=True to retain per-instruction resource timings."""
         if isinstance(grid, int):
             g = (grid, 1, 1)
         elif len(grid) == 1:
@@ -51,7 +53,7 @@ class CompiledNPUKernel:
         else:
             g = (int(grid[0]), int(grid[1]), int(grid[2]))
 
-        stats = NPURuntime().execute(self.binary, g, self.runtime_param_names, runtime_args)
+        stats = NPURuntime().execute(self.binary, g, self.runtime_param_names, runtime_args, trace=trace)
         self.last_sim_stats = stats
         return stats
 
