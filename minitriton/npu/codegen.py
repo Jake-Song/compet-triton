@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
 from minitriton.npu.ir import NPUModule
@@ -136,6 +136,8 @@ def emit_npu_assembly_and_binary(mod: NPUModule) -> NPUProgramArtifact:
             "dma_bytes_per_cycle": mod.target.dma_bytes_per_cycle,
             "dma_startup_cycles": mod.target.dma_startup_cycles,
             "vpu_op_latency": mod.target.vpu_op_latency,
+            "sram": asdict(mod.target.sram) if mod.target.sram else None,
+            "bank_conflict_penalty": mod.target.bank_conflict_penalty,
         },
         "block_size": mod.block_size,
         "hbm_params": mod.hbm_params,

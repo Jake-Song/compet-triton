@@ -31,6 +31,8 @@ class MatMulCost:
     memory_policy: str = "direct"
     shared_sram_bytes: int = 0
     hbm_bytes_read: int = 0
+    bank_padding_bytes: int = 0
+    bank_write_stall_cycles: int = 0
 
     @property
     def total_cycles(self) -> int:
@@ -103,6 +105,8 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
                    shared_sram_bytes=hw.shared_sram_bytes, shared_bytes_per_cycle=hw.shared_bytes_per_cycle,
                    split_k=policy.split_k or (0 if policy.search else 1),
                    shrink=policy.tail_policy == "shrink", load_balance=policy.load_balance)
+    if hw.sram is not None:
+        options.update(**hw.sram.options(), bank_aware=policy.bank_aware)
     if policy.search:
         bm, bn, bk = tile or (None, None, None)
         options.update(cost_model=True, bm=bm or 0, bn=bn or 0, bk=bk or 0,
@@ -130,16 +134,17 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
     a_bytes, b_bytes = bm * bk * 4, bk * bn * 4
     sa = SwizzleEncoding(max_phase=a["phase"]) if swizzle else None
     sb = SwizzleEncoding(max_phase=b["phase"]) if swizzle else None
+    banks = dict(num_banks=hw.sram.banks, access_width=hw.sram.lanes) if hw.sram else {}
     # Preserve the simulator's public shape/statistics API as a readout of MLIR.
     ir = MatMulIR(
         name, m, n, k, block_m=bm, block_n=bn, block_k=bk, tiled=True,
         num_stages=slots, pipelined=slots > 1, swizzle_a=sa, swizzle_b=sb,
         smem_a_bytes=slots * a_bytes, smem_b_bytes=slots * b_bytes,
         total_sram_bytes=slots * (a_bytes + b_bytes),
-        bank_conflicts_a_before=analyze_sram_bank_conflicts(bm, bk),
-        bank_conflicts_b_before=analyze_sram_bank_conflicts(bk, bn),
-        bank_conflicts_a_after=analyze_sram_bank_conflicts(bm, bk, swizzle=sa),
-        bank_conflicts_b_after=analyze_sram_bank_conflicts(bk, bn, swizzle=sb),
+        bank_conflicts_a_before=analyze_sram_bank_conflicts(bm, bk, **banks),
+        bank_conflicts_b_before=analyze_sram_bank_conflicts(bk, bn, **banks),
+        bank_conflicts_a_after=analyze_sram_bank_conflicts(bm, bk, swizzle=sa, **banks),
+        bank_conflicts_b_after=analyze_sram_bank_conflicts(bk, bn, swizzle=sb, **banks),
         mlir_text=trace[-1].ir_text,
     )
     partitions = []

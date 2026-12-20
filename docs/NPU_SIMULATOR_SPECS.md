@@ -11,6 +11,7 @@ MXU만 16×16에서 64×64로 키울 때는 1.68배, HBM 대역폭도 64에서 2
 - [공유 SRAM과 코어 간 통신](#sharing)에서 입력 배치와 Split-K 분할 수를 비교한다.
 - [벡터 실행 결과](#vector-results)에서 연산과 DMA의 중첩, VMEM 부족에 따른 스필 비용을 확인한다.
 - [자원별 타임라인](#timeline)에서 명령 발행, 전송, 결과 준비와 대기 시간을 구분한다.
+- [뱅크와 포트](#banks)에서 실제 VMEM 주소를 반영한 배치를 비교한다.
 - [모델의 한계](#limits)에서 고정된 가정과 통계 해석 방법을 확인한다.
 
 <a id="config"></a>
@@ -346,13 +347,37 @@ for e in stats.timeline:
 - MXU 점유 시간에는 뱅크 충돌 대기가 포함된다. `CTRL`은 입력 DMA를 기다린 구간이며 대기가 없으면 길이가 0이다.
   자원별 구간은 겹칠 수 있으므로 총 실행 시간은 행렬곱의 `total_cycles`, 벡터의 `vliw_cycles`로 확인한다.
 
+<a id="banks"></a>
+## 뱅크와 포트
+
+벡터와 행렬곱 모두 기본값은 `sram=None`이다. `sram=mt.NPUSRAMConfig(banks=32, read_ports=1, write_ports=1, lanes=16)`을
+하드웨어 설정에 넘기면 [FP32 주소별 뱅크 모델](../minitriton/npu/sram.py)을 사용한다.
+바이트 주소가 A라면 뱅크 번호는 `(A // 4) % banks`다. 한 번에 같은 뱅크로 요청 R개가 몰릴 때 포트 P개가
+처리하는 추가 횟수는 `max(0, ceil(R/P) - 1)`이다. 가장 오래 걸리는 뱅크의 추가 횟수에 `bank_conflict_penalty`를 곱한다.
+
+- 행렬곱은 K 단계마다 A와 B의 첫 열 읽기와 첫 행 쓰기를 각각 최대 `lanes`개씩 함께 표본 추출한다.
+  첫 열 읽기는 물리 슬롯 오프셋과 XOR 배치를 사용한다. 읽기 지연은 MXU, 쓰기 지연은 입력 DMA 점유 시간에 포함한다.
+  `bank_conflict_stall_cycles`와 `bank_write_stall_cycles`로 구분한다. `bank_conflicts_a/b`는 개별 입력의 동시 요청 수다.
+- 벡터는 VPU 피연산자들을 함께 읽고 결과를 쓴다. DMA는 마스크를 통과한 원소만 계산한다.
+  `bank_read_stall_cycles`, `bank_write_stall_cycles`로 합계를 확인한다. 서로 다른 실행 유닛끼리의 포트 경합은 포함하지 않는다.
+- 두 경로 모두 이벤트의 `bank_stall_cycles`는 점유 시간에 이미 포함돼 있다. DMA와 연산이 겹치므로 지연 감소량과 전체 시간 감소량은 다를 수 있다.
+
+행렬곱은 `compile_npu_matmul(..., bank_aware=False)`, 벡터는 `NPUTargetConfig(bank_aware=False)`로
+같은 뱅크 모델에서 패딩 최적화만 끌 수 있다. MLIR은 VMEM 한도를 지키면서 행렬 B 시작 주소 또는 벡터 슬롯 간격을 선택한다.
+[고정 타일 비교](../tests/test_npu_sram.py)에서 `M=N=32, K=128`, XOR, 2슬롯일 때 다음 결과를 얻었다.
+
+| BM×BN×BK | 추가 패딩 | 읽기 지연 | 쓰기 지연 | 총 사이클 |
+|---|---:|---:|---:|---:|
+| 32×32×32 | 64 B | 16 → 0 | 16 → 0 | 824 → 804 |
+| 32×32×16 | 64 B | 32 → 32 | 32 → 0 | 904 → 904 |
+
 <a id="limits"></a>
 ## 모델의 한계와 통계 읽기
 
 - **코어별 시간**은 독립적이다. 행렬곱의 `total_cycles`는 `max(core_cycles)`다.
   연산과 대기 통계는 코어별 작업을 합산하므로 여러 코어에서 이를 더하면 총 시간보다 커질 수 있다.
   벡터는 블록을 순차 실행한다.
-- **고정된 가정**은 FP32, [32개 뱅크에서 한 열의 최대 16행을 읽는 패턴](../minitriton/ir/matmul_ir.py#L41),
+- **기본 가정**은 FP32, [32개 뱅크에서 한 열의 최대 16행을 읽는 패턴](../minitriton/ir/matmul_ir.py#L41),
   벡터 VMEM의 64바이트 정렬 등이다. MXU 크기만 바꿔도 뱅크 수와 동시 접근 행 수는 그대로다.
 - **포함하지 않는 비용**은 코어 사이의 HBM·공유 SRAM 대역폭 경합, 실제 NoC 경로, 물리 연산기의 빈 레인,
   호스트 호출과 장치 전송 시간 등이다. 가상 사이클을 실제 칩의 지연 시간이나 처리량으로 해석할 수 없다.

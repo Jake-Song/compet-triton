@@ -16,6 +16,7 @@ $(OUT)/npu-opt: $(OUT)/NPU.o $(OUT)/NPUOps.o $(OUT)/VectorMemory.o
 	mv $@.tmp $@
 
 $(OUT)/NPU.o $(OUT)/NPUOps.o: MatmulCost.h
+$(OUT)/NPU.o $(OUT)/NPUOps.o $(OUT)/VectorMemory.o: BankLayout.h
 $(OUT)/NPUOps.o $(OUT)/VectorMemory.o: VectorMemory.h
 
 $(OUT)/%.o: %.cpp NPU.h $(GEN) Makefile

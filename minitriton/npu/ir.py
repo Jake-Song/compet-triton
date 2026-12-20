@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from minitriton.npu.sram import NPUSRAMConfig
+
 
 @dataclass(frozen=True)
 class NPUTargetConfig:
@@ -22,6 +24,9 @@ class NPUTargetConfig:
     dma_startup_cycles: int = 20      # Fixed HBM DMA startup latency
     vpu_op_latency: int = 4           # VPU pipeline latency per op
     allow_spill: bool = False         # Permit serial fallback and private HBM temporaries
+    sram: NPUSRAMConfig | None = None
+    bank_conflict_penalty: int = 1
+    bank_aware: bool = True
 
 
 @dataclass(frozen=True)

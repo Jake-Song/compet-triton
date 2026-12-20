@@ -28,6 +28,7 @@ class NPUEvent:
     bundle: int | None = None
     nbytes: int = 0
     shared_bytes: int = 0
+    bank_stall_cycles: int = 0
 
     @property
     def duration(self) -> int:
@@ -65,6 +66,7 @@ class EventEngine:
         asynchronous: bool = False, min_latency: int = 0,
         tile: tuple[int, int] | None = None, k_tile: int | None = None, slot: int | None = None,
         block: int | None = None, bundle: int | None = None, nbytes: int = 0, shared_bytes: int = 0,
+        bank_stall_cycles: int = 0,
     ) -> int:
         """Reserve a unit and return the cycle when the result becomes usable.
 
@@ -99,6 +101,7 @@ class EventEngine:
                 core, resource, opcode, issue, start, end, ready,
                 tile=tile, k_tile=k_tile, slot=slot, block=block, bundle=bundle,
                 nbytes=nbytes, shared_bytes=shared_bytes,
+                bank_stall_cycles=bank_stall_cycles,
             ))
         return ready
 

@@ -1,5 +1,6 @@
 // Static costs and logical core assignment for the FP32 npu.pipeline program.
 #pragma once
+#include "BankLayout.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -16,6 +17,7 @@ struct MatrixProblem {
   int64_t cores, split, shared, sharedBandwidth, linkStartup, linkBandwidth;
   bool shrink, balance;
   int64_t promotion; // -1: compare, 0: direct, bit 0: A, bit 1: B
+  BankLayout layout;
 };
 
 struct MatrixCost {
@@ -26,6 +28,7 @@ struct MatrixCost {
   int64_t mxu = 0, bank = 0, wait = 0, epilogue = 0, store = 0;
   int64_t reduction = 0, staging = 0, makespan = 0;
   bool balanced = false;
+  int64_t padding = 0, writeStalls = 0;
 
   auto rank() const {
     return std::make_tuple(makespan, bytes, split, stages, bm, bn, bk, swizzle, promotion);
@@ -99,8 +102,45 @@ inline bool chooseGroup(const MatrixProblem &p, MatrixCost &c) {
   return c.groupM > 0;
 }
 
+inline BankCost accessCost(const MatrixProblem &p, const MatrixCost &c, int64_t t,
+                           int64_t m, int64_t n, int64_t k) {
+  if (!p.layout.banks)
+    return {bankWays(m, c.bk, c.swizzle) + bankWays(k, c.bn, c.swizzle) - 2, 0};
+  int64_t a = (t % c.stages) * c.bm * c.bk;
+  int64_t b = c.stages * c.bm * c.bk + c.padding / 4 + (t % c.stages) * c.bk * c.bn;
+  return matrixBanks(p.layout, c.swizzle, a, b, m, n, k, c.bk, c.bn);
+}
+
+// One bank period covers every possible phase of B relative to A.
+inline void placeRings(const MatrixProblem &p, MatrixCost &c, int64_t bias) {
+  if (!p.layout.banks || !p.layout.optimize || !p.bankPenalty)
+    return;
+  int64_t best = INT64_MAX, selected = 0;
+  int64_t words = c.stages * (c.bm + c.bn) * c.bk;
+  for (int64_t i = 0; i < p.layout.banks; ++i) {
+    int64_t bytes = 4 * (c.bm * c.bn + std::max(words + i, bias));
+    if (bytes > p.capacity)
+      break;
+    c.padding = 4 * i;
+    int64_t stalls = 0;
+    for (int64_t t = 0; t < std::min(c.stages, ceilRatio(p.k, c.bk)); ++t) {
+      auto cost = accessCost(p, c, t, c.bm, c.bn, c.bk);
+      stalls += cost.read + cost.write;
+    }
+    if (stalls < best) {
+      best = stalls;
+      selected = c.padding;
+      c.bytes = bytes;
+    }
+    if (!best)
+      break;
+  }
+  c.padding = selected;
+}
+
 struct TileWork {
   std::vector<int64_t> partials;
+  int64_t writeStalls = 0;
   int64_t mxu = 0, bank = 0, wait = 0, epilogue = 0, store = 0, reduce = 0, hbmRead = 0;
 
   int64_t duration() const {
@@ -132,7 +172,10 @@ inline TileWork tileWork(const MatrixProblem &p, const MatrixCost &c, int64_t m,
       w.hbmRead += direct;
       int64_t transfer = ceilRatio(direct, p.bandwidth) + ceilRatio(shared, p.sharedBandwidth);
       int64_t mxu = ceilRatio(acc * k, p.mxu * p.mxu);
-      int64_t bank = (bankWays(m, c.bk, c.swizzle) + bankWays(k, c.bn, c.swizzle) - 2) * p.bankPenalty;
+      auto access = accessCost(p, c, t, m, n, k);
+      int64_t bank = access.read * p.bankPenalty;
+      transfer += access.write * p.bankPenalty;
+      w.writeStalls += access.write * p.bankPenalty;
       // DMA can issue when the previous occupant of this slot retires.
       int64_t &issue = release[(t - begin) % c.stages];
       bus = std::max(bus, issue) + transfer;
@@ -164,6 +207,7 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
       c.hbmRead += copies * w.hbmRead;
       c.mxu += copies * w.mxu;
       c.bank += copies * w.bank;
+      c.writeStalls += copies * w.writeStalls;
       c.wait += copies * w.wait;
       c.reduction += copies * w.reduce;
       c.epilogue += copies * w.epilogue;
@@ -235,7 +279,7 @@ inline void scoreTile(const MatrixProblem &p, int64_t bm, int64_t bn, int64_t bk
   if (p.split > limit)
     return;
   // Bound all serialized work (including staging and reduction) before i64 arithmetic.
-  __int128 perStep = __int128(acc) * bk + 30 * p.bankPenalty + 8 * pair +
+  __int128 perStep = __int128(acc) * bk + (p.layout.banks ? 4 * p.layout.lanes : 30) * p.bankPenalty + 8 * pair +
                      2 * p.startup + p.linkStartup + 5 * acc;
   if ((perStep * count + 10 * acc + 2 * p.startup) > INT64_MAX / outputs)
     return;
@@ -245,6 +289,7 @@ inline void scoreTile(const MatrixProblem &p, int64_t bm, int64_t bn, int64_t bk
     if (mode && !p.shared)
       continue;
     MatrixCost base{bm, bn, bk, stages, swizzle, bytes, 1, 0, 0, mode};
+    placeRings(p, base, bias);
     if (!chooseGroup(p, base))
       continue;
     // Only tiles in the same group see the staged panel before it is replaced.

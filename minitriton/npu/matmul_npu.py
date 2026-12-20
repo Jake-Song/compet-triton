@@ -18,6 +18,7 @@ import numpy as np
 from minitriton.ir.matmul_ir import MatMulIR
 from minitriton.npu.matmul_simulator import NPUMatMulStats, simulate_npu_matmul
 from minitriton.npu.mlir.matrix import PLACEMENTS, MatMulCost, MatrixGrid, MatrixStep, lower_matrix
+from minitriton.npu.sram import NPUSRAMConfig
 from minitriton.passes.pass_manager import PassSnapshot
 
 
@@ -37,6 +38,7 @@ class NPUMatMulHWConfig:
     shared_bytes_per_cycle: int = 256
     interconnect_startup_cycles: int = 20
     interconnect_bytes_per_cycle: int = 128
+    sram: NPUSRAMConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -47,8 +49,11 @@ class MatMulPolicy:
     tail_policy: Literal["pad", "shrink"] = "pad"
     load_balance: bool = True
     memory_policy: str | None = None
+    bank_aware: bool = True
 
     def __post_init__(self):
+        if type(self.bank_aware) is not bool:
+            raise ValueError("bank_aware must be boolean")
         if any(type(v) is not bool for v in (self.cost_model, self.autotune, self.load_balance)):
             raise ValueError("cost_model, autotune and load_balance must be boolean")
         if self.split_k is not None and (type(self.split_k) is not int or self.split_k <= 0):
@@ -172,6 +177,7 @@ def compile_npu_matmul(
     tail_policy: Literal["pad", "shrink"] = "pad",
     load_balance: bool = True,
     memory_policy: str | None = None,
+    bank_aware: bool = True,
     hw: NPUMatMulHWConfig | None = None,
     epilogue: MatMulEpilogue = MatMulEpilogue(),
 ) -> CompiledNPUMatMul:
@@ -181,7 +187,7 @@ def compile_npu_matmul(
     respects pinned settings and tries legal split counts on multicore targets.
     memory_policy="auto" compares direct DMA and feasible panel promotions.
     """
-    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy)
+    policy = MatMulPolicy(cost_model, autotune, split_k, tail_policy, load_balance, memory_policy, bank_aware)
     tile = (block_m, block_n, block_k)
     if not policy.search:
         tile = tuple(default if d is None else d for d, default in zip(tile, (32, 32, 16)))
@@ -191,6 +197,8 @@ def compile_npu_matmul(
 
 
 def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, module=None, *, policy):
+    if cfg.sram is not None and not isinstance(cfg.sram, NPUSRAMConfig):
+        raise TypeError("Expected NPUSRAMConfig for sram")
     dims = (m, n, k, *(d for d in tile or () if d is not None),
             cfg.mxu_dim, cfg.vpu_width, cfg.vmem_size_bytes, cfg.dma_bytes_per_cycle,
             cfg.num_cores, cfg.shared_bytes_per_cycle, cfg.interconnect_bytes_per_cycle)

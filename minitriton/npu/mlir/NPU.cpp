@@ -120,9 +120,12 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
       number(module, "npu.shared_sram_bytes"), number(module, "npu.shared_bytes_per_cycle", 256),
       number(module, "npu.interconnect_startup_cycles", 20), number(module, "npu.interconnect_bytes_per_cycle", 128),
       bool(number(module, "npu.shrink")), bool(number(module, "npu.load_balance")),
-      number(module, "npu.promotion", number(module, "npu.shared_sram_bytes") ? 3 : 0)};
+      number(module, "npu.promotion", number(module, "npu.shared_sram_bytes") ? 3 : 0),
+      {number(module, "npu.banks"), number(module, "npu.read_ports", 1),
+       number(module, "npu.write_ports", 1), number(module, "npu.bank_lanes", 16),
+       bool(number(module, "npu.bank_aware"))}};
   int64_t swizzle = number(module, "npu.swizzle");
-  if (budget <= 0 || problem.mxu <= 0 || problem.vpu <= 0 || problem.bandwidth <= 0 ||
+  if (!problem.layout.valid() || budget <= 0 || problem.mxu <= 0 || problem.vpu <= 0 || problem.bandwidth <= 0 ||
       problem.startup < 0 || problem.bankPenalty < 0 || swizzle < (search ? -1 : 0) || swizzle > 1 ||
       problem.promotion < -1 || problem.promotion > 3 ||
       problem.shared < 0 || problem.sharedBandwidth <= 0 || problem.linkStartup < 0 ||
@@ -178,6 +181,7 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
   if (problem.cores > 1 || best.promotion) {
     MatrixCost selected{bm, bn, bk, stages, bool(swizzle), best.bytes,
                         best.split, best.groupM, best.groupN, best.promotion};
+    selected.padding = best.padding;
     scheduleGrid(problem, selected, best.balanced, &grid);
   }
   set(module, "npu.num_cores", problem.cores);
@@ -189,6 +193,7 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
   set(module, "npu.balanced", best.balanced);
   set(module, "npu.promotion", best.promotion);
   set(module, "npu.shared_bytes", best.sharedBytes);
+  set(module, "npu.bank_padding", best.padding);
   if (search || problem.promotion == -1)
     set(module, "npu.estimated_cycles", best.makespan);
   else
@@ -229,6 +234,7 @@ static LogicalResult allocateMatrix(ModuleOp module) {
     cursor += 4 * slots * rows * cols;
   };
   alloc(stages, bm, bk, number(mm, "phase_a"));
+  cursor += number(module, "npu.bank_padding");
   alloc(stages, bk, bn, number(mm, "phase_b"));
   if (mm.getBias() && shape(mm.getBias()).size() == 2)
     cursor = std::max(cursor, 4 * bm * bn);
@@ -468,6 +474,7 @@ LogicalResult compile(ModuleOp m) {
                                {"num_stages", c.stages}, {"swizzle", c.swizzle},
                                {"vmem_bytes", c.bytes}, {"mxu_compute_cycles", c.mxu},
                                {"bank_conflict_stall_cycles", c.bank},
+                               {"bank_padding_bytes", c.padding}, {"bank_write_stall_cycles", c.writeStalls},
                                {"dma_wait_stall_cycles", c.wait},
                                {"epilogue_cycles", c.epilogue}, {"store_cycles", c.store},
                                {"split_k", c.split}, {"reduction_cycles", c.reduction},

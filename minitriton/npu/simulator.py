@@ -19,6 +19,7 @@ import numpy as np
 
 from minitriton.npu.codegen import _BINARY_MAGIC
 from minitriton.npu.events import EventEngine, NPUEvent, NPUResourceStats
+from minitriton.npu.sram import NPUSRAMConfig
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,8 @@ class NPUSimStats:
     spill_bytes_read: int = 0
     spill_cycles: int = 0
     input_reread_bytes: int = 0
+    bank_read_stall_cycles: int = 0
+    bank_write_stall_cycles: int = 0
     resource_stats: tuple[NPUResourceStats, ...] = ()
     timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
 
@@ -79,6 +82,9 @@ class NPURuntime:
         dma_bw = int(target["dma_bytes_per_cycle"])
         dma_startup = int(target["dma_startup_cycles"])
         vpu_lat = int(target["vpu_op_latency"])
+        sram = NPUSRAMConfig(**target["sram"]) if target.get("sram") else None
+        penalty = target.get("bank_conflict_penalty", 1)
+        bank_read = bank_write = 0
 
         # Bind HBM tensors and scalar args by parameter name
         arg_map = dict(zip(param_names, runtime_args))
@@ -166,7 +172,17 @@ class NPURuntime:
                         raise NotImplementedError(f"Unsupported VPU op: {opc}")
                     n_vec_insts = math.ceil(n / vpu_width)
                     vpu_vector_ops += n_vec_insts
-                    engine.issue(0, "VPU", opc, vpu_lat + n_vec_insts, asynchronous=True, block=pid, bundle=step)
+                    stalls = 0
+                    if sram:
+                        sources = [offset for key, offset in vop.items()
+                                   if key.endswith("_offset") and key != "dst_offset"]
+                        read = penalty * sram.contiguous(sources, n, width=vpu_width)
+                        write = penalty * sram.contiguous([vop["dst_offset"]], n, write=True, width=vpu_width)
+                        bank_read += read
+                        bank_write += write
+                        stalls = read + write
+                    engine.issue(0, "VPU", opc, vpu_lat + n_vec_insts + stalls, asynchronous=True,
+                                 block=pid, bundle=step, bank_stall_cycles=stalls)
 
                 # 2. Store to the output or a private HBM spill slot.
                 for st in bundle["dma_stores"]:
@@ -176,9 +192,12 @@ class NPURuntime:
                         nbytes = len(region) * 4
                         cycles = dma_startup + math.ceil(nbytes / dma_bw)
                         dma_bytes_written += nbytes
+                        stalls = penalty * sram.contiguous([st["vmem_offset"]], len(region)) if sram else 0
+                        bank_read += stalls
+                        cycles += stalls
                         opcode = "npu.spill" if "spill_offset" in st else "npu.dma_store"
                         engine.issue(0, "DMA_ST", opcode, cycles, asynchronous=True,
-                                     block=pid, bundle=step, nbytes=nbytes)
+                                     block=pid, bundle=step, nbytes=nbytes, bank_stall_cycles=stalls)
                         if "spill_offset" in st:
                             spill_written += nbytes
                             spill_cycles += cycles
@@ -193,11 +212,15 @@ class NPURuntime:
                         nbytes = len(region) * 4
                         cycles = dma_startup + math.ceil(nbytes / dma_bw)
                         dma_bytes_read += nbytes
+                        stalls = (penalty * sram.contiguous([ld["vmem_offset"]], len(region), write=True)
+                                  if sram else 0)
+                        bank_write += stalls
+                        cycles += stalls
                         opcode = "npu.reload" if "spill_offset" in ld else "npu.dma_load"
                         if ld.get("reread"):
                             opcode = "npu.reread"
                         engine.issue(0, "DMA_LD", opcode, cycles, asynchronous=True,
-                                     block=pid, bundle=step, nbytes=nbytes)
+                                     block=pid, bundle=step, nbytes=nbytes, bank_stall_cycles=stalls)
                         if "spill_offset" in ld:
                             spill_read += nbytes
                             spill_cycles += cycles
@@ -227,6 +250,8 @@ class NPURuntime:
             spill_bytes_read=spill_read,
             spill_cycles=spill_cycles,
             input_reread_bytes=reread,
+            bank_read_stall_cycles=bank_read,
+            bank_write_stall_cycles=bank_write,
             resource_stats=resources,
             timeline=engine.timeline,
         )

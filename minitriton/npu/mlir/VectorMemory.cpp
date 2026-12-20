@@ -1,7 +1,9 @@
 #include "VectorMemory.h"
+#include "BankLayout.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/MathExtras.h"
+#include <numeric>
 
 using namespace mlir;
 
@@ -110,6 +112,45 @@ static LogicalResult insertSpills(Block &body, int64_t capacity) {
   return success();
 }
 
+// Keep the liveness coloring fixed and vary only the aligned slot stride.
+static int64_t bankStride(ModuleOp module, Block &body, int64_t slots,
+                          int64_t bytes, int64_t stride) {
+  int64_t banks = number(module, "npu.banks"), ports = number(module, "npu.read_ports");
+  int64_t lanes = std::min(number(module, "npu.bank_lanes"), number(module, "npu.vpu_width"));
+  if (!number(module, "npu.bank_aware") || !number(module, "npu.bank_conflict_penalty") ||
+      banks < 1 || banks > 256 || lanes < 1 || lanes > 256 || ports < 1 || slots <= 1)
+    return stride;
+  int64_t best = INT64_MAX, chosen = stride;
+  int64_t period = banks / std::gcd<int64_t>(banks, 16);
+  for (int64_t step = stride; step < stride + 64 * period; step += 64) {
+    if ((slots - 1) * step + bytes > number(module, "npu.capacity"))
+      break;
+    int64_t stalls = 0;
+    for (auto &op : body.without_terminator()) {
+      if (isa<StoreOp, SpillOp, ReloadOp>(op))
+        continue;
+      auto cost = [&](int64_t n) {
+        BankGroup group;
+        for (auto v : op.getOperands())
+          if (!v.getType().isF32()) {
+            int64_t base = number(v.getDefiningOp(), "offset") / stride * step / 4;
+            for (int64_t j = 0; j < n; ++j)
+              group.add(base + j, banks);
+          }
+        return group.stalls(ports);
+      };
+      stalls += (bytes / 4 / lanes) * cost(lanes) + cost(bytes / 4 % lanes);
+    }
+    if (stalls < best) {
+      best = stalls;
+      chosen = step;
+    }
+    if (!best)
+      break;
+  }
+  return chosen;
+}
+
 static int64_t place(ModuleOp module, Block &body, bool serial, bool compactInputs) {
   bool reuse = number(module, "npu.reuse");
   int64_t tiles = number(module, "npu.tiles");
@@ -147,7 +188,12 @@ static int64_t place(ModuleOp module, Block &body, bool serial, bool compactInpu
     slots = std::max(slots, index + 1);
     set(op, "offset", index * stride);
   }
-  int64_t used = (slots - 1) * stride + bytes;
+  int64_t chosen = bankStride(module, body, slots, bytes, stride);
+  if (chosen != stride)
+    for (Operation &op : body.without_terminator())
+      if (op.hasAttr("offset"))
+        set(&op, "offset", number(&op, "offset") / stride * chosen);
+  int64_t used = (slots - 1) * chosen + bytes;
   set(module, "npu.bytes", used);
   set(module, "npu.padding_bytes", used - slots * bytes);
   set(module, "npu.peak_live_bytes", vmem.peakLive * bytes);

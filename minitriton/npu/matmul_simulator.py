@@ -43,6 +43,8 @@ class NPUMatMulStats:
     useful_macs: int = 0
     executed_macs: int = 0
     mxu_tiles: int = 0
+    bank_padding_bytes: int = 0
+    bank_write_stall_cycles: int = 0
     resource_stats: tuple[NPUResourceStats, ...] = ()
     timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
 
@@ -94,6 +96,7 @@ class _Simulator:
         self.vmem = [bytearray(kernel.total_vmem_bytes) for _ in range(self.hw.num_cores)]
         self.shared = None
         self.shared_read = 0
+        self.bank_write = 0
         self.compute = self.wait = self.bank = self.epilogue = self.store = 0
         self.reduce = self.reduce_bytes = self.stage = self.peak_shared = 0
         self.read = self.written = self.macs = self.microtiles = 0
@@ -130,6 +133,7 @@ class _Simulator:
         acc = _view(vmem, kernel.c_acc_offset, bm, bn)[:rows, :cols]
         acc.fill(0)
         ready = {}
+        read_stalls = {}
         self.counts[core] += 1
         for step in schedule:
             t, slot = step.tile, step.slot
@@ -154,9 +158,19 @@ class _Simulator:
                 self.shared_read += shared
                 startup = hw.dma_startup_cycles if direct else 0
                 transfer = _ceil(direct, hw.dma_bytes_per_cycle) + _ceil(shared, hw.shared_bytes_per_cycle)
+                write = 0
+                if hw.sram:
+                    reads, writes = hw.sram.matrix(
+                        kernel.a_slot_offsets[slot], kernel.b_slot_offsets[slot],
+                        rows, cols, width, bk, bn, ir.swizzle_a, ir.swizzle_b,
+                    )
+                    read_stalls[t] = reads
+                    write = writes * hw.bank_conflict_penalty
+                    self.bank_write += write
                 ready[t] = self.engine.issue(
-                    core, "DMA_LD", step.opcode, transfer, asynchronous=True, min_latency=startup,
+                    core, "DMA_LD", step.opcode, transfer + write, asynchronous=True, min_latency=startup,
                     tile=tile, k_tile=t, slot=slot, nbytes=direct + shared, shared_bytes=shared,
+                    bank_stall_cycles=write,
                 )
                 continue
             if step.opcode != "npu.mxu_matmul":
@@ -169,13 +183,17 @@ class _Simulator:
                     self.microtiles += 1
             macs = rows * cols * width
             compute = _ceil(macs, d * d)
-            ways_a = analyze_sram_bank_conflicts(rows, bk, swizzle=ir.swizzle_a)
-            ways_b = analyze_sram_bank_conflicts(width, bn, swizzle=ir.swizzle_b)
-            penalty = (ways_a + ways_b - 2) * hw.bank_conflict_penalty
+            if hw.sram:
+                penalty = read_stalls.pop(t) * hw.bank_conflict_penalty
+            else:
+                ways_a = analyze_sram_bank_conflicts(rows, bk, swizzle=ir.swizzle_a)
+                ways_b = analyze_sram_bank_conflicts(width, bn, swizzle=ir.swizzle_b)
+                penalty = (ways_a + ways_b - 2) * hw.bank_conflict_penalty
             self.macs += macs
             self.compute += compute
             self.bank += penalty
-            self.engine.issue(core, "MXU", step.opcode, compute + penalty, tile=tile, k_tile=t, slot=slot)
+            self.engine.issue(core, "MXU", step.opcode, compute + penalty, tile=tile, k_tile=t, slot=slot,
+                              bank_stall_cycles=penalty)
         return acc
 
     def finish(self, ids, partials, bias, out, tile):
@@ -253,6 +271,8 @@ class _Simulator:
             shared_bytes_read=self.shared_read, memory_policy=grid.memory_policy,
             hbm_bytes_read=self.read, hbm_bytes_written=self.written, useful_macs=ir.m * ir.n * ir.k,
             executed_macs=self.macs, mxu_tiles=self.microtiles,
+            bank_padding_bytes=self.kernel.b_slot_offsets[0] - ir.smem_a_bytes,
+            bank_write_stall_cycles=self.bank_write,
             resource_stats=self.engine.resource_stats, timeline=self.engine.timeline,
         )
 

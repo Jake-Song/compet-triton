@@ -169,6 +169,15 @@ LogicalResult Store2DOp::verify() {
       live[load.getSlot()] = load.getTicket();
       expected = (shape(load.getA())[1] - 1) / shape(load.getARing())[2] + 1;
       if (hasGrid && issued == 1) {
+        if (module->hasAttr("npu.bank_padding")) {
+          int64_t pad = attr("npu.bank_padding"), banks = attr("npu.banks");
+          auto a = load.getARing().getDefiningOp<AllocOp>();
+          auto b = load.getBRing().getDefiningOp<AllocOp>();
+          if (!a || !b || pad < 0 || pad % 4 || banks < 0 || banks > 256 ||
+              (pad && (!attr("npu.bank_aware") || pad / 4 >= banks)) ||
+              b.getOffset() != a.getOffset() + 4 * a.getBuffer().getType().getNumElements() + pad)
+            return emitOpError("invalid bank padding or ring offsets");
+        }
         int64_t gm = attr("npu.group_m"), gn = attr("npu.group_n");
         int64_t m = shape(load.getA())[0], n = shape(load.getB())[1], k = shape(load.getA())[1];
         int64_t bm = shape(load.getARing())[1], bn = shape(load.getBRing())[2];

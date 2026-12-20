@@ -6,6 +6,7 @@ from minitriton.npu.events import NPUEvent, NPUResourceStats
 from minitriton.npu.ir import BufferLifetime, NPUModule, NPUOp, NPUTargetConfig, VectorMemoryPlan, VLIWBundle, VMEMSlot
 from minitriton.npu.passes import run_npu_pipeline, verify_vliw_hazards
 from minitriton.npu.simulator import NPURuntime, NPUSimStats
+from minitriton.npu.sram import NPUSRAMConfig
 
 __all__ = [
     "BufferLifetime",
@@ -16,6 +17,7 @@ __all__ = [
     "NPUProgramArtifact",
     "NPUResourceStats",
     "NPURuntime",
+    "NPUSRAMConfig",
     "NPUSimStats",
     "NPUTargetConfig",
     "VectorMemoryPlan",

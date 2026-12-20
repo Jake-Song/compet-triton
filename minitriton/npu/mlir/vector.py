@@ -6,6 +6,7 @@ import struct
 
 from minitriton.npu.ir import BufferLifetime, NPUModule, NPUOp, VectorMemoryPlan, VLIWBundle, VMEMSlot
 from minitriton.npu.mlir import compile_module
+from minitriton.npu.sram import NPUSRAMConfig
 
 
 class VectorBuilder:
@@ -45,13 +46,22 @@ def lower_vector_ir(body, target, block_size, name, params, length, reuse, origi
     dims = (block_size, target.tile_elems, target.vpu_width, target.dma_bytes_per_cycle, target.vmem_size_bytes)
     if any(type(d) is not int or d <= 0 for d in dims):
         raise ValueError("NPU vector dimensions, capacity and bandwidth must be positive integers")
-    if any(type(d) is not int or d < 0 for d in (target.dma_startup_cycles, target.vpu_op_latency)):
+    if any(type(d) is not int or d < 0 for d in (target.dma_startup_cycles, target.vpu_op_latency,
+                                               target.bank_conflict_penalty)):
         raise ValueError("NPU latency must be a nonnegative integer")
     if type(target.allow_spill) is not bool or type(reuse) is not bool:
         raise ValueError("allow_spill and reuse_intermediate_buffers must be boolean")
+    options = dict(block=block_size, width=target.tile_elems, capacity=target.vmem_size_bytes,
+                   reuse=reuse, allow_spill=target.allow_spill)
+    if type(target.bank_aware) is not bool:
+        raise ValueError("bank_aware must be boolean")
+    if target.sram is not None:
+        if not isinstance(target.sram, NPUSRAMConfig):
+            raise TypeError("Expected NPUSRAMConfig for sram")
+        options.update(**target.sram.options(), bank_aware=target.bank_aware,
+                       bank_conflict_penalty=target.bank_conflict_penalty, vpu_width=target.vpu_width)
     plan, trace = compile_module(
-        body, dict(block=block_size, width=target.tile_elems, capacity=target.vmem_size_bytes,
-                   reuse=reuse, allow_spill=target.allow_spill),
+        body, options,
         (origin, "npu.sram_tiling", "npu.static_sram_alloc", "npu.dma_double_buffer_vliw"), pattern=pattern,
     )
     tiles = plan["tiles"]
