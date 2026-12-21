@@ -44,4 +44,9 @@ def maximum(a: Any, b: Any) -> Any:
     return _not_in_kernel("maximum")
 
 
-__all__ = ["constexpr", "program_id", "arange", "load", "store", "maximum"]
+def dot(a: Any, b: Any) -> Any:
+    """Multiply static FP32 matrices [M, K] and [K, N] using the NPU's tile schedule."""
+    return _not_in_kernel("dot")
+
+
+__all__ = ["constexpr", "program_id", "arange", "load", "store", "maximum", "dot"]

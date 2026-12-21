@@ -248,3 +248,24 @@ def test_profile_tuned_multicore_program(tmp_path):
     assert stats.noc_bytes == cost.noc_bytes
     assert stats.hbm_bytes_read == cost.hbm_bytes_read
     assert mt.write_npu_timeline(graph, tmp_path / "graph.html").is_file()
+
+
+@mt.jit
+def dsl_projection(x, w, bias, out):
+    product = mt.dot(mt.load(x), mt.load(w))
+    mt.store(out, mt.maximum(product + mt.load(bias), 0.0))
+
+
+def test_projection_frontends_share_native_schedule():
+    data = inputs()
+    graph = mt.compile_torch(Projection(), *data)
+    expected = graph(*data, trace=True)
+    out = torch.empty_like(expected)
+    kernel = dsl_projection.compile(*data, out)
+    stats = kernel.launch((1,), [*data, out], trace=True)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    assert kernel.grid == graph.kernel.grid
+    assert kernel.schedule == graph.kernel.schedule
+    assert kernel.total_vmem_bytes == graph.kernel.total_vmem_bytes
+    assert stats == graph.kernel.last_stats
+    assert stats.timeline == graph.kernel.last_stats.timeline

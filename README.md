@@ -38,7 +38,7 @@ make -C minitriton/npu/mlir
 
 ```text
 PyTorch  → torch.export → Torch-MLIR → Linalg → linalg.to_npu ─┐
-@mt.jit  → Python AST → 자체 TTIR → ttir.lower_to_npuir ───────┤
+@mt.jit  → Python AST → 자체 TTIR → 벡터 연산 또는 tt.dot ─────┤
                                                                ▼
                                                         NPU dialect
                                         ┌──────────────────────┴──────────────────┐
@@ -51,7 +51,7 @@ PyTorch  → torch.export → Torch-MLIR → Linalg → linalg.to_npu ─┐
 
 - **PyTorch**는 정적 FP32 CPU 텐서에서 벡터 덧셈, `relu(x * w + b)`, 행렬곱과 선택적 bias·ReLU를 지원합니다.
 - **자체 DSL**은 연속된 1차원 벡터의 산술 연산 조합을 지원합니다. `@mt.jit`의 기본 타깃은 NPU이며 `target="npu"`도 유효합니다.
-- **행렬곱**은 PyTorch 또는 `mt.compile_npu_matmul()`에서 시작합니다. 자체 DSL에는 아직 행렬곱 연산이 없습니다.
+- **행렬곱**은 자체 DSL의 `tl.dot()`, PyTorch, `mt.compile_npu_matmul()`에서 동일한 `npu.matmul` 최적화 패스를 사용합니다.
 
 [두 프런트엔드 예제](examples/npu_frontends.py)는 같은 벡터 덧셈의 출력과 메모리 계획을 비교합니다.
 [지원 범위](docs/NPU_MLIR.md#inputs)와 [패스별 검증 테스트](tests/test_minitriton_frontends.py)도 참고하세요.

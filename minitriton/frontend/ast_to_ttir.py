@@ -23,6 +23,7 @@ from minitriton.ir.types import (
     PointerType,
     ScalarType,
     TensorType,
+    dot_type,
 )
 
 
@@ -188,6 +189,17 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
         pos_args = [self.visit(a) for a in node.args]
         kw_args = {kw.arg: self.visit(kw.value) for kw in node.keywords if kw.arg is not None}
 
+        if callee == "dot":
+            if len(pos_args) + len(kw_args) != 2 or any(kw.arg is None for kw in node.keywords):
+                raise TypeError("dot expects exactly two operands (a, b)")
+            a = pos_args[0] if pos_args else kw_args.get("a")
+            b = pos_args[1] if len(pos_args) == 2 else kw_args.get("b")
+            if not isinstance(a, Value) or not isinstance(b, Value):
+                raise TypeError("dot expects two matrix operands (a, b)")
+            lhs, rhs = self._matrix_operand(a), self._matrix_operand(b)
+            ty = dot_type(lhs.ty, rhs.ty)
+            return self.fn.add_op("tt.dot", [lhs, rhs], result_ty=ty, name_hint="dot").result
+
         if callee == "program_id":
             axis_val = pos_args[0] if pos_args else kw_args.get("axis", 0)
             if not isinstance(axis_val, int) or axis_val not in (0, 1, 2):
@@ -273,6 +285,14 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
 
     # --- Helpers ---
 
+    def _matrix_operand(self, value: Value) -> Value:
+        # Whole matrix arguments are shorthand for explicit unmasked loads.
+        if isinstance(value.ty, TensorType) and isinstance(value.ty.elem_type, PointerType):
+            load = self.fn.add_op("tt.load", [value], result_ty=self._deref_type(value.ty), name_hint="load")
+            assert load.result is not None
+            return load.result
+        return value
+
     @staticmethod
     def _resolve_callee_name(func_node: ast.expr) -> str:
         if isinstance(func_node, ast.Attribute):
@@ -335,6 +355,15 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
             rhs = self._splat(rhs, lhs.ty.shape)
         elif isinstance(rhs.ty, TensorType) and not isinstance(lhs.ty, TensorType):
             lhs = self._splat(lhs, rhs.ty.shape)
+        elif isinstance(lhs.ty, TensorType) and isinstance(rhs.ty, TensorType) and lhs.ty.shape != rhs.ty.shape:
+            if len(lhs.ty.shape) == 2 and rhs.ty.shape == lhs.ty.shape[1:]:
+                broadcast = self.fn.add_op("tt.broadcast", [rhs], result_ty=lhs.ty)
+                assert broadcast.result is not None
+                rhs = broadcast.result
+            elif len(rhs.ty.shape) == 2 and lhs.ty.shape == rhs.ty.shape[1:]:
+                rhs, lhs = self._broadcast_pair(rhs, lhs)
+            else:
+                raise ValueError(f"Incompatible tensor shapes {lhs.ty.shape} and {rhs.ty.shape}")
         return lhs, rhs
 
     def _emit_addptr(self, ptr: Value, offset: Value) -> Value:

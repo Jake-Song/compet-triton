@@ -67,6 +67,12 @@ class Op:
             ptr, off = self.operands
             return f"{prefix}tt.addptr {ptr.name}, {off.name} : {ptr.ty.mlir_str()}, {off.ty.mlir_str()}"
 
+        if op in ("tt.dot", "tt.broadcast"):
+            assert self.result is not None
+            names = ", ".join(v.name for v in self.operands)
+            types = ", ".join(v.ty.mlir_str() for v in self.operands)
+            return f"{prefix}{op} {names} : {types} -> {self.result.ty.mlir_str()}"
+
         if op == "tt.load":
             ptr = self.operands[0]
             parts = [ptr.name]

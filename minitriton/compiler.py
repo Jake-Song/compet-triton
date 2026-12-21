@@ -6,10 +6,10 @@ import inspect
 from typing import Any, Callable
 
 from minitriton.frontend.ast_to_ttir import ParamSpec
-from minitriton.ir.types import F32, F64, I32, I64, PointerType, ScalarType
+from minitriton.ir.types import F32, F64, I32, I64, PointerType, ScalarType, TensorType
 from minitriton.language import constexpr
-from minitriton.npu.compiler import CompiledNPUKernel, compile_npu_kernel
-from minitriton.npu.ir import NPUTargetConfig
+from minitriton.npu.compiler import DSLKernel, DSLTarget, compile_npu_kernel
+from minitriton.conversion.ttir_to_matmul import validate_matrix_buffer
 
 
 def _divisibility_of(n: int) -> int | None:
@@ -59,16 +59,16 @@ class JITFunction:
     def __init__(self, fn: Callable[..., Any]) -> None:
         self.fn = fn
         self.sig = inspect.signature(fn)
-        self._cache: dict[Any, CompiledNPUKernel] = {}
+        self._cache: dict[Any, DSLKernel] = {}
 
     def _bind(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> tuple[list[ParamSpec], list[Any], dict[str, Any], NPUTargetConfig]:
+    ) -> tuple[list[ParamSpec], list[Any], dict[str, Any], DSLTarget]:
         kw = dict(kwargs)
         target = str(kw.pop("target", "npu")).lower()
         if target != "npu":
             raise ValueError(f"Unsupported target: {target!r} (expected 'npu')")
-        npu_config = kw.pop("npu_config", None) or NPUTargetConfig()
+        npu_config = kw.pop("npu_config", None)
 
         bound = self.sig.bind(*args, **kw)
         bound.apply_defaults()
@@ -77,12 +77,20 @@ class JITFunction:
         runtime_vals: list[Any] = []
         constexprs: dict[str, Any] = {}
 
+        # Shape is part of the matrix TTIR signature and hence the JIT key.
+        # Vector kernels retain scalar pointers and a runtime length.
+        matrix = any(getattr(x, "ndim", 0) >= 2 for x in bound.arguments.values())
         for name, param in self.sig.parameters.items():
             val = bound.arguments[name]
             if _is_constexpr_param(param) or isinstance(val, constexpr):
                 constexprs[name] = val.value if isinstance(val, constexpr) else val
             else:
-                runtime_specs.append(_infer_param_spec(name, val))
+                if matrix and hasattr(val, "shape"):
+                    validate_matrix_buffer(val)
+                    spec = ParamSpec(name, TensorType(tuple(val.shape), PointerType(F32)))
+                else:
+                    spec = _infer_param_spec(name, val)
+                runtime_specs.append(spec)
                 runtime_vals.append(val)
 
         return runtime_specs, runtime_vals, constexprs, npu_config
@@ -91,21 +99,21 @@ class JITFunction:
         self,
         runtime_specs: list[ParamSpec],
         constexprs: dict[str, Any],
-        npu_config: NPUTargetConfig,
-    ) -> CompiledNPUKernel:
+        npu_config: DSLTarget,
+    ) -> DSLKernel:
         key = (tuple(runtime_specs), tuple(sorted(constexprs.items())), npu_config)
         if key not in self._cache:
             self._cache[key] = compile_npu_kernel(self.fn, runtime_specs, constexprs, npu_config=npu_config)
         return self._cache[key]
 
-    def compile(self, *args: Any, **kwargs: Any) -> CompiledNPUKernel:
+    def compile(self, *args: Any, **kwargs: Any) -> DSLKernel:
         runtime_specs, _, constexprs, npu_config = self._bind(args, kwargs)
         return self._get_or_compile(runtime_specs, constexprs, npu_config)
 
     def __getitem__(
         self, grid: tuple[int, ...] | int | Callable[[dict[str, Any]], tuple[int, ...]]
-    ) -> Callable[..., CompiledNPUKernel]:
-        def launcher(*args: Any, **kwargs: Any) -> CompiledNPUKernel:
+    ) -> Callable[..., DSLKernel]:
+        def launcher(*args: Any, **kwargs: Any) -> DSLKernel:
             runtime_specs, runtime_vals, constexprs, npu_config = self._bind(args, kwargs)
             compiled = self._get_or_compile(runtime_specs, constexprs, npu_config)
             resolved_grid = grid(constexprs) if callable(grid) else grid

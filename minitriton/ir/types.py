@@ -79,3 +79,13 @@ class TensorType(IRType):
     def mlir_str(self) -> str:
         dims = "x".join(str(d) for d in self.shape)
         return f"tensor<{dims}x{self.elem_type.mlir_str()}>"
+
+
+def dot_type(a: IRType, b: IRType) -> TensorType:
+    if not isinstance(a, TensorType) or not isinstance(b, TensorType) or len(a.shape) != 2 or len(b.shape) != 2:
+        raise ValueError("dot expects rank-2 matrices A[M,K] and B[K,N]")
+    if a.elem_type != F32 or b.elem_type != F32:
+        raise TypeError("dot requires FP32 matrices")
+    if min(*a.shape, *b.shape) <= 0 or a.shape[1] != b.shape[0]:
+        raise ValueError(f"dot requires positive dimensions and matching K, got {a.shape} and {b.shape}")
+    return TensorType((a.shape[0], b.shape[1]), F32)

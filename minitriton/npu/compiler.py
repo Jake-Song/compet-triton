@@ -1,13 +1,17 @@
-"""NPU vector compilation and shared kernel emission."""
+"""Compile MiniTriton TTIR and emit scheduled NPU kernels."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from minitriton.conversion.ttir_to_matmul import CompiledDSLMatMul, lower_dot
 from minitriton.frontend.ast_to_ttir import ParamSpec, parse_python_to_raw_ttir
+from minitriton.ir.ops import Module
+from minitriton.ir.types import TensorType
 from minitriton.npu.codegen import emit_npu_assembly
 from minitriton.npu.ir import NPUModule, NPUTargetConfig, VectorMemoryPlan
+from minitriton.npu.matmul_npu import NPUMatMulHWConfig
 from minitriton.npu.passes import run_npu_pipeline
 from minitriton.npu.simulator import NPURuntime, NPUSimStats
 from minitriton.passes.pass_manager import PassSnapshot
@@ -106,23 +110,34 @@ def emit_vector_kernel(
     )
 
 
+DSLTarget = NPUTargetConfig | NPUMatMulHWConfig | None
+DSLKernel = CompiledNPUKernel | CompiledDSLMatMul
+
+
+def _lower_ttir(module: Module, npu_config: DSLTarget, reuse: bool, **artifacts) -> DSLKernel:
+    if any(op.opcode == "tt.dot" for op in module.function.body.ops):
+        if npu_config is not None and not isinstance(npu_config, NPUMatMulHWConfig):
+            raise TypeError("dot requires NPUMatMulHWConfig")
+        return lower_dot(module, npu_config or NPUMatMulHWConfig(), **artifacts)
+    if any(isinstance(p.ty, TensorType) for p in module.function.params):
+        raise ValueError("Whole-matrix DSL kernels require a dot operation")
+    if npu_config is not None and not isinstance(npu_config, NPUTargetConfig):
+        raise TypeError("Vector kernels require NPUTargetConfig")
+    mod, trace = run_npu_pipeline(module, target=npu_config, reuse_intermediate_buffers=reuse)
+    return emit_vector_kernel(mod, trace, [p.name.lstrip("%") for p in module.function.params], **artifacts)
+
+
 def compile_npu_ttir_module(
-    ttir_mod: Any,
+    ttir_mod: Module,
     *,
-    npu_config: NPUTargetConfig | None = None,
+    npu_config: DSLTarget = None,
     reuse_intermediate_buffers: bool = True,
-) -> CompiledNPUKernel:
-    """Compile an already-optimized TTIR Module (e.g., after Kernel Fusion) directly to NPU."""
-    cfg = npu_config or NPUTargetConfig()
+) -> DSLKernel:
+    """Compile an already-optimized TTIR module directly to NPU."""
     ttir_str = ttir_mod.dump()
-    npu_mod, npu_trace = run_npu_pipeline(
-        ttir_mod,
-        target=cfg,
-        reuse_intermediate_buffers=reuse_intermediate_buffers,
-    )
-    return emit_vector_kernel(
-        npu_mod, npu_trace, [p.name.lstrip("%") for p in ttir_mod.function.params], {},
-        raw_ttir=ttir_str, ttir=ttir_str,
+    return _lower_ttir(
+        ttir_mod, npu_config, reuse_intermediate_buffers, constexprs={},
+        python_source="", python_ast="", raw_ttir=ttir_str, ttir=ttir_str, ttir_pass_trace=[],
     )
 
 
@@ -131,18 +146,14 @@ def compile_npu_kernel(
     runtime_params: list[ParamSpec],
     constexprs: dict[str, Any],
     *,
-    npu_config: NPUTargetConfig | None = None,
+    npu_config: DSLTarget = None,
     reuse_intermediate_buffers: bool = True,
-) -> CompiledNPUKernel:
+) -> DSLKernel:
     """Compile a MiniTriton DSL kernel through TTIR and the native NPU passes."""
     fe = parse_python_to_raw_ttir(fn, runtime_params, constexprs)
-    raw_ttir = fe.raw_ttir_module.dump()
     ttir, pm = run_ttir_pipeline(fe.raw_ttir_module)
-    mod, trace = run_npu_pipeline(
-        ttir, target=npu_config, reuse_intermediate_buffers=reuse_intermediate_buffers,
-    )
-    return emit_vector_kernel(
-        mod, trace, [p.name for p in runtime_params], constexprs,
+    return _lower_ttir(
+        ttir, npu_config, reuse_intermediate_buffers, constexprs=dict(constexprs),
         python_source=fe.python_source, python_ast=fe.ast_dump,
-        raw_ttir=raw_ttir, ttir=ttir.dump(), ttir_pass_trace=list(pm.history),
+        raw_ttir=fe.raw_ttir_module.dump(), ttir=ttir.dump(), ttir_pass_trace=list(pm.history),
     )

@@ -351,6 +351,9 @@ def simulate_npu_matmul(compiled: CompiledNPUMatMul, a_in: Any, b_in: Any, c_out
     expected_bias = {"none": None, "column": (ir.n,), "matrix": (ir.m, ir.n)}[compiled.epilogue.bias]
     if (None if bias_arr is None else bias_arr.shape) != expected_bias:
         raise ValueError(f"Expected bias shape {expected_bias}")
+    # A tile store must not overwrite inputs still needed by later tiles.
+    if any(np.may_share_memory(out, src) for src in (a, b, bias_arr) if src is not None):
+        out = np.empty_like(out)
     stats = _Simulator(compiled, trace=trace).run(a, b, out, bias_arr)
     if hasattr(c_out, "detach"):
         import torch

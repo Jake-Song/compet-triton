@@ -43,7 +43,7 @@ build/npu/npu-opt < build/kernel.mlir
 
 ```text
 torch.export → Torch-MLIR → Linalg → linalg.to_npu ─┐
-@mt.jit → 자체 TTIR → ttir.lower_to_npuir ──────────┴→ NPU dialect
+@mt.jit → 자체 TTIR → 벡터 연산 또는 tt.dot ────────┴→ NPU dialect
                                                        ├→ 벡터 → 타일·VMEM·VLIW
                                                        └→ 행렬곱 → 타일·레이아웃·VMEM·DMA
 ```
@@ -132,10 +132,14 @@ K=160이면 10개 타일을 처리한다. 아래 슬롯 번호는 A와 B에 각�
 | 벡터 affine + ReLU | x[N], w[N], b[N] |
 
 `@mt.jit`의 NPU 변환은 1차원 FP32 입력에 대한 덧셈, 뺄셈, 곱셈, 나눗셈, 최댓값과 FMA 조합을 지원한다.
-한 커널 안에서 로드 폭은 일정해야 하며 출력 저장은 하나여야 한다. 행렬곱과 범용 축약은 지원하지 않는다.
+한 커널 안에서 로드 폭은 일정해야 하며 출력 저장은 하나여야 한다. 범용 축약은 지원하지 않는다.
 [벡터 예제](../examples/vector_add.py)처럼 `program_id(0) * BLOCK_SIZE + arange(0, BLOCK_SIZE)`와
 `offsets < n`을 사용한다. 현재 변환은 기본 포인터와 길이를 추출해 연속 DMA로 바꾼다.
 임의의 stride, 인덱스, 마스크, 경계 대체값은 파싱에 성공해도 원래 의미가 보존되지 않을 수 있다.
+
+[DSL 행렬곱 변환](../minitriton/conversion/ttir_to_matmul.py)은 `tl.dot`을 `tt.dot`으로 표현하고 `npu.matmul`에 연결한다.
+연속된 FP32 행렬 A[M,K], B[K,N]과 출력 C[M,N]을 사용한다. bias[N] 또는 bias[M,N]과 ReLU를 선택적으로 융합한다.
+한 프로그램이 전체 행렬곱을 표현하며 타일과 코어 배치는 NPU 패스가 결정한다. 오프셋과 마스크를 사용한 부분 행렬은 지원하지 않는다.
 
 ### 하드웨어 정책
 

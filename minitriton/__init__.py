@@ -3,7 +3,7 @@
 from minitriton import language
 from minitriton.compiler import JITFunction, jit
 from minitriton.ir.matmul_ir import MatMulIR, SwizzleEncoding, analyze_sram_bank_conflicts
-from minitriton.language import arange, constexpr, load, maximum, program_id, store
+from minitriton.language import arange, constexpr, dot, load, maximum, program_id, store
 from minitriton.npu import (
     BufferLifetime, CompiledNPUKernel, NPUEvent, NPUFabricConfig, NPUProfile,
     NPUResourceStats, NPUSRAMConfig, NPUSimStats, NPUTargetConfig,
@@ -45,6 +45,7 @@ __all__ = [
     "compile_npu_ttir_module",
     "compile_torch",
     "constexpr",
+    "dot",
     "fuse_ttir_kernels",
     "jit",
     "language",
