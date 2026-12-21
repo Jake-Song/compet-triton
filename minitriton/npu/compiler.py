@@ -7,8 +7,7 @@ from typing import Any, Callable
 
 from minitriton.conversion.tile_program import CompiledTileProgram, lower_tile_program
 from minitriton.conversion.tiles import is_canonical_gemm_tile, lift_tiles
-from minitriton.conversion.ttir_to_matmul import CompiledDSLMatMul, MatrixOptions, lower_dot
-from minitriton.conversion.ttir_graph import CompiledGraph, lower_graph
+from minitriton.conversion.ttir_to_matmul import CompiledDSLMatMul, MatrixOptions, lower_dot, validate_matrix_buffer
 from minitriton.frontend.ast_to_ttir import ParamSpec, parse_python_to_raw_ttir
 from minitriton.ir.ops import Module
 from minitriton.ir.types import TensorType
@@ -40,6 +39,8 @@ class CompiledNPUKernel:
     npu_pass_trace: list[PassSnapshot]
     npuasm: str
     last_sim_stats: NPUSimStats | None = None
+    # A whole-tensor VPU kernel dispatches one vector block per row.
+    row_shapes: dict[str, tuple[int, ...]] | None = None
 
     @property
     def name(self) -> str:
@@ -81,6 +82,18 @@ class CompiledNPUKernel:
         else:
             g = (int(grid[0]), int(grid[1]), int(grid[2]))
 
+        if self.row_shapes:
+            if g != (1, 1, 1):
+                raise ValueError("Whole-tensor kernels require grid (1,)")
+            runtime_args = list(runtime_args)
+            for i, name in enumerate(self.runtime_param_names):
+                if name in self.row_shapes:
+                    arg = runtime_args[i]
+                    validate_matrix_buffer(arg)
+                    if tuple(arg.shape) != self.row_shapes[name]:
+                        raise ValueError(f"Expected static shape {self.row_shapes[name]} for {name}")
+                    runtime_args[i] = arg.reshape(-1)
+            g = (next(shape[0] for shape in self.row_shapes.values() if len(shape) == 2), 1, 1)
         stats = NPURuntime().execute(self, g, runtime_args, trace=trace)
         self.last_sim_stats = stats
         return stats
@@ -114,37 +127,52 @@ def emit_vector_kernel(
 
 
 DSLTarget = NPUTargetConfig | NPUMatMulHWConfig | None
-DSLKernel = CompiledNPUKernel | CompiledDSLMatMul | CompiledGraph | CompiledTileProgram
+DSLKernel = CompiledNPUKernel | CompiledDSLMatMul | CompiledTileProgram
 
 
 def _lower_ttir(module: Module, npu_config: DSLTarget, reuse: bool, options: MatrixOptions, **artifacts) -> DSLKernel:
+    explicit = None
     if any(op.opcode in ("tt.load_tile", "tt.store_tile") for op in module.function.body.ops):
         if not is_canonical_gemm_tile(module):
             if options != MatrixOptions():
                 raise ValueError("Whole-matrix scheduling options apply only to whole-matrix or canonical tiled GEMM")
             return lower_tile_program(module, npu_config, **artifacts)
+        explicit = module
         module, launch = lift_tiles(module)
         if options.tile is not None and options.tile != launch.tile:
             raise ValueError("Explicit tile shape conflicts with compile tile")
-        options = replace(options, tile=launch.tile)
-        artifacts["tile_launch"] = launch
-        artifacts["ttir_pass_trace"].append(PassSnapshot("ttir.lift_tiles", module.dump()))
+
     if any(op.opcode == "tt.dot" for op in module.function.body.ops):
         if npu_config is not None and not isinstance(npu_config, NPUMatMulHWConfig):
             raise TypeError("dot requires NPUMatMulHWConfig")
         hw = npu_config or NPUMatMulHWConfig()
+        if explicit is not None:
+            trace = [*artifacts["ttir_pass_trace"], PassSnapshot("ttir.lift_tiles", module.dump())]
+            fused = lower_dot(module, hw, replace(options, tile=launch.tile), tile_launch=launch,
+                              **dict(artifacts, ttir_pass_trace=trace))
+            if fused is not None:
+                return fused
+            # Retain the original tile algorithm for a custom epilogue.
+            if replace(options, tile=None) != MatrixOptions():
+                raise ValueError("Whole-matrix scheduling options cannot apply to custom tile epilogues")
+            return lower_tile_program(explicit, hw, **artifacts)
         fused = lower_dot(module, hw, options, **artifacts)
         if fused is not None:
             return fused
-        return lower_graph(module, hw, options, reuse, **artifacts)
+        raise ValueError(
+            "A DSL kernel supports one whole-matrix dot with optional bias/ReLU. "
+            "Use compile_torch for model graphs or load_tile/store_tile for custom kernels."
+        )
     if options != MatrixOptions():
         raise ValueError("Matrix scheduling options require a dot operation")
     if npu_config is not None and not isinstance(npu_config, NPUTargetConfig):
         raise TypeError("Vector kernels require NPUTargetConfig")
-    if any(isinstance(p.ty, TensorType) for p in module.function.params):
-        return lower_graph(module, npu_config or NPUTargetConfig(), options, reuse, **artifacts)
     mod, trace = run_npu_pipeline(module, target=npu_config, reuse_intermediate_buffers=reuse)
-    return emit_vector_kernel(mod, trace, [p.name.lstrip("%") for p in module.function.params], **artifacts)
+    kernel = emit_vector_kernel(mod, trace, [p.name.lstrip("%") for p in module.function.params], **artifacts)
+    kernel.row_shapes = {op.operands[0].name.lstrip("%"): op.operands[0].ty.shape
+                         for op in module.function.body.ops if op.opcode in ("tt.load", "tt.store")
+                         and isinstance(op.operands[0].ty, TensorType) and not op.operands[0].defining_op} or None
+    return kernel
 
 
 def compile_npu_ttir_module(

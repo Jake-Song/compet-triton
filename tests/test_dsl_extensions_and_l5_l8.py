@@ -6,6 +6,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from examples.flash_attention import flash_attention_tiled
 import minitriton as mt
 import minitriton.language as tl
 from minitriton.npu.mlir import verify_npu_ir
@@ -47,12 +48,12 @@ def test_dsl_cmpf_where_clamp_fma_and_mask_other():
 
 @mt.jit
 def norms_2d(x, out_rms, out_ln):
-    v = mt.load(x)
-    mt.store(out_rms, mt.rmsnorm(v, eps=1e-5))
-    mt.store(out_ln, mt.layernorm(v, eps=1e-5))
+    v = mt.load_tile(x, (0, 0), (16, 32))
+    mt.store_tile(out_rms, (0, 0), mt.rmsnorm(v, eps=1e-5))
+    mt.store_tile(out_ln, (0, 0), mt.layernorm(v, eps=1e-5))
 
 
-def test_dsl_rmsnorm_layernorm_and_multi_output_graph():
+def test_dsl_rmsnorm_layernorm_in_one_tile_program():
     rng = np.random.default_rng(12)
     x = rng.standard_normal((16, 32), dtype=np.float32)
     out_rms = np.empty_like(x)
@@ -64,7 +65,7 @@ def test_dsl_rmsnorm_layernorm_and_multi_output_graph():
     ln_ref = centered / np.sqrt(np.mean(centered * centered, axis=-1, keepdims=True) + 1e-5)
     np.testing.assert_allclose(out_rms, rms_ref, atol=1e-5)
     np.testing.assert_allclose(out_ln, ln_ref, atol=1e-5)
-    assert len(kernel.outputs) == 2
+    assert kernel.ttir.count("tt.store_tile") == 2
     profile = mt.profile_npu(kernel.last_sim_stats)
     assert profile.total_cycles == kernel.last_sim_stats.total_cycles > 0
 
@@ -85,7 +86,7 @@ def test_masked_load_other_value_preserved():
 
 
 # ---------------------------------------------------------------------------
-# 2. General TTIR -> NPU Dialect lowering
+# 2. Single-kernel lowering
 # ---------------------------------------------------------------------------
 
 @mt.jit
@@ -95,40 +96,11 @@ def two_layer_mlp(x, w1, b1, w2, b2, out):
     mt.store(out, y)
 
 
-def test_graph_fuses_dot_bias_relu_in_mlp():
-    rng = np.random.default_rng(13)
-    x = rng.standard_normal((32, 48), dtype=np.float32)
-    w1 = rng.standard_normal((48, 32), dtype=np.float32)
-    b1 = rng.standard_normal((32,), dtype=np.float32)
-    w2 = rng.standard_normal((32, 16), dtype=np.float32)
-    b2 = rng.standard_normal((16,), dtype=np.float32)
-    out = np.empty((32, 16), dtype=np.float32)
-
-    kernel = two_layer_mlp[1](x, w1, b1, w2, b2, out, tile=(16, 16, 16))
-    expected = np.maximum(x @ w1 + b1, 0.0) @ w2 + b2
-    np.testing.assert_allclose(out, expected, atol=1e-4, rtol=1e-4)
-    # Both layers fuse their bias/relu into MXU epilogues: 2 stages total, not 4.
-    assert len(kernel.stages) == 2
-    assert kernel.stages[0].kernel.epilogue == mt.MatMulEpilogue("column", "relu")
-    assert kernel.stages[1].kernel.epilogue == mt.MatMulEpilogue("column", "none")
-
-
-@mt.jit
-def transposed_linear_and_scaled_bias(x, w, b, out):
-    scaled_b = mt.load(b) * 2.0
-    mt.store(out, mt.dot(x, mt.trans(w)) + scaled_b)
-
-
-def test_graph_transpose_and_1d_bias_stage():
-    rng = np.random.default_rng(14)
-    x = rng.standard_normal((24, 32), dtype=np.float32)
-    w = rng.standard_normal((16, 32), dtype=np.float32)
-    b = rng.standard_normal((16,), dtype=np.float32)
-    out = np.empty((24, 16), dtype=np.float32)
-
-    kernel = transposed_linear_and_scaled_bias[1](x, w, b, out, tile=(16, 16, 16))
-    np.testing.assert_allclose(out, x @ w.T + b * 2.0, atol=1e-4, rtol=1e-4)
-    assert "npu.dma_transpose" in kernel.npuir
+def test_whole_matrix_mlp_belongs_to_compile_torch():
+    args = [np.zeros(shape, np.float32) for shape in
+            [(32, 48), (48, 32), (32,), (32, 16), (16,), (32, 16)]]
+    with pytest.raises(ValueError, match="compile_torch"):
+        two_layer_mlp.compile(*args)
 
 
 @mt.jit
@@ -157,31 +129,6 @@ def test_post_reduction_expressions_to_1d_output():
     post_reduction_1d[2](x1, out1, len(x1), BLOCK=512)
     expected = np.array([np.sqrt(np.mean(x1[:512] ** 2) + 1e-5), np.sqrt(np.mean(x1[512:] ** 2) + 1e-5)])
     np.testing.assert_allclose(out1, expected, rtol=1e-5)
-
-
-@mt.jit
-def shared_subgraph_multi_output(x, w1, w2, out_h, out_y):
-    h = mt.silu(mt.dot(x, w1))
-    y = mt.dot(h, w2)
-    mt.store(out_h, h)
-    mt.store(out_y, y)
-
-
-def test_shared_subgraph_multi_output_executes_shared_stage_once():
-    rng = np.random.default_rng(16)
-    x = rng.standard_normal((16, 32), dtype=np.float32)
-    w1 = rng.standard_normal((32, 24), dtype=np.float32)
-    w2 = rng.standard_normal((24, 16), dtype=np.float32)
-    out_h = np.empty((16, 24), dtype=np.float32)
-    out_y = np.empty((16, 16), dtype=np.float32)
-
-    kernel = shared_subgraph_multi_output[1](x, w1, w2, out_h, out_y, tile=(16, 16, 16))
-    raw_h = x @ w1
-    ref_h = raw_h / (1.0 + np.exp(-raw_h))
-    np.testing.assert_allclose(out_h, ref_h, atol=1e-4, rtol=1e-4)
-    np.testing.assert_allclose(out_y, ref_h @ w2, atol=1e-4, rtol=1e-4)
-    # Stage 0: dot(x, w1), Stage 1: silu(stage0), Stage 2: dot(stage1, w2) — shared stages run once.
-    assert len(kernel.stages) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -380,29 +327,10 @@ def test_l8_noc_routing_xy_yx_adaptive_and_auto():
 # 5. General explicit tile programming for complex operations
 # ---------------------------------------------------------------------------
 
-@mt.jit
-def flash_attention_tiled(Q, K, V, Out, M, N, D, BM: mt.constexpr, BN: mt.constexpr, SCALE: mt.constexpr):
-    pid_m = mt.program_id(0)
-    q = mt.load_tile(Q, (pid_m * BM, 0), (BM, D))
-    m_i = mt.full((BM, 1), -1e9)
-    l_i = mt.zeros((BM, 1))
-    acc = mt.zeros((BM, D))
-    for j in range(0, N, BN):
-        k = mt.load_tile(K, (j, 0), (BN, D))
-        v = mt.load_tile(V, (j, 0), (BN, D))
-        s = mt.dot(q, mt.trans(k)) * SCALE
-        m_new = mt.maximum(m_i, mt.max(s, axis=1, keepdims=True))
-        p = mt.exp(s - m_new)
-        alpha = mt.exp(m_i - m_new)
-        l_i = l_i * alpha + mt.sum(p, axis=1, keepdims=True)
-        acc = acc * alpha + mt.dot(p, v)
-        m_i = m_new
-    mt.store_tile(Out, (pid_m * BM, 0), acc / l_i)
-
-
-def test_explicit_tile_flash_attention():
+@pytest.mark.parametrize("m,n", [(32, 48), (32, 49), (17, 7), (19, 31), (1, 1)])
+def test_explicit_tile_flash_attention(m, n):
     rng = np.random.default_rng(23)
-    m, n, d = 32, 48, 32
+    d = 32
     q = rng.standard_normal((m, d), dtype=np.float32)
     k = rng.standard_normal((n, d), dtype=np.float32)
     v = rng.standard_normal((n, d), dtype=np.float32)
@@ -410,8 +338,9 @@ def test_explicit_tile_flash_attention():
     scale = float(1.0 / np.sqrt(d))
 
     hw = mt.NPUMatMulHWConfig(num_cores=2, vmem_size_bytes=64 * 1024)
-    kernel = flash_attention_tiled[2](q, k, v, out, m, n, d, BM=16, BN=16, SCALE=scale,
-                                      npu_config=hw, trace=True)
+    blocks = (m + 15) // 16
+    kernel = flash_attention_tiled[blocks](q, k, v, out, m, n, d, BM=16, BN=16, SCALE=scale,
+                                          npu_config=hw, trace=True)
 
     scores = (q @ k.T) * scale
     scores = scores - scores.max(axis=-1, keepdims=True)
@@ -420,13 +349,26 @@ def test_explicit_tile_flash_attention():
     np.testing.assert_allclose(out, expected, atol=1e-4, rtol=1e-4)
 
     stats = kernel.last_sim_stats
-    assert stats.programs_executed == 2
+    assert stats.programs_executed == blocks
+    assert stats.hbm_bytes_read == q.nbytes + blocks * (k.nbytes + v.nbytes)
+    assert stats.hbm_bytes_written == out.nbytes
     assert stats.mxu_compute_cycles > 0 and stats.vpu_compute_cycles > 0
     assert "npu.mxu_tile_matmul" in kernel.npuir
     assert "npu.dma_load_tile" in kernel.npuir
     assert "npu.dma_store_tile" in kernel.npuir
     profile = mt.profile_npu(stats)
     assert profile.total_cycles == stats.total_cycles > 0
+
+
+def test_attention_padding_cannot_dominate_negative_scores():
+    # All valid logits are -1024. A zero-padded logit would dominate the
+    # maximum, underflow every valid exponential and corrupt the output.
+    q = np.full((3, 8), 8.0, np.float32)
+    k = np.full((17, 8), -16.0, np.float32)
+    v = np.arange(17 * 8, dtype=np.float32).reshape(17, 8)
+    out = np.empty_like(q)
+    flash_attention_tiled[1](q, k, v, out, 3, 17, 8, BM=4, BN=16, SCALE=1.0)
+    np.testing.assert_allclose(out, np.broadcast_to(v.mean(axis=0), q.shape))
 
 
 @mt.jit

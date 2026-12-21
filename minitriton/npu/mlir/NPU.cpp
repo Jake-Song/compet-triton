@@ -4,6 +4,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -625,6 +626,7 @@ int main(int argc, char **argv) {
   ctx.getOrLoadDialect<func::FuncDialect>();
   ctx.getOrLoadDialect<arith::ArithDialect>();
   ctx.getOrLoadDialect<linalg::LinalgDialect>();
+  ctx.getOrLoadDialect<math::MathDialect>();
   ctx.getOrLoadDialect<tensor::TensorDialect>();
   auto input = llvm::MemoryBuffer::getSTDIN();
   if (!input)
@@ -634,8 +636,14 @@ int main(int argc, char **argv) {
     return 1;
   if (argc == 2 && StringRef(argv[1]) == "--compile")
     return failed(compile(*module));
-  if (argc != 1) {
-    llvm::errs() << "usage: npu-opt [--compile] < kernel.mlir\n";
+  if (argc == 2 && StringRef(argv[1]) == "--lower-graph") {
+    PassManager pm(&ctx);
+    pm.addPass(std::make_unique<NPUPass<npu::lowerGraph>>());
+    if (failed(pm.run(*module)) || failed(verify(*module)))
+      return 1;
+    return failed(npu::exportGraph(*module));
+  } else if (argc != 1) {
+    llvm::errs() << "usage: npu-opt [--compile|--lower-graph] < kernel.mlir\n";
     return 1;
   }
   module->print(llvm::outs());

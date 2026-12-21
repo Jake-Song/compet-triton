@@ -1,4 +1,4 @@
-"""Whole-function instruction selection for the static NPU subset."""
+"""Select a specialized kernel where possible, otherwise lower the entire MLIR graph."""
 
 from iree.compiler import ir
 
@@ -18,7 +18,7 @@ def _match_epilogue(module, shapes):
             pattern.operation, ir.OperationEquivalenceFlags.IGNORE_LOCATIONS
         ):
             return MatMulEpilogue(bias, activation)
-    raise ValueError("Unsupported Linalg graph: expected A @ B, optional bias add, then optional ReLU")
+    return None
 
 
 def lower_to_npu(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy=MatMulPolicy()):
@@ -26,10 +26,24 @@ def lower_to_npu(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy
     trace.append(PassSnapshot("input.linalg", str(module)))
     optimize(module)
     trace.append(PassSnapshot("linalg.fuse_elementwise", str(module)))
-    if len(shapes[0]) == 1:
+    block = module.body.operations[0].regions[0].blocks[0]
+    if tuple(tuple(ir.RankedTensorType(a.type).shape) for a in block.arguments) != shapes:
+        raise ValueError(f"Exported program does not match static shapes {shapes}")
+    fast = len(shapes) in (2, 3)
+    if fast and len(shapes[0]) == 1 and all(s == shapes[0] for s in shapes):
         from minitriton.conversion.vector_to_npu import lower_vector
-        return lower_vector(module, trace, shapes, tile[0], hw)
-    epilogue = _match_epilogue(module, shapes)
+        vector = lower_vector(module, trace, shapes, tile[0], hw)
+        if vector is not None:
+            return vector
+    epilogue = None
+    if fast and len(shapes[0]) == len(shapes[1]) == 2 and shapes[0][1] == shapes[1][0]:
+        m, n = shapes[0][0], shapes[1][1]
+        if len(shapes) == 2 or shapes[2] in ((n,), (m, n)):
+            epilogue = _match_epilogue(module, shapes)
+    if epilogue is None:
+        from minitriton.conversion.linalg_graph import lower_graph
+        return lower_graph(module, trace, shapes, hw=hw, tile=tile, num_stages=num_stages,
+                           swizzle=swizzle, policy=policy)
     (m, k), (_, n), *_ = shapes
     kernel = _compile_matmul("matmul_kernel", m, n, k, tile, num_stages, swizzle, hw, epilogue, module,
                              policy=policy)

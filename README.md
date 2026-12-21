@@ -1,7 +1,7 @@
 # MiniTriton
 
 MiniTriton은 PyTorch 모델과 자체 Python DSL 커널을 NPU용 MLIR로 변환하고 CPU 시뮬레이터에서 실행하는 학습용 컴파일러입니다.
-두 프런트엔드는 연산을 같은 NPU dialect로 표현합니다. 이후 패스는 입력 언어와 관계없이 벡터와 행렬곱에 맞게 실행됩니다.
+PyTorch가 모델 그래프를 담당하고 MiniTriton DSL은 개별 커널을 표현합니다. 두 경로는 행렬곱과 벡터의 네이티브 최적화 패스를 공유합니다.
 
 > 개념 정리 및 실습 가이드는 [docs/MINITRITON_STUDY_GUIDE.md](docs/MINITRITON_STUDY_GUIDE.md)를 참고하세요.
 >
@@ -34,24 +34,39 @@ make -C minitriton/npu/mlir
 .venv/bin/python -m pytest
 ```
 
-## PyTorch와 MiniTriton DSL의 공통 NPU 백엔드
+## PyTorch 모델과 MiniTriton 커널
 
-```text
-PyTorch  → torch.export → Torch-MLIR → Linalg → linalg.to_npu ─┐
-@mt.jit  → Python AST → 자체 TTIR → 벡터 연산 또는 tt.dot ─────┤
-                                                               ▼
-                                                        NPU dialect
-                                        ┌──────────────────────┴──────────────────┐
-                                        ▼                                         ▼
-                               벡터 DMA·VPU 연산                            npu.matmul
-                              타일·VMEM·VLIW 패스                     타일·배치·할당·파이프라인
-                                        ▼                                         ▼
-                                 벡터 시뮬레이터                         행렬곱 시뮬레이터
+| 작성 대상 | 진입점 | 컴파일 경로 |
+|---|---|---|
+| 여러 연산이 연결된 모델 | `mt.compile_torch`, `mt.npu_backend` | PyTorch의 FX 그래프 → Torch-MLIR → Linalg → 모델 단위 MLIR 변환 → 커널별 스케줄 |
+| 단일 GEMM, 벡터, 행 단위 축약 | `@mt.jit` | Python AST → TTIR → 네이티브 NPU 패스 |
+| 여러 타일에 걸친 직접 구현 | `@mt.jit`과 `load_tile`, `store_tile` | 표준 GEMM은 공통 행렬곱 패스를 사용하고, 그 외 타일 프로그램은 전용 Python 시뮬레이터에서 실행 |
+
+모델을 작성할 때는 PyTorch 연산으로 연결하세요. 이미 내보낸 `ExportedProgram`이 있으면 그 그래프를 그대로 가져옵니다.
+입력은 정적 크기의 연속 FP32 CPU 텐서입니다. 다음 예제에서 첫 번째 행렬곱은 bias와 ReLU를 함께 처리하고, 두 번째 행렬곱은 그 결과를 사용합니다.
+
+```python
+import torch
+import minitriton as mt
+
+class MLP(torch.nn.Module):
+    def forward(self, x, w1, b1, w2, b2):
+        return torch.relu(x @ w1 + b1) @ w2 + b2
+
+args = tuple(torch.randn(s) for s in [(32, 48), (48, 32), (32,), (32, 16), (16,)])
+model = MLP()
+exported = torch.export.export(model, args)
+program = mt.compile_torch(exported, *args)
+torch.testing.assert_close(program(*args), model(*args), atol=1e-4, rtol=1e-4)
+print(program.linalg)  # 최적화된 Linalg 함수
+print(program.npuir)   # 한 함수에 연결된 두 npu.matmul
 ```
 
-- **PyTorch**는 정적 FP32 CPU 텐서에서 벡터 덧셈, `relu(x * w + b)`, 행렬곱과 선택적 bias·ReLU를 지원합니다.
-- **자체 DSL**은 연속된 1차원 벡터의 산술 연산 조합을 지원합니다. `@mt.jit`의 기본 타깃은 NPU이며 `target="npu"`도 유효합니다.
-- **행렬곱**은 자체 DSL의 `tl.dot()`, PyTorch, `mt.compile_npu_matmul()`에서 동일한 `npu.matmul` 최적화 패스를 사용합니다.
+기존 DSL에서 여러 전체 행렬곱을 연결한 코드는 위처럼 모델로 옮기세요. 타일을 직접 공유하거나 누산 상태를 제어하려면
+[FlashAttention 커널](examples/flash_attention.py)처럼 한 타일 프로그램 안에 여러 연산을 작성할 수 있습니다.
+이 커널은 마지막 K/V 타일의 유효하지 않은 열을 최댓값과 정규화 계산 전에 제외합니다.
+
+### 단일 커널의 스케줄 확인
 
 [두 프런트엔드 예제](examples/npu_frontends.py)는 같은 벡터 덧셈의 출력과 메모리 계획을 비교합니다.
 [지원 범위](docs/NPU_MLIR.md#inputs)와 [패스별 검증 테스트](tests/test_minitriton_frontends.py)도 참고하세요.

@@ -59,3 +59,8 @@ def compile_module(body, options: dict[str, int], names: tuple[str, ...], *, pat
     plan = json.loads(_run(source, "--compile"))
     trace = [PassSnapshot(name, ir) for name, ir in zip(names, plan.pop("snapshots"), strict=True)]
     return plan, trace
+
+
+def lower_model(module):
+    """Run native tensor graph selection before lowering individual kernels."""
+    return json.loads(_run(str(module), "--lower-graph"))

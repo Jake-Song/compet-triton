@@ -102,9 +102,18 @@ def test_dsl_dot_does_not_ignore_unsupported_operations():
 
     with pytest.raises(ValueError, match="without offsets"):
         shifted.compile(*inputs())
-    a, b, out = inputs()
-    kernel = scaled[1](a, b, out)
-    assert "npu.mxu_matmul" in kernel.npuir and "npu.vpu_mul" in kernel.npuir
+    with pytest.raises(ValueError, match="load_tile"):
+        scaled.compile(*inputs())
+
+    @mt.jit
+    def scaled_tile(a, b, out):
+        x = mt.load_tile(a, (0, 0), (16, 16))
+        w = mt.load_tile(b, (0, 0), (16, 16))
+        mt.store_tile(out, (0, 0), mt.dot(x, w) * 3.0)
+
+    a, b, out = inputs(16, 16, 16)
+    kernel = scaled_tile[1](a, b, out)
+    assert "npu.mxu_tile_matmul" in kernel.npuir and "npu.vpu_mul" in kernel.npuir
     np.testing.assert_allclose(out, (a @ b) * 3.0, atol=1e-4, rtol=1e-4)
 
 

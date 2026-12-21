@@ -11,7 +11,7 @@ LDLIBS := -lMLIR -lLLVM-20
 GEN := $(addprefix $(OUT)/,dialect-decls.inc dialect-defs.inc typedef-decls.inc typedef-defs.inc op-decls.inc op-defs.inc)
 all: $(OUT)/npu-opt
 
-$(OUT)/npu-opt: $(OUT)/NPU.o $(OUT)/NPUOps.o $(OUT)/VectorMemory.o
+$(OUT)/npu-opt: $(OUT)/NPU.o $(OUT)/NPUOps.o $(OUT)/VectorMemory.o $(OUT)/Graph.o
 	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@.tmp
 	mv $@.tmp $@
 

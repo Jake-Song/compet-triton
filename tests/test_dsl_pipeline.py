@@ -105,18 +105,11 @@ def graph(a, b, c, d, bias, out):
     mt.store(out, mt.silu(z))
 
 
-def test_graph_with_two_dots_and_broadcast():
+def test_whole_tensor_branches_require_model_frontend():
     a, b, out = data()
     c, d, _ = data(k=31)
-    bias = np.arange(21, dtype=np.float32)
-    args = [a, b, c, d, bias, out]
-    kernel = graph.compile(*args, tile=(16, 16, 8))
-    stats = kernel.launch(1, args, trace=True)
-    z = (a @ b + c @ d) / 2 - bias
-    np.testing.assert_allclose(out, z / (1 + np.exp(-z)), atol=1e-4, rtol=1e-4)
-    assert len(stats.stages) == 3
-    assert stats.timeline[-1].end_cycle == stats.total_cycles
-    assert stats.stages[-1].dma_bytes_read == 3 * out.nbytes
+    with pytest.raises(ValueError, match="compile_torch"):
+        graph.compile(a, b, c, d, np.arange(21, dtype=np.float32), out)
 
 
 @mt.jit

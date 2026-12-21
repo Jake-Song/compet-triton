@@ -12,6 +12,8 @@
 #include "op-decls.inc"
 
 namespace npu {
+mlir::LogicalResult lowerGraph(mlir::ModuleOp module);
+mlir::LogicalResult exportGraph(mlir::ModuleOp module);
 mlir::LogicalResult allocateVector(mlir::ModuleOp module);
 mlir::LogicalResult scheduleVector(mlir::ModuleOp module);
 

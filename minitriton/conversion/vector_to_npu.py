@@ -14,7 +14,7 @@ def lower_vector(module, trace, shapes, block_size, hw):
     pattern = vector_module(shapes[0][0], affine)
     optimize(pattern)
     if not module.operation.is_structurally_equivalent(pattern.operation, ir.OperationEquivalenceFlags.IGNORE_LOCATIONS):
-        raise ValueError("Unsupported Linalg vector graph: expected x + y or relu(x * w + b)")
+        return None
     names = ("x", "y", "bias", "out") if affine else ("x", "y", "out")
     pattern = "affine_relu" if affine else "add"
     mod, snapshots = lower_vector_ir(

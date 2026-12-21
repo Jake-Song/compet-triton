@@ -90,8 +90,12 @@ def test_reject_semantic_changes():
             return torch.relu(x @ w - bias)
 
     data = inputs()
-    with pytest.raises(ValueError, match="Unsupported Linalg"):
-        mt.compile_torch(Subtract(), *data)
+    # Subtraction must never be mistaken for the GEMM bias addition.
+    model = Subtract()
+    program = mt.compile_torch(model, *data)
+    assert program.kernel.stages[0].kernel.epilogue == mt.MatMulEpilogue()
+    assert "npu.vpu_sub" in program.kernel.stages[1].kernel.npuir
+    torch.testing.assert_close(program(*data), model(*data), atol=1e-4, rtol=1e-4)
     with pytest.raises(TypeError, match="FP32"):
         mt.compile_torch(Projection(), *(x.half() for x in data))
     with pytest.raises(ValueError, match="contiguous"):

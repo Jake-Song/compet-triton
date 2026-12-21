@@ -42,18 +42,19 @@ build/npu/npu-opt < build/kernel.mlir
 ## 계층별 동작
 
 ```text
-torch.export → Torch-MLIR → Linalg → linalg.to_npu ─┐
+torch.export → Torch-MLIR → Linalg → 모델/단일 커널 ─┐
 @mt.jit → 자체 TTIR → 벡터 연산 또는 tt.dot ────────┴→ NPU dialect
                                                        ├→ 벡터 → 타일·VMEM·VLIW
                                                        └→ 행렬곱 → 타일·레이아웃·VMEM·DMA
 ```
 
-**공통 경계는 NPU dialect다.** 프런트엔드는 입력 언어의 연산과 의존성을 NPU 연산으로 옮긴다.
+**벡터와 행렬곱의 공통 경계는 NPU dialect다.** 프런트엔드는 입력 언어의 연산과 의존성을 NPU 연산으로 옮긴다.
 [네이티브 패스](../minitriton/npu/mlir/NPU.cpp#L438)는 모듈의 연산 종류에 따라 행렬곱 또는 벡터 패스를 실행한다.
 새 하드웨어 정책은 해당 패스와 비용 모델에 구현해 같은 종류의 연산을 만드는 모든 경로가 공유한다.
 
 | 단계 | MLIR에서 하는 일 |
 |---|---|
+| `linalg.lower_graph` | 모델의 한 함수에서 각 행렬곱을 `npu.matmul`로 바꾸고, 단일 소비자 조건을 만족할 때만 bias와 ReLU를 융합한다. |
 | `linalg.to_npu` | 정적 FP32 패턴의 연산과 피연산자를 검사하고, 행렬곱과 후처리를 `npu.matmul`에 담거나 벡터 연산을 DMA와 VPU의 SSA 연산으로 변환한다. |
 | `npu.tile` | BM, BN, BK, 입출력 슬롯 수, K 분할 수, 패널 배치와 뱅크 패딩을 정한다. VMEM과 공유 SRAM 용량을 검사하고 물리 코어 순서에 따라 출력 타일을 배정한다. |
 | `npu.layout` | A와 B의 XOR 주소 변환 폭을 정한다. 타일 너비에 맞지 않는 설정을 거부한다. |
@@ -111,7 +112,8 @@ K=160이면 10개 타일을 처리한다. 아래 슬롯 번호는 A와 B에 각�
 - [PyTorch 경로의 Linalg 패스](../minitriton/ir/linalg.py)는 MLIR verifier와 `canonicalize`, `cse`,
   `linalg-fuse-elementwise-ops`를 실행한다. [변환 단계](../minitriton/conversion/linalg_to_npu.py)에서
   인덱스 맵, 타입, 연산 본문과 SSA 연결이 지원 패턴과 구조적으로 같은지 확인한다.
-  지원 범위를 벗어난 그래프를 만나면 컴파일 오류를 반환한다.
+  함수 전체가 기존 단일 커널 패턴에 맞으면 전용 패스를 사용한다. 그 외의 함수는
+  [모델 변환 패스](../minitriton/npu/mlir/Graph.cpp)에서 분석한다. 지원하지 않는 연산과 축약 축은 컴파일 오류로 진단한다.
 - [프로세스 경계](../minitriton/npu/mlir/__init__.py)에서 검증된 Linalg 모듈에 패턴과 타깃 설정을 붙여
   MLIR 텍스트로 전달한다. IREE와 upstream MLIR이 각자 사용하는 LLVM 라이브러리를 분리한다.
   `npu-opt --compile`은 이 구조 검사를 거친 내부 입력용이다. 일반 파일 검증에는 옵션 없이 실행한다.
@@ -120,19 +122,37 @@ K=160이면 10개 타일을 처리한다. 아래 슬롯 번호는 A와 B에 각�
   CPU 시뮬레이터는 각각 `CompiledNPUMatMul`과 `CompiledNPUKernel` 객체를 직접 받는다.
 
 <a id="inputs"></a>
-### 입력 계약
+### PyTorch 모델의 입출력과 실행
 
-`mt.compile_torch`는 정적 크기의 비어 있지 않은 연속 FP32 CPU 텐서와 단일 출력 추론을 지원한다.
-파라미터도 입력으로 전달한다. 다음 표에 있는 연산 패턴과 입력 크기를 검사한다.
+`mt.compile_torch`는 정적 크기의 비어 있지 않은 연속 FP32 CPU 텐서(1차원 또는 2차원)를 받는다.
+`ExportedProgram.graph`를 FX importer에 전달한다. 파라미터와 버퍼는 그래프 서명의 입력 순서에 따라 바인딩한다.
+모델이 반환하는 텐서의 순서와 튜플, 딕셔너리 구조는 PyTorch 출력 명세로 복원한다.
 
-| PyTorch 연산 | 입력 |
+`npu-opt --lower-graph`는 최적화된 Linalg 모듈을 읽고 모델 함수의 SSA 연결을 유지한다.
+예를 들어 `h = x @ w`와 `return h, torch.relu(h + b)`에서 원래 행렬곱 결과가 출력에도 쓰이므로
+bias와 ReLU는 별도 벡터 커널에서 처리한다. 모델의 `program.npuir`에는 네이티브 검증을 거친
+`npu.matmul`, `linalg.generic`, `linalg.transpose`가 함께 나타날 수 있다.
+
+| 지원 연산 | 처리 방식 |
 |---|---|
-| 행렬곱, 선택적 bias와 ReLU | A[M,K], B[K,N], 선택적 bias[N] 또는 bias[M,N] |
-| 벡터 덧셈 | x[N], y[N] |
-| 벡터 affine + ReLU | x[N], w[N], b[N] |
+| FP32 행렬곱, 선택적 bias와 ReLU | 표준 인덱스 맵과 0 초기화를 확인하고 공통 행렬곱 패스를 적용한다. |
+| 원소별 산술과 활성화 | Linalg 영역의 SSA 연산을 VPU 연산으로 선택한다. 열 벡터와 행별 스칼라 브로드캐스트를 지원한다. |
+| 행별 합계와 평균 | 마지막 축을 합산하고 평균에 필요한 나눗셈 등은 VPU에서 처리한다. |
+| 2차원 전치 | `linalg.transpose`를 시뮬레이터의 전치 단계로 실행한다. |
 
-`@mt.jit`의 NPU 변환은 1차원 FP32 입력에 대한 덧셈, 뺄셈, 곱셈, 나눗셈, 최댓값과 FMA 조합을 지원한다.
-한 커널 안에서 로드 폭은 일정해야 하며 출력 저장은 하나여야 한다. 범용 축약은 지원하지 않는다.
+[시뮬레이터 연결 코드](../minitriton/conversion/linalg_graph.py)는 네이티브 패스가 내보낸 SSA 번호로 커널을 연결한다.
+`program.kernel.stages`에서 개별 커널을 확인할 수 있다. 단계들은 순서대로 실행하며 중간 텐서를 마지막 소비 후 해제한다.
+서로 다른 행렬곱 사이의 타일 공유나 병렬 실행은 자동화하지 않는다.
+[모델 테스트](../tests/test_torch_graph.py)는 분기, 합류, 다중 출력, 가중치와 버퍼, 재실행을 검증한다.
+
+### DSL 커널의 입력 계약
+
+`@mt.jit`은 한 커널을 컴파일한다. 일반 벡터와 행 단위 VPU 커널은 한 번의 출력 저장을 지원하며
+축약은 마지막 축에 적용한다. 여러 전체 텐서 연산을 별도 커널로 분할하려면 PyTorch 모델로 작성한다.
+여러 누산기나 출력을 한 커널에서 관리하려면 `load_tile`과 `store_tile`을 사용한다.
+[FlashAttention](../examples/flash_attention.py)처럼 일반 GEMM으로 변환할 수 없는 타일 커널은
+[타일 시뮬레이터](../minitriton/conversion/tile_program.py)가 TTIR을 해석한다. 이 경로의 IR과 어셈블리는 확인용이다.
+
 [벡터 예제](../examples/vector_add.py)처럼 `program_id(0) * BLOCK_SIZE + arange(0, BLOCK_SIZE)`와
 `offsets < n`을 사용한다. 현재 변환은 기본 포인터와 길이를 추출해 연속 DMA로 바꾼다.
 임의의 stride, 인덱스, 마스크, 경계 대체값은 파싱에 성공해도 원래 의미가 보존되지 않을 수 있다.

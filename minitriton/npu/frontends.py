@@ -12,13 +12,14 @@ from minitriton.passes.pass_manager import PassSnapshot
 
 if TYPE_CHECKING:
     import torch
+    from minitriton.conversion.linalg_graph import CompiledGraph
 
 
 def _shapes(inputs):
     import torch
 
-    if len(inputs) not in (2, 3):
-        raise ValueError("Expected two tensors and an optional bias tensor")
+    if not inputs:
+        raise ValueError("Expected tensor inputs")
     for x in inputs:
         if not isinstance(x, torch.Tensor) or x.dtype != torch.float32 or x.device.type != "cpu":
             raise TypeError("NPU simulator inputs must be FP32 CPU tensors")
@@ -27,21 +28,23 @@ def _shapes(inputs):
         if not x.is_contiguous() or not x.numel():
             raise ValueError("Expected nonempty contiguous row-major inputs")
     shapes = tuple(tuple(x.shape) for x in inputs)
-    a, b, *bias = shapes
-    if len(a) == 1 and all(shape == a for shape in shapes):
-        return shapes
-    if len(a) != 2 or len(b) != 2 or a[1] != b[0]:
-        raise ValueError("Expected A[M,K] and B[K,N]")
-    if bias and bias[0] not in ((b[1],), (a[0], b[1])):
-        raise ValueError("Bias shape must be [N] or [M,N]")
+    if any(len(s) not in (1, 2) for s in shapes):
+        raise ValueError("Expected static rank-1 or rank-2 inputs")
     return shapes
+
+
+def _bind(bindings, inputs):
+    user = iter(inputs)
+    return tuple(next(user) if value is None else value for value in bindings)
 
 
 @dataclass
 class NPUProgram:
     shapes: tuple[tuple[int, ...], ...]
-    kernel: CompiledNPUMatMul | CompiledNPUKernel
+    kernel: CompiledNPUMatMul | CompiledNPUKernel | CompiledGraph
     pass_trace: list[PassSnapshot]
+    exported: torch.export.ExportedProgram
+    bindings: tuple[torch.Tensor | None, ...]
 
     @property
     def linalg(self) -> str:
@@ -55,18 +58,24 @@ class NPUProgram:
     def npuasm(self) -> str:
         return self.kernel.npuasm
 
-    def __call__(self, *inputs: torch.Tensor, trace: bool = False) -> torch.Tensor:
+    def __call__(self, *inputs: torch.Tensor, trace: bool = False):
         if _shapes(inputs) != self.shapes:
             raise ValueError(f"Program was compiled for static shapes {self.shapes}")
+        from minitriton.conversion.linalg_graph import CompiledGraph
+
+        inputs = _bind(self.bindings, inputs)
+        spec = self.exported.call_spec.out_spec
+        if isinstance(self.kernel, CompiledGraph):
+            return spec.unflatten(self.kernel.run(inputs, trace=trace))
         a, b, *bias = inputs
         if isinstance(self.kernel, CompiledNPUKernel):
             out = a.new_empty(a.shape)
             block = self.kernel.ir.block_size
             self.kernel.launch((a.numel() + block - 1) // block, [*inputs, out, a.numel()], trace=trace)
-            return out
+            return spec.unflatten([out])
         out = a.new_empty((a.shape[0], b.shape[1]))
         self.kernel.run(a, b, out, bias=bias[0] if bias else None, trace=trace)
-        return out
+        return spec.unflatten([out])
 
 
 def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=None, cost_model=False,
@@ -83,7 +92,7 @@ def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=N
         prefetch_distance=prefetch_distance, autotune_top_k=autotune_top_k, hints=hints,
     )
     shapes = _shapes(inputs)
-    vector = len(shapes[0]) == 1
+    vector = all(len(s) == 1 for s in shapes)
     if vector:
         if policy != MatMulPolicy():
             raise ValueError("cost_model, autotune, split_k and other matrix scheduling policies apply only to matrix kernels")
@@ -108,18 +117,14 @@ def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=N
         raise ImportError("Install the MLIR frontends with uv sync --extra frontends") from exc
 
     with ir.Context() as context:
-        module, trace = import_torch(model, inputs, context)
-        kernel = lower_to_npu(module, trace, shapes, hw=hw,
+        module, trace, exported, bindings = import_torch(model, inputs, context)
+        abi = _shapes(_bind(bindings, inputs))
+        kernel = lower_to_npu(module, trace, abi, hw=hw,
                               tile=tile, num_stages=num_stages, swizzle=swizzle, policy=policy)
-    return NPUProgram(shapes, kernel, trace)
+    return NPUProgram(shapes, kernel, trace, exported, bindings)
 
 
 def npu_backend(graph_module, example_inputs):
     """Static inference backend for torch.compile(..., fullgraph=True, dynamic=False)."""
-    program = compile_torch(graph_module, *example_inputs)
-
-    def run(*args):
-        # Dynamo unpacks the graph's flat tuple of results.
-        return (program(*args),)
-
-    return run
+    # Preserve Dynamo's flat result tuple, including shared/multiple outputs.
+    return compile_torch(graph_module, *example_inputs)

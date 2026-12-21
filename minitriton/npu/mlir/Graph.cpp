@@ -1,0 +1,249 @@
+// Lower tensor contractions in place, preserving the imported SSA graph and
+// function results. Other Linalg regions remain available to VPU selection.
+#include "NPU.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "llvm/Support/JSON.h"
+
+using namespace mlir;
+namespace npu {
+
+static bool zero(Value v) {
+  auto c = v.getDefiningOp<arith::ConstantFloatOp>();
+  return c && c.value().isZero();
+}
+
+static bool isRelu(arith::SelectOp sel) {
+  auto cmp = sel.getCondition().getDefiningOp<arith::CmpFOp>();
+  return cmp && cmp.getPredicate() == arith::CmpFPredicate::UGT &&
+         cmp.getLhs() == sel.getTrueValue() && zero(cmp.getRhs()) &&
+         zero(sel.getFalseValue());
+}
+
+// Match the *scalar SSA* of an optional bias and Torch's NaN-preserving
+// ReLU. A second consumer of the original product forbids this rewrite.
+static bool epilogue(linalg::GenericOp op, Value product, Value &bias, bool &relu) {
+  if (!op || op.getNumResults() != 1 || op.getNumLoops() != 2 ||
+      op.getNumParallelLoops() != 2 || op.getInputs().empty() ||
+      op.getInputs().front() != product || op.getNumDpsInputs() > 2)
+    return false;
+  auto maps = op.getIndexingMapsArray();
+  if (!maps.front().isIdentity() || !maps.back().isIdentity())
+    return false;
+  auto &body = op.getRegion().front();
+  Value x = body.getArgument(0);
+  auto y = body.getTerminator()->getOperand(0);
+  if (auto sel = y.getDefiningOp<arith::SelectOp>()) {
+    if (!isRelu(sel))
+      return false;
+    y = sel.getTrueValue();
+    relu = true;
+  }
+  if (op.getNumDpsInputs() == 1)
+    return y == x && relu;
+  auto add = y.getDefiningOp<arith::AddFOp>();
+  if (!add || add.getLhs() != x || add.getRhs() != body.getArgument(1))
+    return false;
+  auto col = AffineMap::get(2, 0, getAffineDimExpr(1, op.getContext()));
+  if (!maps[1].isIdentity() && maps[1] != col)
+    return false;
+  bias = op.getInputs()[1];
+  return true;
+}
+
+LogicalResult lowerGraph(ModuleOp module) {
+  if (!llvm::hasSingleElement(module.getOps<func::FuncOp>()))
+    return module.emitError("expected one exported function");
+  auto fn = *module.getOps<func::FuncOp>().begin();
+  if (!llvm::hasSingleElement(fn.getBody()))
+    return fn.emitError("expected a static single-block model");
+  auto &block = fn.front();
+  for (auto mm : llvm::make_early_inc_range(block.getOps<linalg::MatmulOp>())) {
+    auto init = mm.getOutputs()[0].getDefiningOp<linalg::FillOp>();
+    auto maps = mm.getIndexingMapsArray();
+    auto *ctx = module.getContext();
+    AffineExpr m, n, k;
+    bindDims(ctx, m, n, k);
+    if (!init || !zero(init.getInputs()[0]) ||
+        maps[0] != AffineMap::get(3, 0, {m, k}, ctx) ||
+        maps[1] != AffineMap::get(3, 0, {k, n}, ctx) ||
+        maps[2] != AffineMap::get(3, 0, {m, n}, ctx))
+      return mm.emitError("expected a zero-initialized standard GEMM");
+    Value product = mm->getResult(0), bias;
+    Operation *root = mm;
+    bool relu = false;
+    if (product.hasOneUse()) {
+      auto user = dyn_cast<linalg::GenericOp>(*product.getUsers().begin());
+      if (epilogue(user, product, bias, relu))
+        root = user;
+      else
+        relu = false;
+    }
+    OpBuilder b(root);
+    auto fused = b.create<MatmulOp>(root->getLoc(), product.getType(),
+        mm.getInputs()[0], mm.getInputs()[1], bias, relu ? "relu" : "none",
+        DenseI64ArrayAttr(), IntegerAttr());
+    root->getResult(0).replaceAllUsesWith(fused.getResult());
+    if (root != mm.getOperation())
+      root->erase();
+    mm.erase();
+  }
+  for (Operation &op : llvm::make_early_inc_range(llvm::reverse(block)))
+    if (isOpTriviallyDead(&op))
+      op.erase();
+  return success();
+}
+
+using llvm::json::Array;
+using llvm::json::Object;
+
+// Decode the scalar block of a row-parallel map. IDs start with the input
+// block arguments. The destination is deliberately unbound for pointwise ops.
+static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
+  unsigned rank = op.getNumLoops(), count = op.getNumDpsInputs();
+  if ((rank != 1 && rank != 2) || op.getNumDpsInits() != 1 || count == 0)
+    return op.emitError("Unsupported Linalg map rank or arity");
+  auto maps = op.getIndexingMapsArray();
+  auto *ctx = op.getContext();
+  auto row = getAffineDimExpr(0, ctx), col = getAffineDimExpr(1, ctx);
+  auto singleton = AffineMap::get(2, 0, {row, getAffineConstantExpr(0, ctx)}, ctx);
+  bool reduce = op.getNumReductionLoops() != 0;
+  if (reduce) {
+    auto init = op.getOutputs().front().getDefiningOp<linalg::FillOp>();
+    if (rank != 2 || op.getNumReductionLoops() != 1 ||
+        op.getIteratorTypesArray()[1] != utils::IteratorType::reduction ||
+        !init || !zero(init.getInputs().front()) || !maps.front().isIdentity() ||
+        (maps.back() != singleton && maps.back() != AffineMap::get(2, 0, row)))
+      return op.emitError("Unsupported Linalg reduction, expected last-axis sum");
+  } else if (!maps.back().isIdentity()) {
+    return op.emitError("Unsupported Linalg output map");
+  }
+  auto dims = shape(reduce ? op.getInputs().front() : op->getResult(0));
+  node["width"] = dims.back();
+  node["rows"] = rank == 1 ? 1 : dims.front();
+  node["reduce"] = reduce;
+  Array loads, body;
+  auto &block = op.getRegion().front();
+  llvm::DenseMap<Value, int64_t> ids;
+  for (unsigned i = 0; i < count; ++i) {
+    if (maps[i].isIdentity())
+      loads.push_back("direct");
+    else if (rank == 2 && maps[i] == AffineMap::get(2, 0, col))
+      loads.push_back("repeat");
+    else if (rank == 2 && maps[i] == singleton)
+      loads.push_back("row");
+    else
+      return op.emitError("Unsupported Linalg broadcast");
+    ids[block.getArgument(i)] = i;
+  }
+  auto result = block.getTerminator()->getOperand(0);
+  if (reduce) {
+    auto add = result.getDefiningOp<arith::AddFOp>();
+    Value acc = block.getArgument(count);
+    if (!add || !acc.hasOneUse() || (add.getLhs() != acc && add.getRhs() != acc))
+      return op.emitError("Unsupported Linalg reduction body");
+    result = add.getLhs() == acc ? add.getRhs() : add.getLhs();
+  }
+  for (Operation &inst : block.without_terminator()) {
+    if (reduce && &inst == block.getTerminator()->getOperand(0).getDefiningOp())
+      continue;
+    // A shared product may feed both ReLU and a raw output. Keep ReLU
+    // in the VPU region in that case. Never discard an arbitrary predicate.
+    if (auto cmp = dyn_cast<arith::CmpFOp>(inst)) {
+      if (cmp.getResult().hasOneUse()) {
+        auto sel = dyn_cast<arith::SelectOp>(*cmp.getResult().getUsers().begin());
+        if (sel && isRelu(sel))
+          continue;
+      }
+    }
+    if (inst.getNumResults() != 1 || !inst.getResult(0).getType().isF32())
+      return inst.emitError("Unsupported Linalg scalar result");
+    StringRef opcode = inst.getName().getStringRef();
+    auto operands = inst.getOperands();
+    if (auto sel = dyn_cast<arith::SelectOp>(inst)) {
+      if (!isRelu(sel))
+        return inst.emitError("Unsupported Linalg select");
+      opcode = "arith.maximumf";
+      operands = operands.drop_front();
+    }
+    Array args;
+    for (Value v : operands) {
+      if (ids.count(v))
+        args.push_back(ids.lookup(v));
+      else if (auto c = v.getDefiningOp<arith::ConstantFloatOp>())
+        args.push_back(Object{{"constant", c.value().convertToDouble()}});
+      else
+        return inst.emitError("Unsupported Linalg scalar input");
+    }
+    ids[inst.getResult(0)] = count + body.size();
+    body.push_back(Object{{"op", opcode}, {"args", std::move(args)}});
+  }
+  if (!ids.count(result))
+    return op.emitError("Unsupported Linalg yield");
+  node["yield"] = ids.lookup(result);
+  node["loads"] = std::move(loads);
+  node["body"] = std::move(body);
+  return success();
+}
+
+// The simulator consumes this flat ABI directly from verified MLIR SSA. No
+// parallel TTIR model graph or parsing of human-readable MLIR is required.
+LogicalResult exportGraph(ModuleOp module) {
+  auto fn = *module.getOps<func::FuncOp>().begin();
+  llvm::DenseMap<Value, int64_t> ids;
+  for (Value arg : fn.getArguments()) {
+    if (!validShape(arg))
+      return fn.emitError("expected static FP32 inputs");
+    ids.try_emplace(arg, ids.size());
+  }
+  Array stages, outputs;
+  for (Operation &op : fn.front().without_terminator()) {
+    if (isa<tensor::EmptyOp, linalg::FillOp, arith::ConstantOp>(op))
+      continue;
+    if (op.getNumResults() != 1 || !validShape(op.getResult(0)))
+      return op.emitError("Unsupported Linalg result");
+    Object node;
+    node["op"] = op.getName().getStringRef();
+    ValueRange operands = op.getOperands();
+    if (auto mm = dyn_cast<MatmulOp>(op)) {
+      node["activation"] = mm.getActivation();
+    } else if (auto trans = dyn_cast<linalg::TransposeOp>(op)) {
+      if (trans.getPermutation() != ArrayRef<int64_t>({1, 0}))
+        return op.emitError("Unsupported Linalg transpose");
+      operands = op.getOperands().take_front(1);
+    } else if (auto generic = dyn_cast<linalg::GenericOp>(op)) {
+      if (failed(exportMap(generic, node)))
+        return failure();
+      operands = op.getOperands().take_front(generic.getNumDpsInputs());
+    } else {
+      return op.emitError("Unsupported Linalg operation");
+    }
+    Array inputs, dims;
+    for (Value v : operands) {
+      if (!ids.count(v))
+        return op.emitError("Unsupported Linalg data source");
+      inputs.push_back(ids.lookup(v));
+    }
+    for (int64_t d : shape(op.getResult(0)))
+      dims.push_back(d);
+    node["inputs"] = std::move(inputs);
+    node["shape"] = std::move(dims);
+    ids.try_emplace(op.getResult(0), ids.size());
+    stages.push_back(std::move(node));
+  }
+  for (Value v : fn.front().getTerminator()->getOperands()) {
+    if (!ids.count(v))
+      return fn.emitError("Unsupported Linalg output");
+    outputs.push_back(ids.lookup(v));
+  }
+  std::string ir;
+  llvm::raw_string_ostream os(ir);
+  module.print(os);
+  Object plan{{"ir", os.str()}, {"stages", std::move(stages)}, {"outputs", std::move(outputs)}};
+  llvm::outs() << llvm::json::Value(std::move(plan)) << "\n";
+  return success();
+}
+} // namespace npu

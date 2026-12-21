@@ -9,6 +9,8 @@ Passes:
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from minitriton.ir.elementwise import VPU_OPS
 from minitriton.ir.ops import Module, Value
 from minitriton.ir.types import PointerType, TensorType
@@ -116,8 +118,20 @@ def run_npu_pipeline(
     """Run all Layer 3 NPU passes starting directly from hardware-agnostic TTIR."""
     cfg = target or NPUTargetConfig()
     fn = ttir.function
-    params = [p.name.lstrip("%") for p in fn.params if isinstance(p.ty, PointerType)]
-    sizes = {op.result.ty.numel for op in fn.body.ops
+    rows = any(isinstance(p.ty, TensorType) for p in fn.params)
+    params = [p.name.lstrip("%") for p in fn.params if isinstance(p.ty, (PointerType, TensorType))]
+    if rows:
+        shapes = {op.result.ty.shape for op in fn.body.ops if op.opcode == "tt.load"
+                  and isinstance(op.result.ty, TensorType) and len(op.result.ty.shape) == 2}
+        if len(shapes) != 1 or any(op.opcode in ("tt.trans", "tt.addptr") for op in fn.body.ops):
+            raise ValueError("Use compile_torch for model graphs or load_tile/store_tile for custom kernels")
+        shape = shapes.pop()
+        width = shape[1]
+        tile = min(cfg.tile_elems, width)
+        while tile > 1 and width % tile:
+            tile -= 1
+        cfg = replace(cfg, tile_elems=tile)
+    sizes = {op.result.ty.shape[-1] if rows else op.result.ty.numel for op in fn.body.ops
              if op.opcode == "tt.load" and op.result and isinstance(op.result.ty, TensorType)}
     if len(sizes) != 1:
         raise ValueError("Expected a single static vector width")
@@ -138,15 +152,25 @@ def run_npu_pipeline(
     for op in fn.body.ops:
         if op.opcode == "tt.load":
             other = _const_float(op.operands[2]) if len(op.operands) >= 3 else None
-            values[id(op.result)] = builder.load(_trace_root_param_name(op.operands[0]), other=other)
+            if rows and (len(op.operands) != 1 or op.result.ty.shape not in (shape, (width,))):
+                raise ValueError("Expected an unmasked matrix or column bias load")
+            repeat = rows and op.result.ty.shape == (width,)
+            values[id(op.result)] = builder.load(_trace_root_param_name(op.operands[0]), other=other, repeat=repeat)
+        elif rows and op.opcode == "tt.broadcast":
+            values[id(op.result)] = resolve(op.operands[0])
         elif op.opcode in VPU_OPS and op.result and isinstance(op.result.ty, TensorType):
             values[id(op.result)] = builder.compute(VPU_OPS[op.opcode], map(resolve, op.operands))
         elif op.opcode == "tt.store":
             if output is not None:
-                raise ValueError("Expected a single vector store")
+                raise ValueError("Expected a single vector store. Use store_tile for multiple kernel outputs")
             ptr, val = op.operands[:2]
-            scalar = isinstance(ptr.ty, PointerType) and isinstance(val.ty, TensorType)
-            if scalar:
+            if rows:
+                scalar = ptr.ty.shape in ((shape[0],), (shape[0], 1)) and _is_block_invariant(val)
+                if len(op.operands) != 2 or (not scalar and (ptr.ty.shape != shape or val.ty.shape != shape)):
+                    raise ValueError("Expected an unmasked matrix store or one reduced value per row")
+            else:
+                scalar = isinstance(ptr.ty, PointerType) and isinstance(val.ty, TensorType)
+            if scalar and not rows:
                 if not _is_block_invariant(val):
                     raise ValueError("Scalar store requires a block reduction")
                 addr = ptr.defining_op
