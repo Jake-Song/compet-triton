@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
-from minitriton.conversion.ttir_to_matmul import CompiledDSLMatMul, lower_dot
+from minitriton.conversion.tile_program import CompiledTileProgram, lower_tile_program
+from minitriton.conversion.tiles import is_canonical_gemm_tile, lift_tiles
+from minitriton.conversion.ttir_to_matmul import CompiledDSLMatMul, MatrixOptions, lower_dot
+from minitriton.conversion.ttir_graph import CompiledGraph, lower_graph
 from minitriton.frontend.ast_to_ttir import ParamSpec, parse_python_to_raw_ttir
 from minitriton.ir.ops import Module
 from minitriton.ir.types import TensorType
@@ -111,18 +114,35 @@ def emit_vector_kernel(
 
 
 DSLTarget = NPUTargetConfig | NPUMatMulHWConfig | None
-DSLKernel = CompiledNPUKernel | CompiledDSLMatMul
+DSLKernel = CompiledNPUKernel | CompiledDSLMatMul | CompiledGraph | CompiledTileProgram
 
 
-def _lower_ttir(module: Module, npu_config: DSLTarget, reuse: bool, **artifacts) -> DSLKernel:
+def _lower_ttir(module: Module, npu_config: DSLTarget, reuse: bool, options: MatrixOptions, **artifacts) -> DSLKernel:
+    if any(op.opcode in ("tt.load_tile", "tt.store_tile") for op in module.function.body.ops):
+        if not is_canonical_gemm_tile(module):
+            if options != MatrixOptions():
+                raise ValueError("Whole-matrix scheduling options apply only to whole-matrix or canonical tiled GEMM")
+            return lower_tile_program(module, npu_config, **artifacts)
+        module, launch = lift_tiles(module)
+        if options.tile is not None and options.tile != launch.tile:
+            raise ValueError("Explicit tile shape conflicts with compile tile")
+        options = replace(options, tile=launch.tile)
+        artifacts["tile_launch"] = launch
+        artifacts["ttir_pass_trace"].append(PassSnapshot("ttir.lift_tiles", module.dump()))
     if any(op.opcode == "tt.dot" for op in module.function.body.ops):
         if npu_config is not None and not isinstance(npu_config, NPUMatMulHWConfig):
             raise TypeError("dot requires NPUMatMulHWConfig")
-        return lower_dot(module, npu_config or NPUMatMulHWConfig(), **artifacts)
-    if any(isinstance(p.ty, TensorType) for p in module.function.params):
-        raise ValueError("Whole-matrix DSL kernels require a dot operation")
+        hw = npu_config or NPUMatMulHWConfig()
+        fused = lower_dot(module, hw, options, **artifacts)
+        if fused is not None:
+            return fused
+        return lower_graph(module, hw, options, reuse, **artifacts)
+    if options != MatrixOptions():
+        raise ValueError("Matrix scheduling options require a dot operation")
     if npu_config is not None and not isinstance(npu_config, NPUTargetConfig):
         raise TypeError("Vector kernels require NPUTargetConfig")
+    if any(isinstance(p.ty, TensorType) for p in module.function.params):
+        return lower_graph(module, npu_config or NPUTargetConfig(), options, reuse, **artifacts)
     mod, trace = run_npu_pipeline(module, target=npu_config, reuse_intermediate_buffers=reuse)
     return emit_vector_kernel(mod, trace, [p.name.lstrip("%") for p in module.function.params], **artifacts)
 
@@ -131,12 +151,13 @@ def compile_npu_ttir_module(
     ttir_mod: Module,
     *,
     npu_config: DSLTarget = None,
+    options: MatrixOptions = MatrixOptions(),
     reuse_intermediate_buffers: bool = True,
 ) -> DSLKernel:
     """Compile an already-optimized TTIR module directly to NPU."""
     ttir_str = ttir_mod.dump()
     return _lower_ttir(
-        ttir_mod, npu_config, reuse_intermediate_buffers, constexprs={},
+        ttir_mod, npu_config, reuse_intermediate_buffers, options, constexprs={},
         python_source="", python_ast="", raw_ttir=ttir_str, ttir=ttir_str, ttir_pass_trace=[],
     )
 
@@ -147,13 +168,14 @@ def compile_npu_kernel(
     constexprs: dict[str, Any],
     *,
     npu_config: DSLTarget = None,
+    options: MatrixOptions = MatrixOptions(),
     reuse_intermediate_buffers: bool = True,
 ) -> DSLKernel:
     """Compile a MiniTriton DSL kernel through TTIR and the native NPU passes."""
     fe = parse_python_to_raw_ttir(fn, runtime_params, constexprs)
     ttir, pm = run_ttir_pipeline(fe.raw_ttir_module)
     return _lower_ttir(
-        ttir, npu_config, reuse_intermediate_buffers, constexprs=dict(constexprs),
+        ttir, npu_config, reuse_intermediate_buffers, options, constexprs=dict(constexprs),
         python_source=fe.python_source, python_ast=fe.ast_dump,
         raw_ttir=fe.raw_ttir_module.dump(), ttir=ttir.dump(), ttir_pass_trace=list(pm.history),
     )

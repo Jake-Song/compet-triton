@@ -80,6 +80,12 @@ static LogicalResult insertSpills(Block &body, int64_t capacity) {
         } else {
           loaded = b.create<LoadOp>(loc, v.getType(), load.getHbm());
           set(loaded.getDefiningOp(), "reread", 1);
+          if (number(load, "repeat"))
+            set(loaded.getDefiningOp(), "repeat", 1);
+          if (number(load, "broadcast_row"))
+            set(loaded.getDefiningOp(), "broadcast_row", 1);
+          if (auto other = load->getAttr("other"))
+            loaded.getDefiningOp()->setAttr("other", other);
         }
       } else {
         loaded = b.create<ReloadOp>(loc, v.getType(), backing.lookup(v));
@@ -203,11 +209,87 @@ static int64_t place(ModuleOp module, Block &body, bool serial, bool compactInpu
   return used;
 }
 
+// L7: Sethi-Ullman live-range-minimizing DAG scheduler per vector tile.
+// Evaluates heavier intermediate subtrees first to minimize simultaneous live
+// VMEM slots while preserving every SSA dependency and tile boundary.
+static void reorderVPU(Block &body, int64_t tiles) {
+  for (int64_t t = 0; t < tiles; ++t) {
+    SmallVector<Operation *> vpuOps;
+    StoreOp tileStore;
+    llvm::DenseMap<Operation *, int64_t> origIndex;
+    for (Operation &op : body.without_terminator()) {
+      if (isa<arith::ConstantOp>(op) || number(&op, "tile_index", -1) != t)
+        continue;
+      if (auto st = dyn_cast<StoreOp>(op)) {
+        tileStore = st;
+        continue;
+      }
+      if (!isa<LoadOp, SpillOp, ReloadOp>(op)) {
+        origIndex[&op] = vpuOps.size();
+        vpuOps.push_back(&op);
+      }
+    }
+    if (!tileStore || vpuOps.size() <= 1)
+      continue;
+
+    llvm::DenseMap<Operation *, int64_t> need;
+    std::function<int64_t(Operation *)> computeNeed = [&](Operation *op) -> int64_t {
+      auto it = need.find(op);
+      if (it != need.end())
+        return it->second;
+      SmallVector<int64_t> childNeeds;
+      llvm::DenseSet<Operation *> seenChild;
+      for (Value v : op->getOperands()) {
+        Operation *def = v.getDefiningOp();
+        if (def && origIndex.count(def) && seenChild.insert(def).second)
+          childNeeds.push_back(computeNeed(def));
+      }
+      std::sort(childNeeds.begin(), childNeeds.end(), std::greater<int64_t>());
+      int64_t result = 1;
+      for (size_t i = 0; i < childNeeds.size(); ++i)
+        result = std::max<int64_t>(result, childNeeds[i] + int64_t(i));
+      return need[op] = result;
+    };
+    for (Operation *op : vpuOps)
+      computeNeed(op);
+
+    SmallVector<Operation *> ordered;
+    llvm::DenseSet<Operation *> emitted;
+    std::function<void(Operation *)> emitPostOrder = [&](Operation *op) {
+      if (!emitted.insert(op).second)
+        return;
+      SmallVector<Operation *> deps;
+      llvm::DenseSet<Operation *> seenDep;
+      for (Value v : op->getOperands()) {
+        Operation *def = v.getDefiningOp();
+        if (def && origIndex.count(def) && seenDep.insert(def).second)
+          deps.push_back(def);
+      }
+      std::stable_sort(deps.begin(), deps.end(), [&](Operation *a, Operation *b) {
+        return std::make_pair(need[a], -origIndex[a]) > std::make_pair(need[b], -origIndex[b]);
+      });
+      for (Operation *dep : deps)
+        emitPostOrder(dep);
+      ordered.push_back(op);
+    };
+    if (Operation *root = tileStore.getInput().getDefiningOp())
+      if (origIndex.count(root))
+        emitPostOrder(root);
+    for (Operation *op : vpuOps)
+      emitPostOrder(op);
+    for (Operation *op : ordered)
+      op->moveBefore(tileStore);
+  }
+}
+
 LogicalResult allocateVector(ModuleOp module) {
   auto &body = (*module.getOps<func::FuncOp>().begin()).front();
   int64_t cap = number(module, "npu.capacity");
-  int64_t bytes = 4 * (number(module, "npu.block") / number(module, "npu.tiles"));
+  int64_t tiles = number(module, "npu.tiles");
+  int64_t bytes = 4 * (number(module, "npu.block") / tiles);
   bool reuse = number(module, "npu.reuse");
+  if (number(module, "npu.reorder_vpu"))
+    reorderVPU(body, tiles);
   if (place(module, body, false, false) <= cap)
     return success();
   if (!reuse || !number(module, "npu.allow_spill") || cap < bytes)

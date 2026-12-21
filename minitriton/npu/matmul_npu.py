@@ -19,7 +19,9 @@ from minitriton.ir.matmul_ir import MatMulIR
 from minitriton.npu.matmul_simulator import NPUMatMulStats, simulate_npu_matmul
 from minitriton.npu.events import validate_dma
 from minitriton.npu.fabric import NPUFabricConfig
-from minitriton.npu.mlir.matrix import MAPPINGS, PLACEMENTS, RETENTION, MatMulCost, MatrixGrid, MatrixStep, lower_matrix
+from minitriton.npu.mlir.matrix import (
+    DMADescriptor, MAPPINGS, PLACEMENTS, RETENTION, ROUTINGS, MatMulCost, MatrixGrid, MatrixStep, lower_matrix,
+)
 from minitriton.npu.sram import NPUSRAMConfig
 from minitriton.passes.pass_manager import PassSnapshot
 
@@ -46,6 +48,61 @@ class NPUMatMulHWConfig:
     fabric: NPUFabricConfig | None = None
 
 
+def validate_tile(tile):
+    if tile is not None and (not isinstance(tile, tuple) or len(tile) != 3 or
+                             any(type(x) is not int or not 0 < x <= 2**31 - 1 for x in tile)):
+        raise ValueError("tile must be a positive integer tuple (BM, BN, BK)")
+
+
+@dataclass(frozen=True)
+class MatMulHints:
+    """Preferences among legal schedules within slack_percent of the best estimated cycles."""
+
+    tile: tuple[int, int, int] | None = None
+    num_stages: int | None = None
+    split_k: int | None = None
+    swizzle: bool | None = None
+    input_reuse: str | None = None
+    memory_policy: str | None = None
+    prefetch: bool | None = None
+    core_mapping: str | None = None
+    output_stages: int | None = None
+    noc_routing: str | None = None
+    slack_percent: int = 5
+
+    def __post_init__(self):
+        validate_tile(self.tile)
+        if type(self.slack_percent) is not int or not 0 <= self.slack_percent <= 100:
+            raise ValueError("slack_percent must be in [0,100]")
+        for v in (self.num_stages, self.split_k, self.output_stages):
+            if v is not None and (type(v) is not int or not 0 < v <= 2**31 - 1):
+                raise ValueError("stage, output_stages and split hints must be positive integers")
+        for v in (self.swizzle, self.prefetch):
+            if v is not None and type(v) is not bool:
+                raise TypeError("swizzle and prefetch hints must be boolean")
+        for v, choices in ((self.input_reuse, RETENTION), (self.memory_policy, PLACEMENTS),
+                           (self.core_mapping, MAPPINGS), (self.noc_routing, ROUTINGS)):
+            if v is not None and v not in choices:
+                raise ValueError(f"Expected one of {choices} for hint, got {v!r}")
+
+    def options(self):
+        attrs = {"hint_slack": self.slack_percent}
+        if self.tile:
+            attrs.update(zip(("hint_bm", "hint_bn", "hint_bk"), self.tile))
+        for name, value in (("stages", self.num_stages), ("split", self.split_k),
+                            ("swizzle", self.swizzle), ("prefetch", self.prefetch),
+                            ("outputs", self.output_stages)):
+            if value is not None:
+                attrs[f"hint_{name}"] = int(value)
+        for name, value, choices in (("promotion", self.memory_policy, PLACEMENTS),
+                                     ("retain", self.input_reuse, RETENTION),
+                                     ("mapping", self.core_mapping, MAPPINGS),
+                                     ("routing", self.noc_routing, ROUTINGS)):
+            if value is not None:
+                attrs[f"hint_{name}"] = choices.index(value)
+        return attrs
+
+
 @dataclass(frozen=True)
 class MatMulPolicy:
     cost_model: bool = False
@@ -58,13 +115,29 @@ class MatMulPolicy:
     input_reuse: str = "none"
     output_stages: int | None = 1
     core_mapping: str = "linear"
+    noc_routing: str = "xy"
+    weight_packing: bool | Literal["auto"] = False
+    multicast: bool | Literal["auto"] = False
+    prefetch_distance: int | Literal["auto"] | None = None
     autotune_top_k: int | None = None
+    hints: MatMulHints | None = None
 
     def __post_init__(self):
+        if self.hints is not None and not isinstance(self.hints, MatMulHints):
+            raise TypeError("Expected MatMulHints")
         if self.autotune_top_k is not None and (type(self.autotune_top_k) is not int or self.autotune_top_k <= 0):
             raise ValueError("autotune_top_k must be a positive integer")
         if self.core_mapping not in (*MAPPINGS, "auto"):
             raise ValueError("core_mapping must be linear, compact, snake or auto")
+        if self.noc_routing not in (*ROUTINGS, "auto"):
+            raise ValueError("noc_routing must be xy, yx, adaptive or auto")
+        if self.weight_packing not in (False, True, "auto"):
+            raise ValueError("weight_packing must be boolean or 'auto'")
+        if self.multicast not in (False, True, "auto"):
+            raise ValueError("multicast must be boolean or 'auto'")
+        if (self.prefetch_distance is not None and self.prefetch_distance != "auto" and
+                (type(self.prefetch_distance) is not int or not 0 <= self.prefetch_distance <= 16)):
+            raise ValueError("prefetch_distance must be None, 'auto' or an integer in [0, 16]")
         if self.output_stages is not None and (type(self.output_stages) is not int or not 1 <= self.output_stages <= 16):
             raise ValueError("output_stages must be None or an integer in [1, 16]")
         if self.input_reuse not in (*RETENTION, "auto"):
@@ -86,7 +159,7 @@ class MatMulPolicy:
 
     @property
     def search(self):
-        return self.cost_model or self.tune
+        return self.cost_model or self.tune or self.hints is not None
 
 
 @dataclass(frozen=True)
@@ -111,7 +184,8 @@ class MatMulTrial:
         c = self.candidate
         return (self.stats.total_cycles, self.stats.vmem_used_bytes, c.split_k, c.num_stages, c.tile,
                 c.swizzle, PLACEMENTS.index(c.memory_policy), RETENTION.index(c.input_reuse), c.output_stages,
-                MAPPINGS.index(c.core_mapping))
+                MAPPINGS.index(c.core_mapping), ROUTINGS.index(c.noc_routing), c.weight_packing, c.multicast,
+                c.prefetch_distance)
 
 
 @dataclass(frozen=True)
@@ -144,6 +218,7 @@ class CompiledNPUMatMul:
     cost_candidates: tuple[MatMulCost, ...] = ()
     autotune_results: tuple[MatMulTrial, ...] = ()
     autotune_seconds: float = 0.0
+    dma_descriptors: tuple[DMADescriptor, ...] = ()
 
     @property
     def tuning_summary(self) -> MatMulTuningSummary | None:
@@ -234,7 +309,12 @@ def compile_npu_matmul(
     input_reuse: str = "none",
     output_stages: int | None = 1,
     core_mapping: str = "linear",
+    noc_routing: str = "xy",
+    weight_packing: bool | Literal["auto"] = False,
+    multicast: bool | Literal["auto"] = False,
+    prefetch_distance: int | Literal["auto"] | None = None,
     autotune_top_k: int | None = None,
+    hints: MatMulHints | None = None,
     hw: NPUMatMulHWConfig | None = None,
     epilogue: MatMulEpilogue = MatMulEpilogue(),
 ) -> CompiledNPUMatMul:
@@ -251,7 +331,8 @@ def compile_npu_matmul(
         cost_model=cost_model, autotune=autotune, split_k=split_k, tail_policy=tail_policy,
         load_balance=load_balance, memory_policy=memory_policy, bank_aware=bank_aware,
         input_reuse=input_reuse, output_stages=output_stages, core_mapping=core_mapping,
-        autotune_top_k=autotune_top_k,
+        noc_routing=noc_routing, weight_packing=weight_packing, multicast=multicast,
+        prefetch_distance=prefetch_distance, autotune_top_k=autotune_top_k, hints=hints,
     )
     tile = (block_m, block_n, block_k)
     if not policy.search:
@@ -267,6 +348,8 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
         raise TypeError("Expected NPUFabricConfig for fabric")
     if cfg.fabric is None and policy.core_mapping != "linear":
         raise ValueError("Physical core_mapping requires a fabric")
+    if cfg.fabric is None and policy.noc_routing != "xy":
+        raise ValueError("Physical noc_routing requires a fabric")
     if cfg.sram is not None and not isinstance(cfg.sram, NPUSRAMConfig):
         raise TypeError("Expected NPUSRAMConfig for sram")
     dims = (m, n, k, *(d for d in tile or () if d is not None),
@@ -298,6 +381,7 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
                                 a_bytes, b_bytes, grid.output_stages * c_bytes)
 
     # Emit readable `.npuasm` VLIW assembly
+    dispatch = "panel" if grid.panel_affinity else "greedy" if grid.balanced else "cyclic"
     swz_tag = "XOR_SWIZZLED" if ir.swizzle_a is not None else "LINEAR"
     lines = [
         f"; Generated by MiniTriton NPU 2D MatMul Backend (target={cfg.name})",
@@ -305,13 +389,20 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
         f"; Bank Conflicts: A {ir.bank_conflicts_a_before}->{ir.bank_conflicts_a_after}, B {ir.bank_conflicts_b_before}->{ir.bank_conflicts_b_after}",
         f".kernel @{name}",
         f".grid cores={cfg.num_cores}, split_k={len(grid.partitions)}, group={grid.group}, "
-        f"tail={policy.tail_policy}, dispatch={'greedy' if grid.balanced else 'cyclic'}",
+        f"tail={policy.tail_policy}, dispatch={dispatch}",
         f".vmem_bytes {cursor}",
         "",
         "; --- Static VMEM Ring-Buffer Allocation ---",
     ]
     if cfg.fabric:
-        lines.append(f".mesh columns={cfg.fabric.mesh_cols}, mapping={grid.core_mapping}, order={grid.core_order}")
+        lines.append(
+            f".mesh columns={cfg.fabric.mesh_cols}, mapping={grid.core_mapping}, "
+            f"routing={grid.noc_routing}, order={grid.core_order}"
+        )
+    if grid.weight_packing:
+        lines.append("; Weight_Packing=PREPACKED (B tiled contiguous, 0 B bank conflicts)")
+    if grid.multicast:
+        lines.append("; Multicast=WAVE_PANEL (shared A/B panels broadcast across sibling cores)")
     for i, off in enumerate(a_offsets):
         lines.append(f".vmem %a_s{i:<2} = 0x{off:04x}  ; {block_m}x{block_k}xf32 ({a_bytes}B, {swz_tag})")
     for i, off in enumerate(b_offsets):
@@ -342,9 +433,11 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
                 load_a = load + ".IF_MISS" if grid.input_reuse == "a" else load
                 load_b = load + ".IF_MISS" if grid.input_reuse == "b" else load
                 lines.append(f"  {load_a} %a_s{a_slot}, {source_a}[A, pid_m, {t * block_k}], {swz_tag}")
-                lines.append(f"  {load_b} %b_s{b_slot}, {source_b}[B, {t * block_k}, pid_n], {swz_tag}")
+                b_tag = "PREPACKED" if grid.weight_packing else swz_tag
+                lines.append(f"  {load_b} %b_s{b_slot}, {source_b}[B, {t * block_k}, pid_n], {b_tag}")
             elif step.opcode == "npu.wait":
-                lines.append(f"  WAIT_DMA({t})")
+                sync = f", sync={step.sync_id}" if step.sync_id is not None else ""
+                lines.append(f"  WAIT_DMA({t}{sync})")
             elif step.opcode == "npu.mxu_matmul":
                 lines.append(f"  MXU.MATMUL %c_acc += %a_s{t % len(a_offsets)} @ %b_s{t % len(b_offsets)}, micro={cfg.mxu_dim}")
     if len(grid.partitions) > 1:
@@ -363,6 +456,35 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
         lines.append("  DRAIN_OUTPUTS  ; after the last output tile")
     lines.append("  HALT")
 
+    # L6/L8: Lower verified DMA steps into deduplicated hardware DMA descriptors.
+    desc_counts: dict[tuple[Any, ...], int] = {}
+    desc_order: list[tuple[Any, ...]] = []
+
+    def add_desc(direction, src_space, dst_space, vmem_offset, rows, cols, stride_bytes, phase, sync_id):
+        key = (direction, src_space, dst_space, vmem_offset, rows, cols, stride_bytes, phase, sync_id)
+        if key not in desc_counts:
+            desc_counts[key] = 0
+            desc_order.append(key)
+        desc_counts[key] += 1
+
+    phase_a = ir.swizzle_a.max_phase if ir.swizzle_a else 1
+    phase_b = ir.swizzle_b.max_phase if ir.swizzle_b else 1
+    for schedule in grid.partitions:
+        for step in schedule:
+            if step.opcode == "npu.dma_load_2d":
+                t = step.tile
+                add_desc("load_a", source_a, "vmem", a_offsets[t % len(a_offsets)],
+                         block_m, block_k, k * 4, phase_a, step.sync_id)
+                add_desc("load_b", source_b, "vmem", b_offsets[t % len(b_offsets)],
+                         block_k, block_n, (block_n if grid.weight_packing else n) * 4, phase_b, step.sync_id)
+    for out_slot in range(grid.output_stages):
+        add_desc("store_c", "vmem", "hbm", c_offset + out_slot * c_bytes,
+                 block_m, block_n, n * 4, 1, None)
+    descriptors = tuple(
+        DMADescriptor(idx, *key, reuse_count=desc_counts[key])
+        for idx, key in enumerate(desc_order)
+    )
+
     kernel = CompiledNPUMatMul(
         ir=ir,
         hw=cfg,
@@ -375,6 +497,7 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
         total_vmem_bytes=cursor,
         epilogue=epilogue,
         cost_candidates=costs,
+        dma_descriptors=descriptors,
     )
     if policy.tune:
         kernel = _autotune(kernel, policy, module)
@@ -403,7 +526,9 @@ def _autotune(initial, policy, module):
             initial.hw, ep, module,
             policy=replace(policy, cost_model=True, autotune=False, autotune_top_k=None, split_k=candidate.split_k,
                            memory_policy=candidate.memory_policy, input_reuse=candidate.input_reuse,
-                           output_stages=candidate.output_stages, core_mapping=candidate.core_mapping),
+                           output_stages=candidate.output_stages, core_mapping=candidate.core_mapping,
+                           noc_routing=candidate.noc_routing, weight_packing=candidate.weight_packing,
+                           multicast=candidate.multicast, prefetch_distance=candidate.prefetch_distance),
         )
         out.fill(np.nan)
         stats = kernel.run(a, b, out, bias=bias)

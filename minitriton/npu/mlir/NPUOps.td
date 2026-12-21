@@ -110,8 +110,39 @@ def SubOp : BinaryOp<"vpu_sub">;
 def MulOp : BinaryOp<"vpu_mul">;
 def DivOp : BinaryOp<"vpu_div">;
 def MaxOp : BinaryOp<"vpu_max">;
+class UnaryOp<string mnemonic> : NPU_Op<mnemonic> {
+  let arguments = (ins Tile:$input);
+  let results = (outs Tile:$result);
+  let hasVerifier = 1;
+}
+def MinOp : BinaryOp<"vpu_min">;
+def PowOp : BinaryOp<"vpu_pow">;
+def CmpLtOp : BinaryOp<"vpu_cmplt">;
+def CmpLeOp : BinaryOp<"vpu_cmple">;
+def CmpGtOp : BinaryOp<"vpu_cmpgt">;
+def CmpGeOp : BinaryOp<"vpu_cmpge">;
+def CmpEqOp : BinaryOp<"vpu_cmpeq">;
+def CmpNeOp : BinaryOp<"vpu_cmpne">;
+def NegOp : UnaryOp<"vpu_neg">;
+def AbsOp : UnaryOp<"vpu_abs">;
+def ExpOp : UnaryOp<"vpu_exp">;
+def LogOp : UnaryOp<"vpu_log">;
+def SqrtOp : UnaryOp<"vpu_sqrt">;
+def RsqrtOp : UnaryOp<"vpu_rsqrt">;
+def TanhOp : UnaryOp<"vpu_tanh">;
+def SigmoidOp : UnaryOp<"vpu_sigmoid">;
+// Each block reduction broadcasts its result to all lanes. Keep the row intact.
+def ReduceSumOp : UnaryOp<"vpu_reduce_sum">;
+def ReduceMaxOp : UnaryOp<"vpu_reduce_max">;
+def ReduceMinOp : UnaryOp<"vpu_reduce_min">;
+def ReduceMeanOp : UnaryOp<"vpu_reduce_mean">;
 def FmaOp : NPU_Op<"vpu_fma"> {
   let arguments = (ins LaneInput:$a, LaneInput:$b, LaneInput:$c);
+  let results = (outs Tile:$result);
+  let hasVerifier = 1;
+}
+def SelectOp : NPU_Op<"vpu_select"> {
+  let arguments = (ins LaneInput:$cond, LaneInput:$lhs, LaneInput:$rhs);
   let results = (outs Tile:$result);
   let hasVerifier = 1;
 }

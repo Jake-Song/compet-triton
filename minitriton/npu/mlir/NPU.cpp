@@ -98,6 +98,33 @@ static LogicalResult convertLinalg(ModuleOp m) {
   return success();
 }
 
+// Preserve the legal search space and raw cycle estimates. A hint can only
+// reorder the near-optimal prefix, never relax a hard resource constraint.
+static void preferSchedules(ModuleOp m, std::vector<MatrixCost> &costs) {
+  if (costs.empty() || !m->hasAttr("npu.hint_slack"))
+    return;
+  int64_t slack = std::clamp<int64_t>(number(m, "npu.hint_slack"), 0, 100);
+  auto limit = __int128(costs.front().makespan) * (100 + slack);
+  auto end = std::find_if(costs.begin(), costs.end(), [&](const auto &c) {
+    return __int128(c.makespan) * 100 > limit;
+  });
+  auto misses = [&](const MatrixCost &c) {
+    auto miss = [&](llvm::StringRef key, int64_t value) {
+      return number(m, key, value) != value;
+    };
+    bool tile = miss("npu.hint_bm", c.bm) || miss("npu.hint_bn", c.bn) ||
+                miss("npu.hint_bk", c.bk);
+    return tile + miss("npu.hint_stages", c.stages) + miss("npu.hint_swizzle", c.swizzle) +
+           miss("npu.hint_retain", c.retain) + miss("npu.hint_promotion", c.promotion) +
+           miss("npu.hint_split", c.split) + miss("npu.hint_mapping", c.mapping) +
+           miss("npu.hint_outputs", c.outputs) + miss("npu.hint_routing", c.routing) +
+           miss("npu.hint_prefetch", c.stages > 1);
+  };
+  std::stable_sort(costs.begin(), end, [&](const auto &a, const auto &b) {
+    return misses(a) < misses(b);
+  });
+}
+
 static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
                                 std::vector<Assignment> &grid) {
   MatmulOp mm = matmul(module);
@@ -128,11 +155,17 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
       number(module, "npu.retain"), number(module, "npu.output_stages", 1),
       {number(module, "npu.mesh_cols", 1), number(module, "npu.memory_node"),
        number(module, "npu.hbm_bytes_per_cycle"), number(module, "npu.link_bytes_per_cycle", 1),
-       number(module, "npu.hop_cycles"), number(module, "npu.core_mapping")}};
+       number(module, "npu.hop_cycles"), number(module, "npu.core_mapping"),
+       number(module, "npu.noc_routing")},
+      number(module, "npu.weight_packing"), number(module, "npu.multicast"),
+      number(module, "npu.prefetch_distance", -1)};
   int64_t swizzle = number(module, "npu.swizzle");
   if (!problem.layout.valid() || budget <= 0 || problem.mxu <= 0 || problem.vpu <= 0 || problem.bandwidth <= 0 ||
       problem.startup < 0 || problem.bankPenalty < 0 || swizzle < (search ? -1 : 0) || swizzle > 1 ||
       problem.promotion < -1 || problem.promotion > 3 ||
+      problem.weightPacking < -1 || problem.weightPacking > 1 ||
+      problem.multicast < -1 || problem.multicast > 1 ||
+      problem.prefetch < -2 || problem.prefetch > 16 ||
       problem.channels < 1 || problem.channels > 256 || problem.depth < 0 ||
       problem.retain < -1 || problem.retain > 2 ||
       problem.outputs < 0 || problem.outputs > 16 || !problem.fabric.valid(problem.cores) ||
@@ -149,6 +182,19 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
 
   if (search) {
     costs = rankTiles(problem, bm, bn, bk, stages, swizzle);
+    // Also score a requested tile outside the default MXU multiples.
+    int64_t hm = number(module, "npu.hint_bm"), hn = number(module, "npu.hint_bn");
+    int64_t hk = number(module, "npu.hint_bk");
+    if (!bm && !bn && !bk && std::min({hm, hn, hk}) > 0 &&
+        std::max({hm, hn, hk}) <= INT32_MAX &&
+        llvm::none_of(costs, [&](const auto &c) { return c.bm == hm && c.bn == hn && c.bk == hk; })) {
+      auto extra = rankTiles(problem, hm, hn, hk, stages, swizzle);
+      costs.insert(costs.end(), extra.begin(), extra.end());
+      std::sort(costs.begin(), costs.end(), [](const auto &a, const auto &b) {
+        return a.rank() < b.rank();
+      });
+    }
+    preferSchedules(module, costs);
     if (costs.empty())
       return mm.emitOpError("no legal tile within VMEM, shared SRAM or cycle range (overflow)");
     const auto &best = costs.front();
@@ -192,6 +238,11 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
     selected.retain = best.retain;
     selected.outputs = best.outputs;
     selected.mapping = best.mapping;
+    selected.routing = best.routing;
+    selected.weightPacking = best.weightPacking;
+    selected.multicast = best.multicast;
+    selected.prefetch = best.prefetch;
+    selected.panelAffinity = best.panelAffinity;
     scheduleGrid(problem, selected, best.balanced, &grid);
   }
   set(module, "npu.num_cores", problem.cores);
@@ -201,6 +252,7 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
   set(module, "npu.group_m", best.groupM);
   set(module, "npu.group_n", best.groupN);
   set(module, "npu.balanced", best.balanced);
+  set(module, "npu.panel_affinity", best.panelAffinity);
   set(module, "npu.promotion", best.promotion);
   set(module, "npu.shared_bytes", best.sharedBytes);
   set(module, "npu.bank_padding", best.padding);
@@ -209,10 +261,16 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
   set(module, "npu.b_slots", ringSlots(problem, best, 2));
   set(module, "npu.output_stages", best.outputs);
   set(module, "npu.core_mapping", best.mapping);
+  set(module, "npu.noc_routing", best.routing);
+  set(module, "npu.weight_packing", best.weightPacking);
+  set(module, "npu.multicast", best.multicast);
+  set(module, "npu.prefetch_distance", best.prefetch);
   if (problem.fabric.hbm)
     module->setAttr("npu.core_order", Builder(module).getDenseI64ArrayAttr(
                     problem.fabric.order(problem.cores, best.mapping)));
-  if (search || problem.promotion == -1 || problem.retain == -1 || !problem.outputs || problem.fabric.mapping == -1)
+  if (search || problem.promotion == -1 || problem.retain == -1 || !problem.outputs ||
+      problem.fabric.mapping == -1 || problem.fabric.routing == -1 ||
+      problem.weightPacking == -1 || problem.multicast == -1 || problem.prefetch == -2)
     set(module, "npu.estimated_cycles", best.makespan);
   else
     costs.clear();
@@ -231,9 +289,11 @@ static LogicalResult layoutMatrix(ModuleOp module) {
   auto mm = matmul(module);
   auto tile = *mm.getTile();
   bool swizzle = number(module, "npu.swizzle");
+  bool packed = number(module, "npu.weight_packing");
   for (int i : {1, 2}) {
-    int64_t cols = tile[i], phase = swizzle ? std::min<int64_t>(16, cols) : 1;
-    if (swizzle && !validXorWidth(cols))
+    bool useXor = swizzle && !(i == 1 && packed);
+    int64_t cols = tile[i], phase = useXor ? std::min<int64_t>(16, cols) : 1;
+    if (useXor && !validXorWidth(cols))
       return mm.emitOpError("XOR tile widths must be powers of two or multiples of 16");
     set(mm, i == 2 ? "phase_a" : "phase_b", phase);
   }
@@ -263,12 +323,29 @@ static LogicalResult allocateMatrix(ModuleOp module) {
   return success();
 }
 
+// L7: Eliminate duplicate waits on the same DMA completion token within a block.
+static void eliminateRedundantWaits(Block &body) {
+  llvm::DenseMap<Value, WaitOp> firstWait;
+  SmallVector<WaitOp> redundant;
+  for (auto wait : body.getOps<WaitOp>()) {
+    auto [it, inserted] = firstWait.try_emplace(wait.getTicket(), wait);
+    if (!inserted) {
+      wait.getLhs().replaceAllUsesWith(it->second.getLhs());
+      wait.getRhs().replaceAllUsesWith(it->second.getRhs());
+      redundant.push_back(wait);
+    }
+  }
+  for (auto wait : redundant)
+    wait.erase();
+}
+
 // Schedule one output tile. Each DMA ticket is consumed by a single wait.
 // The accumulator SSA chain serializes the K reduction, including the tail.
 static LogicalResult pipelineMatrix(ModuleOp module) {
   auto mm = matmul(module);
   auto dims = *mm.getTile();
   int64_t bm = dims[0], bn = dims[1], bk = dims[2], stages = *mm.getStages();
+  int64_t prefetch = std::clamp<int64_t>(number(module, "npu.prefetch_distance", stages - 1), 0, stages - 1);
   int64_t count = (shape(mm.getA())[1] - 1) / bk + 1;
   SmallVector<Value> buffers;
   for (auto op : mm->getBlock()->getOps<AllocOp>())
@@ -288,15 +365,18 @@ static LogicalResult pipelineMatrix(ModuleOp module) {
     Value acc = b.create<ZeroOp>(loc, cTy, buffers[2]);
     SmallVector<Value> tickets;
     auto issue = [&](int64_t t) {
-      tickets.push_back(b.create<Load2DOp>(loc, TokenType::get(b.getContext()), mm.getA(), mm.getB(),
-                                           buffers[0], buffers[1], t, t % stages));
+      auto load = b.create<Load2DOp>(loc, TokenType::get(b.getContext()), mm.getA(), mm.getB(),
+                                     buffers[0], buffers[1], t, t % stages);
+      set(load, "sync_id", t % stages);
+      tickets.push_back(load.getTicket());
     };
-    for (int64_t t = begin; t < std::min(end, begin + stages - 1); ++t)
+    for (int64_t t = begin; t < std::min(end, begin + prefetch); ++t)
       issue(t);
     for (int64_t t = begin; t < end; ++t) {
-      if (t + stages - 1 < end)
-        issue(t + stages - 1);
+      if (t + prefetch < end)
+        issue(t + prefetch);
       auto wait = b.create<WaitOp>(loc, aTy, bTy, tickets[t - begin]);
+      set(wait, "sync_id", t % stages);
       acc = b.create<MXUOp>(loc, cTy, wait.getLhs(), wait.getRhs(), acc);
     }
     partials.push_back(acc);
@@ -312,17 +392,25 @@ static LogicalResult pipelineMatrix(ModuleOp module) {
   set(store, "release_slots", number(module, "npu.output_stages"));
   mm.getResult().replaceAllUsesWith(store.getResult());
   mm.erase();
+  eliminateRedundantWaits(*store->getBlock());
   return success();
 }
 
 static bool isVPU(Operation *op) {
-  return isa<AddOp, SubOp, MulOp, DivOp, MaxOp, FmaOp>(op);
+  return isa<AddOp, SubOp, MulOp, DivOp, MaxOp, MinOp, PowOp, FmaOp, SelectOp,
+             CmpLtOp, CmpLeOp, CmpGtOp, CmpGeOp, CmpEqOp, CmpNeOp,
+             NegOp, AbsOp, ExpOp, LogOp, SqrtOp, RsqrtOp, TanhOp, SigmoidOp,
+             ReduceSumOp, ReduceMaxOp, ReduceMinOp, ReduceMeanOp>(op);
 }
 
 static LogicalResult tileVector(ModuleOp module) {
   auto &body = (*module.getOps<func::FuncOp>().begin()).front();
   int64_t block = number(module, "npu.block");
   int64_t width = std::min(block, number(module, "npu.width"));
+  if (llvm::any_of(body.without_terminator(), [](Operation &op) {
+        return isa<ReduceSumOp, ReduceMaxOp, ReduceMinOp, ReduceMeanOp>(op);
+      }))
+    width = block; // Never split a block reduction across independent tiles.
   if (width <= 0 || block > INT32_MAX || block % width)
     return module.emitError("block_size must be divisible by NPU tile_elems");
   SmallVector<Operation *> ops;
@@ -485,11 +573,16 @@ LogicalResult compile(ModuleOp m) {
     plan["grid"] = std::move(assignments);
     plan["group"] = Array{number(m, "npu.group_m"), number(m, "npu.group_n")};
     plan["balanced"] = bool(number(m, "npu.balanced"));
+    plan["panel_affinity"] = bool(number(m, "npu.panel_affinity"));
     plan["shrink"] = bool(number(m, "npu.shrink"));
     plan["promotion"] = number(m, "npu.promotion");
     plan["retain"] = number(m, "npu.retain");
     plan["stages"] = number(m, "npu.stages");
     plan["mapping"] = number(m, "npu.core_mapping");
+    plan["routing"] = number(m, "npu.noc_routing");
+    plan["weight_packing"] = bool(number(m, "npu.weight_packing"));
+    plan["multicast"] = bool(number(m, "npu.multicast"));
+    plan["prefetch_distance"] = number(m, "npu.prefetch_distance");
     if (auto order = m->getAttrOfType<DenseI64ArrayAttr>("npu.core_order")) {
       Array sequence;
       for (auto id : order.asArrayRef())
@@ -508,7 +601,10 @@ LogicalResult compile(ModuleOp m) {
                                {"bank_padding_bytes", c.padding}, {"bank_write_stall_cycles", c.writeStalls},
                                {"retain", c.retain}, {"vmem_reused_bytes", c.reused}, {"dma_queue_stall_cycles", c.queue},
                                {"output_stages", c.outputs}, {"output_wait_cycles", c.outputWait},
-                               {"mapping", c.mapping}, {"hbm_service_cycles", c.hbmService},
+                               {"mapping", c.mapping}, {"routing", c.routing},
+                               {"weight_packing", c.weightPacking}, {"multicast", c.multicast},
+                               {"multicast_saved_bytes", c.multicastSaved}, {"prefetch_distance", c.prefetch},
+                               {"hbm_service_cycles", c.hbmService},
                                {"noc_bytes", c.nocBytes}, {"busiest_link_cycles", c.busiestLink},
                                {"dma_wait_stall_cycles", c.wait},
                                {"epilogue_cycles", c.epilogue}, {"store_cycles", c.store},

@@ -9,21 +9,12 @@ Passes:
 
 from __future__ import annotations
 
+from minitriton.ir.elementwise import VPU_OPS
 from minitriton.ir.ops import Module, Value
 from minitriton.ir.types import PointerType, TensorType
 from minitriton.npu.ir import NPUModule, NPUTargetConfig
 from minitriton.npu.mlir.vector import VectorBuilder, lower_vector_ir
 from minitriton.passes.pass_manager import PassSnapshot
-
-_ARITH_TO_VPU = {
-    "arith.addf": "npu.vpu_add",
-    "arith.subf": "npu.vpu_sub",
-    "arith.mulf": "npu.vpu_mul",
-    "arith.divf": "npu.vpu_div",
-    "arith.maximumf": "npu.vpu_max",
-    "arith.fma": "npu.vpu_fma",
-}
-
 
 def _trace_root_param_name(v: Value) -> str:
     """Walk `tt.addptr` / `tt.splat` back to the kernel's HBM pointer parameter name."""
@@ -73,7 +64,7 @@ def verify_vliw_hazards(mod: NPUModule) -> None:
         st_ranges = [byte_range(op.attrs["vmem_src"]) for op in b.dma_stores]
         vpu_ranges: list[tuple[int, int]] = []
         for op in b.vpu_ops:
-            for k in ("vmem_dst", "vmem_lhs", "vmem_rhs", "vmem_a", "vmem_b", "vmem_c"):
+            for k in ("vmem_dst", "vmem_cond", "vmem_lhs", "vmem_rhs", "vmem_a", "vmem_b", "vmem_c"):
                 if k in op.attrs:
                     vpu_ranges.append(byte_range(op.attrs[k]))
 
@@ -90,6 +81,30 @@ def verify_vliw_hazards(mod: NPUModule) -> None:
                             f"VLIW VMEM hazard in Bundle #{b.step_idx}: "
                             f"{a_name} {r1} overlaps {b_name} {r2}"
                         )
+
+
+def _is_block_invariant(value: Value) -> bool:
+    """Return True if every path from value to any tt.load passes through a block reduction."""
+    seen: set[int] = set()
+
+    def walk(v: Value) -> bool:
+        if id(v) in seen:
+            return True
+        seen.add(id(v))
+        op = v.defining_op
+        if op is None:
+            return not isinstance(v.ty, TensorType)
+        if op.opcode in ("arith.constant", "tt.splat"):
+            return True
+        if op.opcode.startswith("tt.reduce_"):
+            return True
+        if op.opcode == "tt.load":
+            return False
+        if op.opcode in VPU_OPS:
+            return all(walk(arg) for arg in op.operands)
+        return False
+
+    return walk(value)
 
 
 def run_npu_pipeline(
@@ -110,6 +125,7 @@ def run_npu_pipeline(
     builder = VectorBuilder(block)
     values = {}
     output = None
+    scalar = False
 
     def resolve(value):
         if id(value) in values:
@@ -121,17 +137,29 @@ def run_npu_pipeline(
 
     for op in fn.body.ops:
         if op.opcode == "tt.load":
-            values[id(op.result)] = builder.load(_trace_root_param_name(op.operands[0]))
-        elif op.opcode in _ARITH_TO_VPU and op.result and isinstance(op.result.ty, TensorType):
-            values[id(op.result)] = builder.compute(_ARITH_TO_VPU[op.opcode], map(resolve, op.operands))
+            other = _const_float(op.operands[2]) if len(op.operands) >= 3 else None
+            values[id(op.result)] = builder.load(_trace_root_param_name(op.operands[0]), other=other)
+        elif op.opcode in VPU_OPS and op.result and isinstance(op.result.ty, TensorType):
+            values[id(op.result)] = builder.compute(VPU_OPS[op.opcode], map(resolve, op.operands))
         elif op.opcode == "tt.store":
             if output is not None:
                 raise ValueError("Expected a single vector store")
-            output = (_trace_root_param_name(op.operands[0]), resolve(op.operands[1]))
+            ptr, val = op.operands[:2]
+            scalar = isinstance(ptr.ty, PointerType) and isinstance(val.ty, TensorType)
+            if scalar:
+                if not _is_block_invariant(val):
+                    raise ValueError("Scalar store requires a block reduction")
+                addr = ptr.defining_op
+                if addr:
+                    pid = addr.operands[1].defining_op
+                    if (addr.opcode != "tt.addptr" or addr.operands[0].defining_op or not pid
+                            or pid.opcode != "tt.get_program_id" or pid.attrs["axis"] != "x"):
+                        raise ValueError("Reduction output must use out + program_id(0)")
+            output = (_trace_root_param_name(ptr), resolve(val))
     if output is None:
         raise ValueError("Expected a vector store")
     mod, trace = lower_vector_ir(
-        builder.finish(*output), cfg, block, fn.name, params, _find_length_param(ttir),
+        builder.finish(*output, scalar=scalar), cfg, block, fn.name, params, _find_length_param(ttir),
         reuse_intermediate_buffers, "ttir.lower_to_npuir",
     )
     verify_vliw_hazards(mod)

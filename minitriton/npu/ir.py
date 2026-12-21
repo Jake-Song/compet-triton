@@ -29,6 +29,7 @@ class NPUTargetConfig:
     bank_aware: bool = True
     dma_channels: int = 1
     dma_queue_depth: int = 0
+    reorder_vpu: bool = False
 
 
 @dataclass(frozen=True)

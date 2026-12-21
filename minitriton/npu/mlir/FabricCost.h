@@ -13,10 +13,12 @@ namespace npu {
 
 struct FabricSpec {
   int64_t cols, home, hbm, link, hop, mapping;
+  int64_t routing = 0; // -1: auto, 0: xy, 1: yx, 2: adaptive
 
   bool valid(int64_t cores) const {
     return cols > 0 && home >= 0 && home < cores && hbm >= 0 && link > 0 &&
            hop >= 0 && mapping >= -1 && mapping <= 2 && (hbm || !mapping) &&
+           routing >= -1 && routing <= 2 && (hbm || !routing) &&
            std::max({cols, hbm, link, hop}) <= INT32_MAX;
   }
 
@@ -42,8 +44,31 @@ struct FabricSpec {
 
 struct FabricCost {
   const FabricSpec &spec;
+  int64_t routing = 0; // 0: xy, 1: yx, 2: adaptive
   std::map<std::pair<int64_t, int64_t>, int64_t> load;
   int64_t hbm = 0, busiest = 0, bytes = 0;
+
+  int64_t pathPeak(int64_t src, int64_t dst, bool yFirst) const {
+    int64_t peak = 0;
+    auto probe = [&](int64_t delta) {
+      auto it = load.find({src, src + delta});
+      if (it != load.end())
+        peak = std::max(peak, it->second);
+      src += delta;
+    };
+    if (yFirst) {
+      while (src / spec.cols != dst / spec.cols)
+        probe(src < dst ? spec.cols : -spec.cols);
+      while (src != dst)
+        probe(src % spec.cols < dst % spec.cols ? 1 : -1);
+    } else {
+      while (src % spec.cols != dst % spec.cols)
+        probe(src % spec.cols < dst % spec.cols ? 1 : -1);
+      while (src != dst)
+        probe(src < dst ? spec.cols : -spec.cols);
+    }
+    return peak;
+  }
 
   // Many K packets can take the same route. Sum rounded packet costs before
   // charging each directed link, keeping the opposite direction independent.
@@ -57,11 +82,21 @@ struct FabricCost {
       ++hops;
       src += delta;
     };
-    if (spec.hbm) {
-      while (src % spec.cols != dst % spec.cols)
-        step(src % spec.cols < dst % spec.cols ? 1 : -1);
-      while (src != dst)
-        step(src < dst ? spec.cols : -spec.cols);
+    if (spec.hbm && src != dst) {
+      bool yFirst = routing == 1;
+      if (routing == 2 && (src % spec.cols != dst % spec.cols) && (src / spec.cols != dst / spec.cols))
+        yFirst = pathPeak(src, dst, true) < pathPeak(src, dst, false);
+      if (yFirst) {
+        while (src / spec.cols != dst / spec.cols)
+          step(src < dst ? spec.cols : -spec.cols);
+        while (src != dst)
+          step(src % spec.cols < dst % spec.cols ? 1 : -1);
+      } else {
+        while (src % spec.cols != dst % spec.cols)
+          step(src % spec.cols < dst % spec.cols ? 1 : -1);
+        while (src != dst)
+          step(src < dst ? spec.cols : -spec.cols);
+      }
     }
     return hops;
   }

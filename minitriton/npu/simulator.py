@@ -16,10 +16,32 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from minitriton.ir.elementwise import operand_roles
 from minitriton.npu.events import EventEngine, NPUEvent, NPUResourceStats
 
 if TYPE_CHECKING:
     from minitriton.npu.compiler import CompiledNPUKernel
+
+
+def _sigmoid(x):
+    magnitude = np.exp(-np.abs(x))
+    return np.where(x >= 0, 1.0, magnitude) / (1.0 + magnitude)
+
+
+_VPU = {
+    "add": np.add, "sub": np.subtract, "mul": np.multiply, "div": np.divide,
+    "max": np.maximum, "min": np.minimum, "pow": np.power, "fma": lambda a, b, c: a * b + c,
+    "cmplt": lambda a, b: np.where(a < b, 1.0, 0.0).astype(np.float32),
+    "cmple": lambda a, b: np.where(a <= b, 1.0, 0.0).astype(np.float32),
+    "cmpgt": lambda a, b: np.where(a > b, 1.0, 0.0).astype(np.float32),
+    "cmpge": lambda a, b: np.where(a >= b, 1.0, 0.0).astype(np.float32),
+    "cmpeq": lambda a, b: np.where(a == b, 1.0, 0.0).astype(np.float32),
+    "cmpne": lambda a, b: np.where(a != b, 1.0, 0.0).astype(np.float32),
+    "select": lambda c, a, b: np.where(c != 0.0, a, b),
+    "abs": np.abs, "neg": np.negative, "exp": np.exp, "log": np.log, "sqrt": np.sqrt,
+    "rsqrt": lambda x: 1.0 / np.sqrt(x), "tanh": np.tanh, "sigmoid": _sigmoid,
+    "reduce_sum": np.sum, "reduce_mean": np.mean, "reduce_max": np.max, "reduce_min": np.min,
+}
 
 
 @dataclass(frozen=True)
@@ -106,7 +128,10 @@ class NPURuntime:
 
         def transfer_region(op, block_base):
             n = op["tile_elems"]
-            start = block_base + op["tile_offset"]
+            if op.get("scalar") or op.get("broadcast_row"):
+                row = block_base // module.block_size
+                return hbm[op["hbm_param"]][row:row + 1]
+            start = (0 if op.get("repeat") else block_base) + op["tile_offset"]
             valid = n if n_elements is None else max(0, min(n, n_elements - start))
             if "spill_offset" in op:
                 offset = op["spill_offset"]
@@ -155,21 +180,17 @@ class NPURuntime:
                         sources.append(offset)
                         return vmem_view(offset, n).copy()
 
-                    if opc == "npu.vpu_fma":
-                        dst[:] = read_arg("a") * read_arg("b") + read_arg("c")
-                    elif opc == "npu.vpu_add":
-                        dst[:] = read_arg("lhs") + read_arg("rhs")
-                    elif opc == "npu.vpu_sub":
-                        dst[:] = read_arg("lhs") - read_arg("rhs")
-                    elif opc == "npu.vpu_mul":
-                        dst[:] = read_arg("lhs") * read_arg("rhs")
-                    elif opc == "npu.vpu_div":
-                        dst[:] = read_arg("lhs") / read_arg("rhs")
-                    elif opc == "npu.vpu_max":
-                        dst[:] = np.maximum(read_arg("lhs"), read_arg("rhs"))
-                    else:
-                        raise NotImplementedError(f"Unsupported VPU op: {opc}")
+                    name = opc.removeprefix("npu.vpu_")
+                    args = [read_arg(role) for role in operand_roles(opc)]
+                    # Invalid tail lanes do not participate in a block reduction.
+                    reduce = name.startswith("reduce_")
+                    if reduce and n_elements is not None:
+                        args[0] = args[0][:max(0, n_elements - block_base)]
+                    with np.errstate(all="ignore"):
+                        dst[:] = 0 if reduce and not len(args[0]) else _VPU[name](*args)
                     n_vec_insts = math.ceil(n / vpu_width)
+                    if reduce:
+                        n_vec_insts += (min(n, vpu_width) - 1).bit_length()
                     vpu_vector_ops += n_vec_insts
                     stalls = 0
                     if sram:
@@ -206,9 +227,12 @@ class NPURuntime:
                     dst_offset = slots[ld["vmem_dst"]].offset_bytes
                     region = transfer_region(ld, block_base)
                     dst = vmem_view(dst_offset, ld["tile_elems"])
-                    dst.fill(0.0)
+                    dst.fill(float(ld.get("other", 0.0)))
                     if len(region):
-                        dst[:len(region)] = region
+                        if ld.get("broadcast_row"):
+                            dst[:] = region[0]
+                        else:
+                            dst[:len(region)] = region
                         nbytes = len(region) * 4
                         cycles = dma_startup + math.ceil(nbytes / dma_bw)
                         dma_bytes_read += nbytes

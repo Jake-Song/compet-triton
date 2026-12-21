@@ -3,7 +3,11 @@
 from minitriton import language
 from minitriton.compiler import JITFunction, jit
 from minitriton.ir.matmul_ir import MatMulIR, SwizzleEncoding, analyze_sram_bank_conflicts
-from minitriton.language import arange, constexpr, dot, load, maximum, program_id, store
+from minitriton.language import (
+    abs, arange, clamp, constexpr, dot, exp, fma, full, gelu, layernorm, load, load_tile, log, max,
+    maximum, mean, min, minimum, neg, pow, program_id, relu, rmsnorm, rsqrt, sigmoid, silu, softmax,
+    sqrt, store, store_tile, sum, tanh, trans, transpose, where, zeros,
+)
 from minitriton.npu import (
     BufferLifetime, CompiledNPUKernel, NPUEvent, NPUFabricConfig, NPUProfile,
     NPUResourceStats, NPUSRAMConfig, NPUSimStats, NPUTargetConfig,
@@ -11,8 +15,8 @@ from minitriton.npu import (
 )
 from minitriton.npu.frontends import NPUProgram, compile_torch, npu_backend
 from minitriton.npu.matmul_npu import (
-    CompiledNPUMatMul, MatMulCost, MatMulEpilogue, MatMulTrial, MatMulTuningSummary,
-    NPUMatMulHWConfig, NPUMatMulStats, compile_npu_matmul,
+    CompiledNPUMatMul, DMADescriptor, MatMulCost, MatMulEpilogue, MatMulHints, MatMulPolicy, MatMulTrial,
+    MatMulTuningSummary, NPUMatMulHWConfig, NPUMatMulStats, compile_npu_matmul,
 )
 from minitriton.passes import fuse_ttir_kernels
 
@@ -20,9 +24,12 @@ __all__ = [
     "BufferLifetime",
     "CompiledNPUKernel",
     "CompiledNPUMatMul",
+    "DMADescriptor",
     "JITFunction",
     "MatMulCost",
     "MatMulEpilogue",
+    "MatMulHints",
+    "MatMulPolicy",
     "MatMulIR",
     "MatMulTrial",
     "MatMulTuningSummary",
@@ -39,6 +46,9 @@ __all__ = [
     "SwizzleEncoding",
     "VectorMemoryPlan",
     "analyze_sram_bank_conflicts",
+    "abs", "clamp", "exp", "fma", "full", "gelu", "layernorm", "load_tile", "log", "max", "mean", "min",
+    "minimum", "neg", "pow", "relu", "rmsnorm", "rsqrt", "sigmoid", "silu", "softmax", "sqrt", "store_tile",
+    "sum", "tanh", "trans", "transpose", "where", "zeros",
     "arange",
     "compile_npu_kernel",
     "compile_npu_matmul",

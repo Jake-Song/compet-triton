@@ -29,8 +29,19 @@ class NPUFabricConfig:
             if type(value) is not int or not minimum <= value <= 2**31 - 1:
                 raise ValueError(f"Invalid fabric parameter {name}")
 
-    def route(self, src: int, dst: int):
-        """Directed links in X-then-Y order. An incomplete last row has spare routers."""
+    def route(self, src: int, dst: int, routing: str = "xy"):
+        """Directed links in X-then-Y or Y-then-X order. An incomplete last row has spare routers."""
+        if routing == "yx":
+            step = self.mesh_cols if dst // self.mesh_cols > src // self.mesh_cols else -self.mesh_cols
+            while src // self.mesh_cols != dst // self.mesh_cols:
+                yield src, src + step
+                src += step
+            dx = dst % self.mesh_cols - src % self.mesh_cols
+            step = 1 if dx > 0 else -1
+            for _ in range(abs(dx)):
+                yield src, src + step
+                src += step
+            return
         x = src % self.mesh_cols
         dx = dst % self.mesh_cols - x
         step = 1 if dx > 0 else -1
@@ -54,9 +65,10 @@ class _Ticket:
 class FabricEngine(ResourceTimeline):
     """Resolve per-core commands, DMA admission and shared transfers in virtual time."""
 
-    def __init__(self, hw, *, trace=False):
+    def __init__(self, hw, *, trace=False, routing: str = "xy"):
         super().__init__(trace)
         self.config = hw.fabric
+        self._routing = routing
         self._order = count()
         self._queue = []
         self._now = 0
@@ -127,7 +139,16 @@ class FabricEngine(ResourceTimeline):
     def _route(self, src, dst, nbytes, meta):
         cfg = self.config
         cycles = cfg.hop_cycles + (nbytes + cfg.link_bytes_per_cycle - 1) // cfg.link_bytes_per_cycle
-        for a, b in cfg.route(src, dst):
+        mode = self._routing
+        if mode == "adaptive" and src != dst:
+            xy_links = list(cfg.route(src, dst, "xy"))
+            yx_links = list(cfg.route(src, dst, "yx"))
+            xy_peak = max((self._free.get((None, f"LINK.{a}->{b}"), 0) for a, b in xy_links), default=0)
+            yx_peak = max((self._free.get((None, f"LINK.{a}->{b}"), 0) for a, b in yx_links), default=0)
+            links = yx_links if yx_peak < xy_peak else xy_links
+        else:
+            links = cfg.route(src, dst, mode)
+        for a, b in links:
             self.link_bytes += nbytes
             yield self._service(None, f"LINK.{a}->{b}", "npu.noc", cycles, dict(meta, nbytes=nbytes))
 

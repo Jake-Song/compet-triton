@@ -102,8 +102,10 @@ def test_dsl_dot_does_not_ignore_unsupported_operations():
 
     with pytest.raises(ValueError, match="without offsets"):
         shifted.compile(*inputs())
-    with pytest.raises(ValueError, match="optional bias"):
-        scaled.compile(*inputs())
+    a, b, out = inputs()
+    kernel = scaled[1](a, b, out)
+    assert "npu.mxu_matmul" in kernel.npuir and "npu.vpu_mul" in kernel.npuir
+    np.testing.assert_allclose(out, (a @ b) * 3.0, atol=1e-4, rtol=1e-4)
 
 
 def test_standalone_ttir_reaches_the_same_matrix_backend():

@@ -6,6 +6,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
+from typing import Any
 
 from minitriton.npu.events import NPUEvent
 from minitriton.npu.matmul_simulator import NPUMatMulStats
@@ -77,7 +78,7 @@ def _core_counters(core: int, events: list[NPUEvent], total: int) -> CoreCounter
     return CoreCounters(core, active, total - active, dma_compute, mxu_vpu, triple)
 
 
-def profile_npu(stats: NPUMatMulStats | NPUSimStats) -> NPUProfile:
+def profile_npu(stats: Any) -> NPUProfile:
     """Measure service, queueing and overlap in virtual cycles over the full makespan."""
     if isinstance(stats, NPUMatMulStats):
         cycles, count = stats.total_cycles, len(stats.core_cycles)
@@ -87,8 +88,14 @@ def profile_npu(stats: NPUMatMulStats | NPUSimStats) -> NPUProfile:
         cycles, count = stats.vliw_cycles, 1
         reads, writes = stats.dma_bytes_read, stats.dma_bytes_written
         read_stalls = stats.bank_read_stall_cycles
+    elif hasattr(stats, "timeline") and hasattr(stats, "resource_stats") and hasattr(stats, "total_cycles"):
+        cycles = stats.total_cycles
+        core_ids = [e.core for e in stats.timeline if e.core is not None]
+        count = (max(core_ids) + 1) if core_ids else 1
+        reads, writes = stats.hbm_bytes_read, stats.hbm_bytes_written
+        read_stalls = stats.bank_read_stall_cycles
     else:
-        raise TypeError("Expected matrix or vector NPU simulation statistics")
+        raise TypeError("Expected matrix, vector, graph or tile NPU simulation statistics")
     if not stats.timeline:
         raise ValueError("Run a nonempty kernel with trace=True before profiling")
     units = defaultdict(list)
@@ -155,9 +162,13 @@ def write_npu_timeline(source, path: str | Path) -> Path:
                     for t in kernel.autotune_results
                 ]
     else:
-        data.update(blocks=stats.blocks_executed, spill=stats.spill_cycles, speedup=stats.pipeline_speedup,
-                    reread=stats.input_reread_bytes, spillRead=stats.spill_bytes_read,
-                    spillWritten=stats.spill_bytes_written, vpuOps=stats.vpu_vector_ops)
+        data.update(blocks=getattr(stats, "blocks_executed", 1),
+                    spill=getattr(stats, "spill_cycles", 0),
+                    speedup=getattr(stats, "pipeline_speedup", 1.0),
+                    reread=getattr(stats, "input_reread_bytes", 0),
+                    spillRead=getattr(stats, "spill_bytes_read", 0),
+                    spillWritten=getattr(stats, "spill_bytes_written", 0),
+                    vpuOps=getattr(stats, "vpu_vector_ops", 0))
     template = Path(__file__).with_name("timeline.html").read_text(encoding="utf-8")
     payload = json.dumps(data, separators=(",", ":"), allow_nan=False).replace("<", r"\u003c")
     output = Path(path)

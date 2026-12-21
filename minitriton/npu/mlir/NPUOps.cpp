@@ -171,13 +171,15 @@ LogicalResult Store2DOp::verify() {
   if (attr("npu.hbm_bytes_per_cycle")) {
     int64_t cores = attr("npu.num_cores");
     FabricSpec fabric{attr("npu.mesh_cols"), attr("npu.memory_node"), attr("npu.hbm_bytes_per_cycle"),
-                      attr("npu.link_bytes_per_cycle"), attr("npu.hop_cycles"), attr("npu.core_mapping")};
+                      attr("npu.link_bytes_per_cycle"), attr("npu.hop_cycles"), attr("npu.core_mapping"),
+                      attr("npu.noc_routing")};
     auto order = module->getAttrOfType<DenseI64ArrayAttr>("npu.core_order");
-    if (!fabric.valid(cores) || fabric.mapping < 0 || !order || order.size() != cores ||
+    if (!fabric.valid(cores) || fabric.mapping < 0 || fabric.routing < 0 || !order || order.size() != cores ||
         !llvm::equal(order.asArrayRef(), fabric.order(cores, fabric.mapping)))
       return emitOpError("invalid physical core mapping");
   }
   llvm::DenseMap<uint64_t, Value> live;
+  llvm::DenseMap<int64_t, Value> liveSync;
   SmallVector<Value> partials;
   bool reduced = split == 1, biased = false, activated = false;
   Value acc;
@@ -197,6 +199,11 @@ LogicalResult Store2DOp::verify() {
       if (load.getKTile() != issued++ || live.count(load.getSlot()))
         return emitOpError("out-of-order DMA or reuse of a live slot");
       live[load.getSlot()] = load.getTicket();
+      if (auto sid = load->getAttrOfType<IntegerAttr>("sync_id")) {
+        if (sid.getInt() < 0 || liveSync.count(sid.getInt()))
+          return emitOpError("duplicate or negative live hardware sync_id");
+        liveSync[sid.getInt()] = load.getTicket();
+      }
       expected = (shape(load.getA())[1] - 1) / shape(load.getARing())[2] + 1;
       if (hasGrid && issued == 1) {
         if (module->hasAttr("npu.bank_padding")) {
@@ -235,6 +242,12 @@ LogicalResult Store2DOp::verify() {
       if (!load || load.getKTile() != consumed++ ||
           live.lookup(load.getSlot()) != wait.getTicket())
         return emitOpError("MXU consumes an unexpected DMA ticket");
+      if (auto sid = load->getAttrOfType<IntegerAttr>("sync_id")) {
+        auto wsid = wait->getAttrOfType<IntegerAttr>("sync_id");
+        if (!wsid || wsid.getInt() != sid.getInt() || liveSync.lookup(sid.getInt()) != wait.getTicket())
+          return emitOpError("mismatched hardware sync_id between dma_load_2d and wait");
+        liveSync.erase(sid.getInt());
+      }
       live.erase(load.getSlot());
       acc = mxu.getResult();
     } else if (auto reduce = dyn_cast<ReduceOp>(op)) {
@@ -387,6 +400,27 @@ LogicalResult SubOp::verify() { return verifyVPU(*this); }
 LogicalResult MulOp::verify() { return verifyVPU(*this); }
 LogicalResult DivOp::verify() { return verifyVPU(*this); }
 LogicalResult MaxOp::verify() { return verifyVPU(*this); }
+LogicalResult MinOp::verify() { return verifyVPU(*this); }
+LogicalResult PowOp::verify() { return verifyVPU(*this); }
+LogicalResult CmpLtOp::verify() { return verifyVPU(*this); }
+LogicalResult CmpLeOp::verify() { return verifyVPU(*this); }
+LogicalResult CmpGtOp::verify() { return verifyVPU(*this); }
+LogicalResult CmpGeOp::verify() { return verifyVPU(*this); }
+LogicalResult CmpEqOp::verify() { return verifyVPU(*this); }
+LogicalResult CmpNeOp::verify() { return verifyVPU(*this); }
+LogicalResult NegOp::verify() { return verifyVPU(*this); }
+LogicalResult AbsOp::verify() { return verifyVPU(*this); }
+LogicalResult ExpOp::verify() { return verifyVPU(*this); }
+LogicalResult LogOp::verify() { return verifyVPU(*this); }
+LogicalResult SqrtOp::verify() { return verifyVPU(*this); }
+LogicalResult RsqrtOp::verify() { return verifyVPU(*this); }
+LogicalResult TanhOp::verify() { return verifyVPU(*this); }
+LogicalResult SigmoidOp::verify() { return verifyVPU(*this); }
+LogicalResult ReduceSumOp::verify() { return verifyVPU(*this); }
+LogicalResult ReduceMaxOp::verify() { return verifyVPU(*this); }
+LogicalResult ReduceMinOp::verify() { return verifyVPU(*this); }
+LogicalResult ReduceMeanOp::verify() { return verifyVPU(*this); }
 LogicalResult FmaOp::verify() { return verifyVPU(*this); }
+LogicalResult SelectOp::verify() { return verifyVPU(*this); }
 
 } // namespace npu

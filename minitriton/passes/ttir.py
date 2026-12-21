@@ -13,11 +13,12 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from minitriton.ir.elementwise import VPU_OPS
 from minitriton.ir.ops import Module, Op, Value
 from minitriton.ir.types import I32, PointerType, ScalarType, TensorType
 from minitriton.passes.pass_manager import Pass, PassManager
 
-_SIDE_EFFECT_OPS = frozenset({"tt.store", "tt.return"})
+_SIDE_EFFECT_OPS = frozenset({"tt.store", "tt.store_tile", "tt.return"})
 
 _COMMUTATIVE_OPS = frozenset(
     {
@@ -26,6 +27,9 @@ _COMMUTATIVE_OPS = frozenset(
         "arith.addf",
         "arith.mulf",
         "arith.maximumf",
+        "arith.minimumf",
+        "arith.cmpf_eq",
+        "arith.cmpf_ne",
     }
 )
 
@@ -43,9 +47,12 @@ _PURE_CSE_OPS = frozenset(
         "arith.maximumf",
         "arith.fma",
         "arith.cmpi",
+        *VPU_OPS,
         "tt.get_program_id",
         "tt.make_range",
         "tt.splat",
+        "tt.broadcast",
+        "tt.trans",
         "tt.addptr",
     }
 )
@@ -96,6 +103,21 @@ class CanonicalizePass(Pass):
                     new_ops.append(op)
                     continue
 
+            # 1b. Algebraic involution cancellations: neg(neg(x)) -> x, trans(trans(x)) -> x
+            if op.opcode in ("arith.negf", "tt.trans") and op.result is not None:
+                src = op.operands[0]
+                if src.defining_op is not None and src.defining_op.opcode == op.opcode:
+                    _replace_all_uses(rest, op.result, src.defining_op.operands[0])
+                    continue
+                if op.opcode == "arith.negf":
+                    c = _const_value(src)
+                    if c is not None:
+                        op.opcode = "arith.constant"
+                        op.operands = []
+                        op.attrs = {"value": -float(c)}
+                        new_ops.append(op)
+                        continue
+
             # 2. Pure constant folding on binary arithmetic ops
             if (
                 op.opcode
@@ -109,6 +131,8 @@ class CanonicalizePass(Pass):
                     "arith.mulf",
                     "arith.divf",
                     "arith.maximumf",
+                    "arith.minimumf",
+                    "math.powf",
                 )
                 and op.result is not None
             ):
@@ -184,9 +208,20 @@ class CanonicalizePass(Pass):
                         _replace_all_uses(rest, op.result, lhs)
                         continue
 
-                elif op.opcode == "arith.maximumf":
+                elif op.opcode in ("arith.maximumf", "arith.minimumf"):
                     if lhs is rhs:
                         _replace_all_uses(rest, op.result, lhs)
+                        continue
+
+                elif op.opcode == "math.powf":
+                    if rc == 1.0:
+                        _replace_all_uses(rest, op.result, lhs)
+                        continue
+                    if rc == 0.0:
+                        op.opcode = "arith.constant"
+                        op.operands = []
+                        op.attrs = {"value": 1.0}
+                        new_ops.append(op)
                         continue
 
             new_ops.append(op)
@@ -214,6 +249,13 @@ def _eval_binary_const(opcode: str, lc: int | float, rc: int | float) -> int | f
         return None if float(rc) == 0.0 else float(lc) / float(rc)
     if opcode == "arith.maximumf":
         return max(float(lc), float(rc))
+    if opcode == "arith.minimumf":
+        return min(float(lc), float(rc))
+    if opcode == "math.powf":
+        try:
+            return float(lc) ** float(rc)
+        except (OverflowError, ValueError, ZeroDivisionError):
+            return None
     return None
 
 

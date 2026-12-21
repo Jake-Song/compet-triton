@@ -1,16 +1,7 @@
 """Render a scheduled NPU module as readable VLIW assembly."""
 
+from minitriton.ir.elementwise import operand_roles
 from minitriton.npu.ir import NPUModule, NPUOp
-
-_VPU_MNEMONIC = {
-    "npu.vpu_add": "VPU.VADD.F32",
-    "npu.vpu_sub": "VPU.VSUB.F32",
-    "npu.vpu_mul": "VPU.VMUL.F32",
-    "npu.vpu_div": "VPU.VDIV.F32",
-    "npu.vpu_max": "VPU.VMAX.F32",
-    "npu.vpu_fma": "VPU.VFMA.F32",
-}
-
 
 def emit_npu_assembly(mod: NPUModule) -> str:
     slots = mod.slot_map()
@@ -45,6 +36,10 @@ def emit_npu_assembly(mod: NPUModule) -> str:
             mnemonic = "DMA.RELOAD" if load else "DMA.SPILL"
         else:
             hbm = f"hbm[{a['hbm_param']} + pid*{mod.block_size} + {a['tile_offset']}]"
+            if a.get("repeat"):
+                hbm = f"hbm[{a['hbm_param']} + {a['tile_offset']}]"
+            if a.get("scalar"):
+                hbm = f"hbm[{a['hbm_param']} + pid]"
             mnemonic = "DMA.LD.ASYNC" if load else "DMA.ST.ASYNC"
         dst, src = (local, hbm) if load else (hbm, local)
         asm_lines.append(f"    {mnemonic}  {dst}, {src}, len={a['tile_elems']} ;")
@@ -56,14 +51,14 @@ def emit_npu_assembly(mod: NPUModule) -> str:
             emit_dma(op)
         for op in bundle.vpu_ops:
             a = op.attrs
-            roles = ("a", "b", "c") if op.opcode == "npu.vpu_fma" else ("lhs", "rhs")
+            roles = operand_roles(op.opcode)
             operands = [vmem(a["vmem_dst"])]
             for role in roles:
                 if f"imm_{role}" in a:
                     operands.append(f"#{float(a[f'imm_{role}'])}")
                 else:
                     operands.append(vmem(a[f"vmem_{role}"]))
-            mnemonic = _VPU_MNEMONIC[op.opcode]
+            mnemonic = "VPU.V" + op.opcode.removeprefix("npu.vpu_").upper() + ".F32"
             asm_lines.append(f"    {mnemonic}.W{vpu_w}  {', '.join(operands)}, len={a['tile_elems']} ;")
         for op in bundle.dma_stores:
             emit_dma(op)

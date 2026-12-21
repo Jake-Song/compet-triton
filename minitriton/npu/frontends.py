@@ -72,13 +72,15 @@ class NPUProgram:
 def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=None, cost_model=False,
                   autotune=False, split_k=None, tail_policy="pad", load_balance=True, memory_policy=None,
                   bank_aware=True, input_reuse="none", output_stages=1, core_mapping="linear",
-                  autotune_top_k=None) -> NPUProgram:
+                  noc_routing="xy", weight_packing=False, multicast=False, prefetch_distance=None,
+                  autotune_top_k=None, hints=None) -> NPUProgram:
     """Export a module or import an ExportedProgram for static FP32 inference."""
     policy = MatMulPolicy(
         cost_model=cost_model, autotune=autotune, split_k=split_k, tail_policy=tail_policy,
         load_balance=load_balance, memory_policy=memory_policy, bank_aware=bank_aware,
         input_reuse=input_reuse, output_stages=output_stages, core_mapping=core_mapping,
-        autotune_top_k=autotune_top_k,
+        noc_routing=noc_routing, weight_packing=weight_packing, multicast=multicast,
+        prefetch_distance=prefetch_distance, autotune_top_k=autotune_top_k, hints=hints,
     )
     shapes = _shapes(inputs)
     vector = len(shapes[0]) == 1

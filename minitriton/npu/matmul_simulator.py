@@ -57,6 +57,11 @@ class NPUMatMulStats:
     hbm_wait_cycles: int = 0
     link_wait_cycles: int = 0
     noc_bytes: int = 0
+    noc_routing: str = "xy"
+    weight_packing: bool = False
+    multicast: bool = False
+    multicast_saved_bytes: int = 0
+    prefetch_distance: int = 0
     resource_stats: tuple[NPUResourceStats, ...] = ()
     timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
 
@@ -104,12 +109,13 @@ class _Simulator:
         self.kernel = kernel
         self.ir, self.hw = kernel.ir, kernel.hw
         if self.hw.fabric:
-            self.engine = FabricEngine(self.hw, trace=trace)
+            self.engine = FabricEngine(self.hw, trace=trace, routing=kernel.grid.noc_routing)
         else:
             self.engine = EventEngine(self.hw.num_cores, trace=trace, dma_channels=self.hw.dma_channels,
                                       dma_queue_depth=self.hw.dma_queue_depth)
         self.resident = [{} for _ in range(self.hw.num_cores)]
-        self.reused = self.a_loads = self.b_loads = 0
+        self.reused = self.a_loads = self.b_loads = self.multicast_saved = 0
+        self.packed_b: dict[tuple[int, int], np.ndarray] | None = None
         self.counts = [0] * self.hw.num_cores
         self.releases = [[0] * kernel.grid.output_stages for _ in self.counts]
         self.output_wait = 0
@@ -146,7 +152,7 @@ class _Simulator:
             b = rhs
         return a, b
 
-    def partition(self, core, schedule, a, b, rows, cols, tile):
+    def partition(self, core, schedule, a, b, rows, cols, tile, mcast_mask=0):
         hw, ir, kernel = self.hw, self.ir, self.kernel
         bm, bn, bk = ir.block_m, ir.block_n, ir.block_k
         vmem = self.vmem[core]
@@ -188,28 +194,35 @@ class _Simulator:
                     a_bytes = 4 * width * rows
                     self.a_loads += 1
                 if hit != "b":
-                    _load(rhs, bi, b[start:start + width, :], (width, cols))
+                    src_b = self.packed_b[t, tile[1]][:width, :cols] if self.packed_b is not None else b[start:start + width, :]
+                    _load(rhs, bi, src_b, (width, cols))
                     b_bytes = 4 * width * cols
                     self.b_loads += 1
                 reused = 4 * (rows + cols) * width - a_bytes - b_bytes
                 self.reused += reused
                 shared = (a_bytes if kernel.grid.promote_a else 0) + (b_bytes if kernel.grid.promote_b else 0)
-                direct = a_bytes + b_bytes - shared
+                mcast = ((a_bytes if (mcast_mask & 1) and not kernel.grid.promote_a else 0) +
+                         (b_bytes if (mcast_mask & 2) and not kernel.grid.promote_b else 0))
+                self.multicast_saved += mcast
+                direct = a_bytes + b_bytes - shared - mcast
                 self.read += direct
                 self.shared_read += shared
                 startup = hw.dma_startup_cycles if direct else 0
-                transfer = _ceil(direct, hw.dma_bytes_per_cycle) + _ceil(shared, hw.shared_bytes_per_cycle)
+                transfer = (_ceil(direct, hw.dma_bytes_per_cycle) +
+                            _ceil(shared, hw.shared_bytes_per_cycle) +
+                            _ceil(mcast, hw.interconnect_bytes_per_cycle))
                 write = 0
                 if hw.sram:
                     reads, writes = hw.sram.matrix(
                         a_offset, b_offset, rows, cols, width, bk, bn, ir.swizzle_a, ir.swizzle_b, hit,
+                        pack_b=kernel.grid.weight_packing,
                     )
                     read_stalls[t] = reads
                     write = writes * hw.bank_conflict_penalty
                     self.bank_write += write
                 ready[t] = self.engine.load(
                     core, step.opcode, transfer + write, min_latency=startup, reused_bytes=reused,
-                    tile=tile, k_tile=t, slot=slot, nbytes=direct + shared, shared_bytes=shared,
+                    tile=tile, k_tile=t, slot=slot, nbytes=direct + shared + mcast, shared_bytes=shared + mcast,
                     bank_stall_cycles=write,
                 )
                 continue
@@ -227,7 +240,7 @@ class _Simulator:
                 penalty = read_stalls.pop(t) * hw.bank_conflict_penalty
             else:
                 ways_a = analyze_sram_bank_conflicts(rows, bk, swizzle=ir.swizzle_a)
-                ways_b = analyze_sram_bank_conflicts(width, bn, swizzle=ir.swizzle_b)
+                ways_b = 1 if kernel.grid.weight_packing else analyze_sram_bank_conflicts(width, bn, swizzle=ir.swizzle_b)
                 penalty = (ways_a + ways_b - 2) * hw.bank_conflict_penalty
             self.macs += macs
             self.compute += compute
@@ -287,22 +300,47 @@ class _Simulator:
 
     def run(self, a, b, out, bias):
         hw, ir, grid = self.hw, self.ir, self.kernel.grid
-        bm, bn = ir.block_m, ir.block_n
+        bm, bn, bk = ir.block_m, ir.block_n, ir.block_k
         gm, gn = grid.group
+        if grid.weight_packing:
+            self.packed_b = {}
+            for kt in range(_ceil(ir.k, bk)):
+                for pn in range(_ceil(ir.n, bn)):
+                    raw = b[kt * bk:(kt + 1) * bk, pn * bn:(pn + 1) * bn]
+                    block = np.zeros((bk, bn), dtype=np.float32)
+                    block[:raw.shape[0], :raw.shape[1]] = raw
+                    self.packed_b[kt, pn] = block
         panel = None
         lhs, rhs, base_m, base_n = a, b, 0, 0
+        wave_count = 0
+        wave_rows: list[int] = []
+        wave_cols: list[int] = []
         for pm, pn, *ids in grid.jobs(ir):
             tile = (pm, pn)
             if (grid.promote_a or grid.promote_b) and panel != (pm // gm, pn // gn):
                 panel = pm // gm, pn // gn
                 base_m, base_n = panel[0] * gm * bm, panel[1] * gn * bn
                 lhs, rhs = self.stage_panels(a[base_m:base_m + gm * bm], b[:, base_n:base_n + gn * bn], tile)
+            mcast_mask = 0
+            if grid.multicast and hw.num_cores > 1 and self.kernel.split_k == 1:
+                if wave_count % hw.num_cores == 0:
+                    wave_rows.clear()
+                    wave_cols.clear()
+                if pm in wave_rows:
+                    mcast_mask |= 1
+                else:
+                    wave_rows.append(pm)
+                if pn in wave_cols:
+                    mcast_mask |= 2
+                else:
+                    wave_cols.append(pn)
+                wave_count += 1
             r, c = pm * bm, pn * bn
             x = lhs[r - base_m:r - base_m + bm]
             y = rhs[:, c - base_n:c - base_n + bn]
             dst = out[r:r+bm, c:c+bn]
             rows, cols = dst.shape if grid.shrink else (bm, bn)
-            partials = [self.partition(core, steps, x, y, rows, cols, tile)
+            partials = [self.partition(core, steps, x, y, rows, cols, tile, mcast_mask=mcast_mask)
                         for core, steps in zip(ids, grid.partitions, strict=True)]
             tile_bias = None
             if bias is not None:
@@ -331,6 +369,8 @@ class _Simulator:
             output_stages=grid.output_stages, output_wait_cycles=self.output_wait,
             core_mapping=grid.core_mapping, hbm_wait_cycles=fabric.hbm_wait if fabric else 0,
             link_wait_cycles=fabric.link_wait if fabric else 0, noc_bytes=fabric.link_bytes if fabric else 0,
+            noc_routing=grid.noc_routing, weight_packing=grid.weight_packing, multicast=grid.multicast,
+            multicast_saved_bytes=self.multicast_saved, prefetch_distance=grid.prefetch_distance,
             resource_stats=self.engine.resource_stats, timeline=self.engine.timeline,
         )
 

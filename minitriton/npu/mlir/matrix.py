@@ -11,6 +11,24 @@ from minitriton.npu.mlir import compile_module
 PLACEMENTS = ("direct", "shared_a", "shared_b", "shared")
 RETENTION = ("none", "a", "b")
 MAPPINGS = ("linear", "compact", "snake")
+ROUTINGS = ("xy", "yx", "adaptive")
+
+
+@dataclass(frozen=True)
+class DMADescriptor:
+    """Encoded hardware DMA transfer descriptor (deduplicated across repeated K tiles)."""
+
+    descriptor_id: int
+    direction: str  # "load_a", "load_b", "store_c"
+    src_space: str  # "hbm", "shared", "vmem"
+    dst_space: str  # "vmem", "hbm"
+    vmem_offset: int
+    rows: int
+    cols: int
+    stride_bytes: int
+    swizzle_phase: int
+    sync_id: int | None = None
+    reuse_count: int = 1
 
 
 @dataclass(frozen=True)
@@ -44,6 +62,11 @@ class MatMulCost:
     hbm_service_cycles: int = 0
     noc_bytes: int = 0
     busiest_link_cycles: int = 0
+    noc_routing: str = "xy"
+    weight_packing: bool = False
+    multicast: bool = False
+    multicast_saved_bytes: int = 0
+    prefetch_distance: int = 0
 
     @property
     def total_cycles(self) -> int:
@@ -59,6 +82,7 @@ class MatrixStep:
     opcode: str
     tile: int
     slot: int
+    sync_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +100,11 @@ class MatrixGrid:
     output_stages: int
     core_mapping: str
     core_order: tuple[int, ...]
+    panel_affinity: bool = False
+    noc_routing: str = "xy"
+    weight_packing: bool = False
+    multicast: bool = False
+    prefetch_distance: int = 0
 
     @property
     def promote_a(self):
@@ -128,7 +157,16 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
         options.update(**hw.sram.options(), bank_aware=policy.bank_aware)
     if hw.fabric is not None:
         mapping = -1 if policy.core_mapping == "auto" else MAPPINGS.index(policy.core_mapping)
-        options.update(**asdict(hw.fabric), core_mapping=mapping)
+        routing = -1 if policy.noc_routing == "auto" else ROUTINGS.index(policy.noc_routing)
+        options.update(**asdict(hw.fabric), core_mapping=mapping, noc_routing=routing)
+    options["weight_packing"] = -1 if policy.weight_packing == "auto" else int(bool(policy.weight_packing))
+    options["multicast"] = -1 if policy.multicast == "auto" else int(bool(policy.multicast))
+    if policy.prefetch_distance == "auto":
+        options["prefetch_distance"] = -2
+    elif policy.prefetch_distance is not None:
+        options["prefetch_distance"] = policy.prefetch_distance
+    if policy.hints is not None:
+        options.update(policy.hints.options())
     if policy.search:
         bm, bn, bk = tile or (None, None, None)
         options.update(cost_model=True, bm=bm or 0, bn=bn or 0, bk=bk or 0,
@@ -149,6 +187,7 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
             entry["memory_policy"] = PLACEMENTS[entry.pop("promotion")]
             entry["input_reuse"] = RETENTION[entry.pop("retain")]
             entry["core_mapping"] = MAPPINGS[entry.pop("mapping")]
+            entry["noc_routing"] = ROUTINGS[entry.pop("routing", 0)]
         costs = tuple(MatMulCost(**c) for c in plan["costs"])
         swizzle = costs[0].swizzle
     ops = plan["ops"]
@@ -158,7 +197,7 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
     bn = b["shape"][2]
     a_bytes, b_bytes = bm * bk * 4, bk * bn * 4
     sa = SwizzleEncoding(max_phase=a["phase"]) if swizzle else None
-    sb = SwizzleEncoding(max_phase=b["phase"]) if swizzle else None
+    sb = SwizzleEncoding(max_phase=b["phase"]) if (swizzle and not plan.get("weight_packing")) else None
     banks = dict(num_banks=hw.sram.banks, access_width=hw.sram.lanes) if hw.sram else {}
     # Preserve the simulator's public shape/statistics API as a readout of MLIR.
     ir = MatMulIR(
@@ -169,7 +208,7 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
         bank_conflicts_a_before=analyze_sram_bank_conflicts(bm, bk, **banks),
         bank_conflicts_b_before=analyze_sram_bank_conflicts(bk, bn, **banks),
         bank_conflicts_a_after=analyze_sram_bank_conflicts(bm, bk, swizzle=sa, **banks),
-        bank_conflicts_b_after=analyze_sram_bank_conflicts(bk, bn, swizzle=sb, **banks),
+        bank_conflicts_b_after=1 if plan.get("weight_packing") else analyze_sram_bank_conflicts(bk, bn, swizzle=sb, **banks),
         mlir_text=trace[-1].ir_text,
     )
     partitions = []
@@ -196,12 +235,15 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
             continue
         else:
             raise ValueError(f"Unknown NPU operation {command}")
-        partitions[-1].append(MatrixStep(command, load["kTile"], load["slot"]))
+        partitions[-1].append(MatrixStep(command, load["kTile"], load["slot"], op.get("sync_id", load.get("sync_id"))))
     a_offsets = [a["offset"] + i * a_bytes for i in range(a_slots)]
     b_offsets = [b["offset"] + i * b_bytes for i in range(b_slots)]
     grid = MatrixGrid(tuple(plan["group"]), tuple(map(tuple, plan["grid"])),
                       tuple(map(tuple, partitions)), plan["balanced"], plan["shrink"], PLACEMENTS[plan["promotion"]],
                       RETENTION[plan["retain"]], plan["bias_offset"], c["shape"][0],
-                      MAPPINGS[plan["mapping"]], tuple(plan.get("core_order", range(hw.num_cores))))
+                      MAPPINGS[plan["mapping"]], tuple(plan.get("core_order", range(hw.num_cores))),
+                      plan["panel_affinity"], ROUTINGS[plan.get("routing", 0)],
+                      bool(plan.get("weight_packing", False)), bool(plan.get("multicast", False)),
+                      int(plan.get("prefetch_distance", max(0, slots - 1))))
     return (ir, trace, grid, a_offsets, b_offsets, c["offset"], plan["bytes"],
             type(epilogue)(bias, activation), costs)

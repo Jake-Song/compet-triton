@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 
+from minitriton.ir.elementwise import operand_roles
 from minitriton.npu.ir import BufferLifetime, NPUModule, NPUOp, VectorMemoryPlan, VLIWBundle, VMEMSlot
 from minitriton.npu.mlir import compile_module
 from minitriton.npu.sram import NPUSRAMConfig
@@ -22,8 +23,16 @@ class VectorBuilder:
         self.lines.append(f"  {result} = {expression}")
         return result
 
-    def load(self, name):
-        return self._emit(f'"npu.dma_load"() {{hbm = "{name}"}} : () -> {self.tile}')
+    def load(self, name, *, repeat=False, broadcast_row=False, other: float | None = None):
+        attrs = [f'hbm = "{name}"']
+        if repeat:
+            attrs.append("repeat = 1 : i64")
+        if broadcast_row:
+            attrs.append("broadcast_row = 1 : i64")
+        if other is not None and other != 0.0:
+            bits = struct.pack(">f", float(other)).hex()
+            attrs.append(f"other = 0x{bits} : f32")
+        return self._emit(f'"npu.dma_load"() {{{", ".join(attrs)}}} : () -> {self.tile}')
 
     def compute(self, opcode, operands):
         args, types = [], []
@@ -37,8 +46,9 @@ class VectorBuilder:
             args.append(arg)
         return self._emit(f'"{opcode}"({", ".join(args)}) : ({", ".join(types)}) -> {self.tile}')
 
-    def finish(self, name, value):
-        store = f'  "npu.dma_store"({value}) {{hbm = "{name}"}} : ({self.tile}) -> ()'
+    def finish(self, name, value, *, scalar=False):
+        extra = ", scalar = 1 : i64" if scalar else ""
+        store = f'  "npu.dma_store"({value}) {{hbm = "{name}"{extra}}} : ({self.tile}) -> ()'
         return "\n".join(["func.func @vector() {", *self.lines, store, "  return", "}"])
 
 
@@ -51,10 +61,10 @@ def lower_vector_ir(body, target, block_size, name, params, length, reuse, origi
     if any(type(d) is not int or d < 0 for d in (target.dma_startup_cycles, target.vpu_op_latency,
                                                target.bank_conflict_penalty)):
         raise ValueError("NPU latency must be a nonnegative integer")
-    if type(target.allow_spill) is not bool or type(reuse) is not bool:
-        raise ValueError("allow_spill and reuse_intermediate_buffers must be boolean")
+    if type(target.allow_spill) is not bool or type(reuse) is not bool or type(target.reorder_vpu) is not bool:
+        raise ValueError("allow_spill, reuse_intermediate_buffers and reorder_vpu must be boolean")
     options = dict(block=block_size, width=target.tile_elems, capacity=target.vmem_size_bytes,
-                   reuse=reuse, allow_spill=target.allow_spill)
+                   reuse=reuse, allow_spill=target.allow_spill, reorder_vpu=target.reorder_vpu)
     if type(target.bank_aware) is not bool:
         raise ValueError("bank_aware must be boolean")
     if target.sram is not None:
@@ -106,6 +116,14 @@ def lower_vector_ir(body, target, block_size, name, params, length, reuse, origi
         sources = [plan["ops"][i] for i in node["inputs"]]
         if opcode in ("npu.dma_load", "npu.dma_store", "npu.spill", "npu.reload"):
             attrs["tile_offset"] = tile * width
+            if node.get("repeat"):
+                attrs["repeat"] = True
+            if node.get("broadcast_row"):
+                attrs["broadcast_row"] = True
+            if "other" in node:
+                attrs["other"] = float(node["other"])
+            if node.get("scalar"):
+                attrs.update(scalar=True, tile_elems=1)
             if opcode == "npu.spill":
                 attrs["spill_offset"] = node["hbm_offset"]
             elif opcode == "npu.reload":
@@ -123,7 +141,7 @@ def lower_vector_ir(body, target, block_size, name, params, length, reuse, origi
         else:
             unit = bundle.vpu_ops
             attrs["vmem_dst"] = slot(node)
-            roles = ("a", "b", "c") if opcode == "npu.vpu_fma" else ("lhs", "rhs")
+            roles = operand_roles(opcode)
             for role, src in zip(roles, sources, strict=True):
                 if src["op"] == "arith.constant":
                     attrs[f"imm_{role}"] = src["value"]
