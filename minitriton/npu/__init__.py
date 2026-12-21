@@ -1,6 +1,6 @@
 """MiniTriton NPU Backend (TPU/NPU-style SRAM + DMA + VPU + VLIW target)."""
 
-from minitriton.npu.codegen import NPUProgramArtifact, emit_npu_assembly_and_binary
+from minitriton.npu.codegen import emit_npu_assembly
 from minitriton.npu.compiler import CompiledNPUKernel, compile_npu_kernel, compile_npu_ttir_module
 from minitriton.npu.events import NPUEvent, NPUResourceStats
 from minitriton.npu.fabric import NPUFabricConfig
@@ -17,7 +17,6 @@ __all__ = [
     "NPUFabricConfig",
     "NPUModule",
     "NPUOp",
-    "NPUProgramArtifact",
     "NPUProfile",
     "NPUResourceStats",
     "NPURuntime",
@@ -29,7 +28,7 @@ __all__ = [
     "VMEMSlot",
     "compile_npu_kernel",
     "compile_npu_ttir_module",
-    "emit_npu_assembly_and_binary",
+    "emit_npu_assembly",
     "profile_npu",
     "run_npu_pipeline",
     "verify_vliw_hazards",

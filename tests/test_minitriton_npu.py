@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import torch
 
 import minitriton as mt
 import minitriton.language as tl
-from minitriton.npu import CompiledNPUKernel, NPUTargetConfig
+from minitriton.npu import CompiledNPUKernel, NPUModule, NPURuntime, NPUTargetConfig
 
 
 @mt.jit
@@ -58,7 +57,7 @@ def test_npu_pipeline_and_simulator_correctness(
     compiled = npu_add_kernel[grid](x, y, out, n_elements, BLOCK_SIZE=block_size, target="npu", npu_config=cfg)
     assert isinstance(compiled, CompiledNPUKernel)
 
-    # Verify NPU skipped TTGIR and ran all 4 NPU passes
+    # Verify all four NPU passes
     pass_names = [s.pass_name for s in compiled.npu_pass_trace]
     assert pass_names == [
         "ttir.lower_to_npuir",
@@ -69,12 +68,13 @@ def test_npu_pipeline_and_simulator_correctness(
     assert compiled.double_buffered is expect_double_buf
     assert compiled.total_vmem_bytes <= cfg.vmem_size_bytes
 
-    # Verify `.npuasm` VLIW assembly & binary payload
+    # Verify the scheduled module and its assembly listing
     assert "DMA.LD.ASYNC" in compiled.npuasm
     assert "VPU.VADD.F32" in compiled.npuasm
     assert "DMA.ST.ASYNC" in compiled.npuasm
     assert "SYNC.BARRIER" in compiled.npuasm
-    assert compiled.binary.startswith(b"MNPU")
+    assert isinstance(compiled.ir, NPUModule)
+    assert compiled.ir.dump() == compiled.npuir == compiled.npu_pass_trace[-1].ir_text
 
     # Verify numerical accuracy
     np.testing.assert_allclose(out, x + y, atol=0.0, rtol=0.0)
@@ -89,6 +89,25 @@ def test_npu_pipeline_and_simulator_correctness(
         assert stats.pipeline_speedup > 1.1
 
 
+def test_runtime_executes_compiled_schedule_directly():
+    x = np.arange(71, dtype=np.float32)
+    y = np.ones_like(x)
+    out = np.empty_like(x)
+    args = [x, y, out, x.size]
+    kernel = npu_add_kernel.compile(*args, BLOCK_SIZE=64)
+    stats = NPURuntime().execute(kernel, (2, 1, 1), args, trace=True)
+    np.testing.assert_array_equal(out, x + y)
+    assert stats.blocks_executed == 2
+    assert stats.dma_bytes_written == out.nbytes
+
+    # Reuse the same schedule with different inputs through the public launch API.
+    out.fill(0)
+    replay = kernel.launch(2, [y, y, out, x.size], trace=True)
+    np.testing.assert_array_equal(out, y + y)
+    assert replay == stats
+    assert replay.timeline == stats.timeline
+
+
 def test_npu_vmem_overflow_raises_memory_error() -> None:
     x = np.zeros(1024, dtype=np.float32)
     y = np.zeros(1024, dtype=np.float32)
@@ -100,19 +119,8 @@ def test_npu_vmem_overflow_raises_memory_error() -> None:
         npu_add_kernel.compile(x, y, out, 1024, BLOCK_SIZE=1024, target="npu", npu_config=tiny_npu)
 
 
-def test_same_kernel_matches_gpu_and_npu_on_cuda_tensors() -> None:
-    torch.manual_seed(7)
-    n = 2048
-    x = torch.randn(n, device="cuda", dtype=torch.float32)
-    y = torch.randn(n, device="cuda", dtype=torch.float32)
-    out_gpu = torch.empty_like(x)
-    out_npu = torch.empty_like(x)
-
-    grid = (_cdiv(n, 1024),)
-    gpu_k = npu_add_kernel[grid](x, y, out_gpu, n, BLOCK_SIZE=1024, target="cuda")
-    npu_k = npu_add_kernel[grid](x, y, out_npu, n, BLOCK_SIZE=1024, target="npu")
-
-    # Layers 0-2 (TTIR) are shared identically between GPU and NPU!
-    assert gpu_k.ttir == npu_k.ttir
-    torch.testing.assert_close(out_gpu, x + y, atol=0.0, rtol=0.0)
-    torch.testing.assert_close(out_npu, x + y, atol=0.0, rtol=0.0)
+@pytest.mark.parametrize("target", ["cuda", "gpu"])
+def test_unsupported_target_is_rejected(target):
+    x = np.zeros(16, dtype=np.float32)
+    with pytest.raises(ValueError, match="Unsupported target"):
+        npu_add_kernel.compile(x, x, x, 16, BLOCK_SIZE=16, target=target)

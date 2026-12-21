@@ -52,7 +52,7 @@ MXU만 16×16에서 64×64로 키울 때는 1.68배, HBM 대역폭도 64에서 2
 ## 컴파일 시 선택
 
 [`@mt.jit`](../minitriton/compiler.py#L296)은 `target="npu", npu_config=...`로 벡터 설정을 받고, 설정 전체를 캐시 키에 넣는다.
-`compile_npu_matmul`과 [`compile_torch`·`compile_triton`](../minitriton/npu/frontends.py#L72)은 `hw=...`를 받는다.
+`compile_npu_matmul`과 [`compile_torch`](../minitriton/npu/frontends.py#L72)은 `hw=...`를 받는다.
 같은 입력으로 사양을 비교할 때는 설정별로 컴파일해서 실행한다.
 
 | 최적화 계층 | 사양에 따라 달라지는 결정 |
@@ -68,7 +68,7 @@ MXU만 16×16에서 64×64로 키울 때는 1.68배, HBM 대역폭도 64에서 2
 
 - **기본 타일**은 `compile_npu_matmul` 직접 호출 시 `32×32×16`이다. 2슬롯과 XOR을 쓰고 K를 분할하지 않는다.
   `mxu_dim`만 바꾸면 이 타일 크기는 유지된다. PyTorch 경로에서 타일을 생략하면 `2D×2D×D`부터 시도한다.
-  Triton 경로에서는 TTIR 생성에 쓴 타일을 유지한다. 두 프런트엔드의 자동 슬롯 수는 VMEM에 들어가는 수, K 타일 수, 3 중 최솟값이다.
+  PyTorch의 자동 슬롯 수는 VMEM에 들어가는 수, K 타일 수, 3 중 최솟값이다.
 - **탐색**을 켜면 [비용 모델](../minitriton/npu/mlir/MatmulCost.h#L469)이 미지정 BM·BN을 D, 2D, 4D에서,
   BK를 D, 2D에서 시도한다. 후보가 없으면 기준 D를 절반씩 줄인다. `cost_model=True`는 예상 완료 시간으로,
   `autotune=True`는 시뮬레이터 실행 결과로 선택한다. `autotune_top_k=N`은 [실행 후보 수](#profile)를 제한한다.
@@ -354,7 +354,7 @@ for e in stats.timeline:
   `core=None`인 패널 적재는 전체 코어를 동기화한다. Split-K는 참여 코어끼리 동기화하며 소유 코어가 부분합을 병합하고 후처리와 저장을 수행한다.
 - 벡터는 컴파일한 커널의 `kernel.launch(grid, runtime_args, trace=True)`를 호출한다. 같은 `block`과 `bundle`의 명령은 함께 발행을 시작하며 입력 큐가 차면 이후 요청이 지연된다.
   같은 자원은 순차 실행하고 가장 늦게 끝난 명령까지 기다린 뒤 다음 번들을 발행한다.
-- PyTorch·Triton 경로에서는 `program(*inputs, trace=True)`를 실행하고 `program.kernel.last_stats` 또는 `program.kernel.last_sim_stats`를 읽는다.
+- PyTorch 경로에서는 `program(*inputs, trace=True)`를 실행하고 `program.kernel.last_stats` 또는 `program.kernel.last_sim_stats`를 읽는다.
 - MXU 점유 시간에는 뱅크 충돌 대기가 포함된다. `CTRL`은 입력 DMA, 큐 여유 또는 출력 슬롯 반환을 기다린 구간이다.
   자원별 구간은 겹칠 수 있으므로 총 실행 시간은 행렬곱의 `total_cycles`, 벡터의 `vliw_cycles`로 확인한다.
 
@@ -504,13 +504,13 @@ mt.write_npu_timeline(kernel, "build/npu/run.html")
 - **코어별 시간**은 `fabric=None`에서 대역폭을 독립적으로 사용한다. 행렬곱의 `total_cycles`는 `max(core_cycles)`다.
   연산과 대기 통계는 코어별 작업을 합산하므로 여러 코어에서 이를 더하면 총 시간보다 커질 수 있다.
   벡터는 블록을 순차 실행한다.
-- **기본 가정**은 FP32, [32개 뱅크에서 한 열의 최대 16행을 읽는 패턴](../minitriton/ir/matmul_ir.py#L41),
+- **기본 가정**은 FP32, [32개 뱅크에서 한 열의 최대 16행을 읽는 패턴](../minitriton/ir/matmul_ir.py#L25),
   벡터 VMEM의 64바이트 정렬 등이다. MXU 크기만 바꿔도 뱅크 수와 동시 접근 행 수는 그대로다.
 - **포함하지 않는 비용**은 공유 SRAM 자체의 포트 경합, 실물 칩의 라우터 버퍼, 물리 연산기의 빈 레인,
   호스트 호출과 장치 전송 시간 등이다. 가상 사이클을 실제 칩의 지연 시간이나 처리량으로 해석할 수 없다.
 - **출력 검증**은 설정마다 별도로 한다. 타일 크기나 Split-K 분할에 따라 FP32 덧셈 순서가 달라질 수 있다.
   행렬곱은 `kernel.last_stats`, 벡터는 `kernel.last_sim_stats`와 `kernel.memory_plan`을 확인한다.
-  PyTorch와 Triton 경로에서는 `program.kernel`로 접근한다.
+  PyTorch 경로에서는 `program.kernel`로 접근한다.
 
 ## 재현하기
 

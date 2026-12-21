@@ -1,4 +1,4 @@
-// Standalone driver keeps the upstream MLIR ABI isolated from IREE and Triton.
+// Standalone driver keeps the upstream MLIR ABI isolated from IREE.
 #include "NPU.h"
 #include "MatmulCost.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"

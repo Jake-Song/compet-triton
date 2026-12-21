@@ -1,8 +1,4 @@
-"""End-to-end Vector Add example demonstrating every MiniTriton compiler layer (AST -> SASS).
-
-Run with:
-    .venv/bin/python examples/vector_add.py
-"""
+"""Run vector addition through the MiniTriton DSL and NPU simulator."""
 
 from __future__ import annotations
 
@@ -34,64 +30,18 @@ def cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
-def print_banner(title: str) -> None:
-    print("\n" + "=" * 78)
-    print(f" {title}")
-    print("=" * 78)
-
-
 def main() -> None:
     torch.manual_seed(0)
-    size = 98432  # divisible by 16 -> triggers 128-bit vectorized loads/stores (sizePerThread=[4])
-    x = torch.rand(size, device="cuda", dtype=torch.float32)
-    y = torch.rand(size, device="cuda", dtype=torch.float32)
-    output = torch.empty_like(x)
-
-    grid = lambda meta: (cdiv(size, meta["BLOCK_SIZE"]),)
-    compiled = add_kernel[grid](x, y, output, size, BLOCK_SIZE=1024, num_warps=4)
-
-    expected = x + y
-    max_diff = (output - expected).abs().max().item()
-
-    print_banner("LAYER 0: Python Kernel Source")
-    print(compiled.python_source.rstrip())
-
-    print_banner("LAYER 0b: Python AST (first 25 lines)")
-    ast_lines = compiled.python_ast.splitlines()
-    print("\n".join(ast_lines[:25]))
-    if len(ast_lines) > 25:
-        print(f"... ({len(ast_lines) - 25} more AST lines)")
-
-    print_banner("LAYER 1: Raw TTIR (Python AST -> TTIR)")
-    print(compiled.raw_ttir)
-
-    print_banner("LAYER 2: Optimized TTIR (make_ttir: Canonicalize -> CSE -> DCE)")
-    print(compiled.ttir)
-
-    print_banner("LAYER 3: TTGIR Pass-by-Pass Trace (ConvertToTTGIR -> Coalesce -> RemoveLayoutConversions)")
-    for snap in compiled.ttgir_pass_trace:
-        print(f"--- after [{snap.pass_name}] ---")
-        print(snap.ir_text)
-
-    print_banner("LAYER 4: Thread-Level LLIR (TTGIR -> LLVM/NVVM IR)")
-    print(compiled.llir)
-
-    print_banner("LAYER 5: NVPTX Assembly (LLIR -> PTX)")
-    print(compiled.ptx.rstrip())
-
-    print_banner("LAYER 6: CUBIN Assembly Stats (PTX -> ptxas -> CUBIN)")
-    print(f"CUBIN size : {len(compiled.cubin)} bytes ({compiled.arch})")
-    print(f"Registers  : {compiled.ptxas_stats.registers}")
-    print(f"Shared mem : {compiled.ptxas_stats.smem_bytes} bytes")
-    print(f"Const mem  : {compiled.ptxas_stats.cmem0_bytes} bytes")
-
-    print_banner("LAYER 7: Disassembled GPU SASS (CUBIN -> nvdisasm -> SASS)")
-    print(compiled.sass.rstrip())
-
-    print_banner("LAYER 8: GPU Execution Verification")
-    print(f"n_elements = {size}, max |minitriton - torch| = {max_diff:.3e}")
-    assert max_diff == 0.0, f"Mismatch! max_diff={max_diff}"
-    print("PASS: GPU output matches PyTorch exactly.")
+    size = 1003
+    x, y = torch.rand(size), torch.rand(size)
+    out = torch.empty_like(x)
+    grid = (cdiv(size, 512),)
+    kernel = add_kernel[grid](x, y, out, size, BLOCK_SIZE=512)
+    torch.testing.assert_close(out, x + y)
+    print(kernel.ttir)
+    print(kernel.npuir)
+    print(kernel.npuasm)
+    print(kernel.last_sim_stats)
 
 
 if __name__ == "__main__":

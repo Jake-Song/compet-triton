@@ -61,51 +61,12 @@ class NPUProgram:
         a, b, *bias = inputs
         if isinstance(self.kernel, CompiledNPUKernel):
             out = a.new_empty(a.shape)
-            block = self.kernel.constexprs["BLOCK_SIZE"]
+            block = self.kernel.ir.block_size
             self.kernel.launch((a.numel() + block - 1) // block, [*inputs, out, a.numel()], trace=trace)
             return out
         out = a.new_empty((a.shape[0], b.shape[1]))
         self.kernel.run(a, b, out, bias=bias[0] if bias else None, trace=trace)
         return out
-
-
-def _compile(frontend, source, inputs, tile, num_stages, swizzle, hw, policy):
-    shapes = _shapes(inputs)
-    vector = len(shapes[0]) == 1
-    if vector:
-        if policy != MatMulPolicy():
-            raise ValueError("cost_model, autotune, split_k and other matrix scheduling policies apply only to matrix kernels")
-        if num_stages is not None or swizzle is False:
-            raise ValueError("num_stages and swizzle apply only to matrix kernels")
-        tile = (1024,) if tile is None else tile
-        hw = hw or NPUTargetConfig()
-        if not isinstance(hw, NPUTargetConfig):
-            raise TypeError("Expected NPUTargetConfig for vector inputs")
-    else:
-        if frontend == "triton" and tile is None:
-            tile = (32, 32, 16)
-        hw = hw or NPUMatMulHWConfig()
-        if not isinstance(hw, NPUMatMulHWConfig):
-            raise TypeError("Expected NPUMatMulHWConfig for matrix inputs")
-    if tile is not None and (not isinstance(tile, tuple) or len(tile) != (1 if vector else 3)
-                             or any(type(d) is not int or d <= 0 for d in tile)):
-        raise ValueError("Expected positive tile dimensions (BLOCK_SIZE,) or (BM, BN, BK)")
-    try:
-        from iree.compiler import ir
-        from minitriton.conversion.linalg_to_npu import lower_to_npu
-    except ModuleNotFoundError as exc:
-        raise ImportError("Install the MLIR frontends with uv sync --extra frontends") from exc
-
-    with ir.Context() as context:
-        if frontend == "torch":
-            from minitriton.frontend.pytorch import import_torch
-            module, trace = import_torch(source, inputs, context)
-        else:
-            from minitriton.frontend.triton import import_triton
-            module, trace = import_triton(source, shapes, tile)
-        kernel = lower_to_npu(module, trace, shapes, hw=hw,
-                              tile=tile, num_stages=num_stages, swizzle=swizzle, policy=policy)
-    return NPUProgram(shapes, kernel, trace)
 
 
 def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=None, cost_model=False,
@@ -119,7 +80,36 @@ def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=N
         input_reuse=input_reuse, output_stages=output_stages, core_mapping=core_mapping,
         autotune_top_k=autotune_top_k,
     )
-    return _compile("torch", model, inputs, tile, num_stages, swizzle, hw, policy)
+    shapes = _shapes(inputs)
+    vector = len(shapes[0]) == 1
+    if vector:
+        if policy != MatMulPolicy():
+            raise ValueError("cost_model, autotune, split_k and other matrix scheduling policies apply only to matrix kernels")
+        if num_stages is not None or swizzle is False:
+            raise ValueError("num_stages and swizzle apply only to matrix kernels")
+        tile = (1024,) if tile is None else tile
+        hw = hw or NPUTargetConfig()
+        if not isinstance(hw, NPUTargetConfig):
+            raise TypeError("Expected NPUTargetConfig for vector inputs")
+    else:
+        hw = hw or NPUMatMulHWConfig()
+        if not isinstance(hw, NPUMatMulHWConfig):
+            raise TypeError("Expected NPUMatMulHWConfig for matrix inputs")
+    if tile is not None and (not isinstance(tile, tuple) or len(tile) != (1 if vector else 3)
+                             or any(type(d) is not int or d <= 0 for d in tile)):
+        raise ValueError("Expected positive tile dimensions (BLOCK_SIZE,) or (BM, BN, BK)")
+    try:
+        from iree.compiler import ir
+        from minitriton.frontend.pytorch import import_torch
+        from minitriton.conversion.linalg_to_npu import lower_to_npu
+    except ModuleNotFoundError as exc:
+        raise ImportError("Install the MLIR frontends with uv sync --extra frontends") from exc
+
+    with ir.Context() as context:
+        module, trace = import_torch(model, inputs, context)
+        kernel = lower_to_npu(module, trace, shapes, hw=hw,
+                              tile=tile, num_stages=num_stages, swizzle=swizzle, policy=policy)
+    return NPUProgram(shapes, kernel, trace)
 
 
 def npu_backend(graph_module, example_inputs):
@@ -131,17 +121,3 @@ def npu_backend(graph_module, example_inputs):
         return (program(*args),)
 
     return run
-
-
-def compile_triton(kernel, *inputs, tile=None, num_stages=None, swizzle=None, hw=None, cost_model=False,
-                   autotune=False, split_k=None, tail_policy="pad", load_balance=True, memory_policy=None,
-                  bank_aware=True, input_reuse="none", output_stages=1, core_mapping="linear",
-                  autotune_top_k=None) -> NPUProgram:
-    """Import a masked vector kernel or a block-pointer GEMM from @triton.jit."""
-    policy = MatMulPolicy(
-        cost_model=cost_model, autotune=autotune, split_k=split_k, tail_policy=tail_policy,
-        load_balance=load_balance, memory_policy=memory_policy, bank_aware=bank_aware,
-        input_reuse=input_reuse, output_stages=output_stages, core_mapping=core_mapping,
-        autotune_top_k=autotune_top_k,
-    )
-    return _compile("triton", kernel, inputs, tile, num_stages, swizzle, hw, policy)

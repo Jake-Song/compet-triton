@@ -1,11 +1,11 @@
-"""Demonstrate core MLIR optimizations end-to-end across IR, GPU SASS, and NPU VLIW.
+"""Demonstrate core MLIR optimizations end-to-end through NPU VLIW.
 
 Passes demonstrated:
   1. Constant Folding & Strength Reduction (`pid * 1024 -> pid << 10`, `* 1.0`, `+ 0.0`)
   2. Scalar Pointer Hoisting (`tt.addptr(splat(ptr), splat(base) + range) -> splat(addptr(ptr, base)) + range`)
-  3. FMA Pattern Rewrite (`arith.mulf` + `arith.addf` -> `arith.fma` -> GPU `FFMA` / NPU `VPU.VFMA`)
+  3. FMA Pattern Rewrite (`arith.mulf` + `arith.addf` -> `arith.fma` -> NPU `VPU.VFMA`)
   4. Producer-Consumer Kernel Fusion (`affine_kernel` + `relu_kernel` -> 1 kernel, zero HBM tmp)
-  5. NPU VMEM Liveness Buffer Reuse (in-place intermediate slot aliasing + static VLIW hazard check)
+  4. NPU VMEM Liveness Buffer Reuse (in-place intermediate slot aliasing + static VLIW hazard check)
 
 Run with:
     PYTHONPATH=. .venv/bin/python examples/mlir_optimizations_demo.py
@@ -14,7 +14,6 @@ Run with:
 from __future__ import annotations
 
 import numpy as np
-import torch
 
 import minitriton as mt
 import minitriton.language as tl
@@ -96,20 +95,8 @@ def main() -> None:
     banner("3. AFTER MLIR KERNEL FUSION + PASSES (Canonicalize -> HoistAddPtr -> FMAFusion -> CSE -> DCE)")
     print(fused_ttir.dump())
 
-    # Compile & run on GPU (sm_75)
-    torch.manual_seed(0)
-    x = torch.randn(n, device="cuda", dtype=torch.float32)
-    w = torch.randn(n, device="cuda", dtype=torch.float32)
-    b = torch.randn(n, device="cuda", dtype=torch.float32)
-    out_gpu = torch.empty_like(x)
-
-    gpu_fused = mt.compile_ttir_module_to_gpu(fused_ttir, arch="sm_75", num_warps=4)
-    gpu_fused.launch(grid, [x, w, b, n, out_gpu])
-
-    banner("4. GPU SASS HIGHLIGHTS (`FFMA` + `FMNMX` from MLIR FMAFusion & Kernel Fusion)")
-    for line in gpu_fused.sass.splitlines():
-        if any(k in line for k in ("LDG.E", "FFMA", "FMNMX", "STG.E", "EXIT")):
-            print(line)
+    rng = np.random.default_rng(0)
+    x, w, b = rng.standard_normal((3, n), dtype=np.float32)
 
     # Compile & run on NPU (comparing VMEM with & without liveness buffer reuse)
     cfg = NPUTargetConfig(tile_elems=256, vmem_size_bytes=32 * 1024)
@@ -117,24 +104,21 @@ def main() -> None:
     npu_reused = compile_npu_ttir_module(fused_ttir, npu_config=cfg, reuse_intermediate_buffers=True)
 
     out_npu = np.empty(n, dtype=np.float32)
-    stats = npu_reused.launch(grid, [x.cpu().numpy(), w.cpu().numpy(), b.cpu().numpy(), n, out_npu])
+    stats = npu_reused.launch(grid, [x, w, b, n, out_npu])
 
-    banner("5. NPU VLIW ASSEMBLY (Fused VFMA + VMAX In-Place + Ping-Pong Double Buffering)")
+    banner("4. NPU VLIW ASSEMBLY (Fused VFMA + VMAX In-Place + Ping-Pong Double Buffering)")
     print(npu_reused.npuasm.rstrip())
 
-    expected = torch.maximum(x * w + b, torch.tensor(0.0, device="cuda"))
-    gpu_err = (out_gpu - expected).abs().max().item()
-    npu_err = float(np.abs(out_npu - expected.cpu().numpy()).max())
+    expected = np.maximum(x * w + b, 0.0)
+    np.testing.assert_allclose(out_npu, expected, atol=1e-6, rtol=1e-6)
 
-    banner("6. IMPACT SUMMARY")
+    banner("5. IMPACT SUMMARY")
     print(f"HBM traffic (unfused 2 kernels) : {6 * n * 4:,} bytes  (reads x,w,b + writes tmp + reads tmp + writes out)")
     print(f"HBM traffic (fused 1 kernel)    : {stats.dma_bytes_read + stats.dma_bytes_written:,} bytes  (-33.3% HBM traffic!)")
     print(f"NPU VMEM (no buffer reuse)      : {npu_no_reuse.total_vmem_bytes:,} bytes")
     print(f"NPU VMEM (liveness reuse)       : {npu_reused.total_vmem_bytes:,} bytes  (-{npu_no_reuse.total_vmem_bytes - npu_reused.total_vmem_bytes:,} bytes saved!)")
     print(f"NPU cycles (unpipelined -> VLIW): {stats.unpipelined_cycles} -> {stats.vliw_cycles} ({stats.pipeline_speedup:.2f}x speedup)")
-    print(f"GPU max error / NPU max error   : {gpu_err:.3e} / {npu_err:.3e}")
-    assert gpu_err < 1e-6 and npu_err < 1e-6
-    print("PASS: All MLIR optimizations verified on both RTX 2080 SUPER GPU and NPU simulator!")
+    print("NPU output matches NumPy.")
 
 
 if __name__ == "__main__":

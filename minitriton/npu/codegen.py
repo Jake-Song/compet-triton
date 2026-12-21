@@ -1,12 +1,6 @@
-"""Layer 4 & 5 (NPU): VLIW schedule -> NPU Assembly (`.npuasm`) + serialized binary (`bytes`)."""
+"""Render a scheduled NPU module as readable VLIW assembly."""
 
-from __future__ import annotations
-
-import json
-from dataclasses import asdict, dataclass
-from typing import Any
-
-from minitriton.npu.ir import NPUModule
+from minitriton.npu.ir import NPUModule, NPUOp
 
 _VPU_MNEMONIC = {
     "npu.vpu_add": "VPU.VADD.F32",
@@ -17,19 +11,8 @@ _VPU_MNEMONIC = {
     "npu.vpu_fma": "VPU.VFMA.F32",
 }
 
-_BINARY_MAGIC = b"MNPU\x00\x01"
 
-
-@dataclass(frozen=True)
-class NPUProgramArtifact:
-    npuasm: str
-    binary: bytes
-    num_bundles: int
-    total_vmem_bytes: int
-
-
-def emit_npu_assembly_and_binary(mod: NPUModule) -> NPUProgramArtifact:
-    """Emit readable `.npuasm` VLIW assembly and an executable binary image for `NPURuntime`."""
+def emit_npu_assembly(mod: NPUModule) -> str:
     slots = mod.slot_map()
     vpu_w = mod.target.vpu_width
 
@@ -50,110 +33,42 @@ def emit_npu_assembly_and_binary(mod: NPUModule) -> NPUProgramArtifact:
     asm_lines.append("")
     asm_lines.append("; --- VLIW Bundles (parallel issue per bundle, sync at ';') ---")
 
-    ir_bundles_json: list[dict[str, Any]] = []
+    def vmem(name: str) -> str:
+        return f"vmem[0x{slots[name].offset_bytes:04x}]"
+
+    def emit_dma(op: NPUOp) -> None:
+        a = op.attrs
+        load = op.unit == "DMA_LD"
+        local = vmem(a["vmem_dst" if load else "vmem_src"])
+        if "spill_offset" in a:
+            hbm = f"scratch[0x{a['spill_offset']:04x}]"
+            mnemonic = "DMA.RELOAD" if load else "DMA.SPILL"
+        else:
+            hbm = f"hbm[{a['hbm_param']} + pid*{mod.block_size} + {a['tile_offset']}]"
+            mnemonic = "DMA.LD.ASYNC" if load else "DMA.ST.ASYNC"
+        dst, src = (local, hbm) if load else (hbm, local)
+        asm_lines.append(f"    {mnemonic}  {dst}, {src}, len={a['tile_elems']} ;")
 
     for bundle in mod.vliw_bundles:
         asm_lines.append(f"BUNDLE_{bundle.step_idx}:  ; phase={bundle.phase}")
         asm_lines.append("  {")
-
-        b_dict: dict[str, Any] = {
-            "step": bundle.step_idx,
-            "phase": bundle.phase,
-            "dma_loads": [],
-            "vpu_ops": [],
-            "dma_stores": [],
-        }
-
-        def encode_dma(op, load):
-            a = op.attrs
-            slot = slots[a["vmem_dst" if load else "vmem_src"]]
-            vmem = f"vmem[0x{slot.offset_bytes:04x}]"
-            entry = dict(vmem_offset=slot.offset_bytes, tile_offset=a["tile_offset"], tile_elems=a["tile_elems"])
-            if "spill_offset" in a:
-                entry["spill_offset"] = a["spill_offset"]
-                hbm = f"scratch[0x{a['spill_offset']:04x}]"
-                mnemonic = "DMA.RELOAD" if load else "DMA.SPILL"
-            else:
-                entry["hbm_param"] = a["hbm_param"]
-                hbm = f"hbm[{a['hbm_param']} + pid*{mod.block_size} + {a['tile_offset']}]"
-                mnemonic = "DMA.LD.ASYNC" if load else "DMA.ST.ASYNC"
-                if a.get("reread"):
-                    entry["reread"] = True
-            dst, src = (vmem, hbm) if load else (hbm, vmem)
-            asm_lines.append(f"    {mnemonic}  {dst}, {src}, len={a['tile_elems']} ;")
-            return entry
-
-        b_dict["dma_loads"] = [encode_dma(op, True) for op in bundle.dma_loads]
-
+        for op in bundle.dma_loads:
+            emit_dma(op)
         for op in bundle.vpu_ops:
-            dst = slots[op.attrs["vmem_dst"]]
-            n = int(op.attrs["tile_elems"])
-            mnem = _VPU_MNEMONIC[op.opcode]
-
-            def encode_arg(role: str) -> tuple[str, dict[str, Any]]:
-                if f"imm_{role}" in op.attrs:
-                    val = float(op.attrs[f"imm_{role}"])
-                    return f"#{val}", {f"imm_{role}": val}
-                s = slots[op.attrs[f"vmem_{role}"]]
-                return f"vmem[0x{s.offset_bytes:04x}]", {f"{role}_offset": s.offset_bytes}
-
-            if op.opcode == "npu.vpu_fma":
-                sa, da = encode_arg("a")
-                sb, db = encode_arg("b")
-                sc, dc = encode_arg("c")
-                asm_lines.append(
-                    f"    {mnem}.W{vpu_w}  vmem[0x{dst.offset_bytes:04x}], {sa}, {sb}, {sc}, len={n} ;"
-                )
-                b_dict["vpu_ops"].append(
-                    {"opcode": op.opcode, "dst_offset": dst.offset_bytes, **da, **db, **dc, "tile_elems": n}
-                )
-            else:
-                sl, dl = encode_arg("lhs")
-                sr, dr = encode_arg("rhs")
-                asm_lines.append(
-                    f"    {mnem}.W{vpu_w}  vmem[0x{dst.offset_bytes:04x}], {sl}, {sr}, len={n} ;"
-                )
-                b_dict["vpu_ops"].append(
-                    {"opcode": op.opcode, "dst_offset": dst.offset_bytes, **dl, **dr, "tile_elems": n}
-                )
-
-        b_dict["dma_stores"] = [encode_dma(op, False) for op in bundle.dma_stores]
-
+            a = op.attrs
+            roles = ("a", "b", "c") if op.opcode == "npu.vpu_fma" else ("lhs", "rhs")
+            operands = [vmem(a["vmem_dst"])]
+            for role in roles:
+                if f"imm_{role}" in a:
+                    operands.append(f"#{float(a[f'imm_{role}'])}")
+                else:
+                    operands.append(vmem(a[f"vmem_{role}"]))
+            mnemonic = _VPU_MNEMONIC[op.opcode]
+            asm_lines.append(f"    {mnemonic}.W{vpu_w}  {', '.join(operands)}, len={a['tile_elems']} ;")
+        for op in bundle.dma_stores:
+            emit_dma(op)
         asm_lines.append("  }")
         asm_lines.append("  SYNC.BARRIER")
-        ir_bundles_json.append(b_dict)
 
     asm_lines.append("  HALT")
-    npuasm = "\n".join(asm_lines) + "\n"
-
-    payload = {
-        "kernel_name": mod.kernel_name,
-        "target": {
-            "name": mod.target.name,
-            "vmem_size_bytes": mod.target.vmem_size_bytes,
-            "vpu_width": mod.target.vpu_width,
-            "tile_elems": mod.target.tile_elems,
-            "dma_bytes_per_cycle": mod.target.dma_bytes_per_cycle,
-            "dma_startup_cycles": mod.target.dma_startup_cycles,
-            "dma_channels": mod.target.dma_channels,
-            "dma_queue_depth": mod.target.dma_queue_depth,
-            "vpu_op_latency": mod.target.vpu_op_latency,
-            "sram": asdict(mod.target.sram) if mod.target.sram else None,
-            "bank_conflict_penalty": mod.target.bank_conflict_penalty,
-        },
-        "block_size": mod.block_size,
-        "hbm_params": mod.hbm_params,
-        "length_param": mod.length_param,
-        "total_vmem_bytes": mod.total_vmem_bytes,
-        "spill_bytes": mod.memory_plan.spill_bytes if mod.memory_plan else 0,
-        "double_buffered": mod.double_buffered,
-        "bundles": ir_bundles_json,
-    }
-    binary = _BINARY_MAGIC + json.dumps(payload, separators=(",", ":")).encode("utf-8")
-
-    return NPUProgramArtifact(
-        npuasm=npuasm,
-        binary=binary,
-        num_bundles=len(mod.vliw_bundles),
-        total_vmem_bytes=mod.total_vmem_bytes,
-    )
+    return "\n".join(asm_lines) + "\n"

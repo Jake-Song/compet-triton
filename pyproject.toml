@@ -1,30 +1,44 @@
 [project]
 name = "compet-triton"
 version = "0.1.0"
-description = "MiniTriton educational GPU and NPU compiler"
+description = "MiniTriton educational NPU compiler"
 requires-python = ">=3.11,<3.13"
 dependencies = [
-    "torch>=2.6.0,<2.10.0",
     "numpy>=1.26.0",
 ]
 
 [project.optional-dependencies]
+cuda = ["torch>=2.6.0,<2.10.0"]
 frontends = [
     "iree-base-compiler==3.15.0",
-    "triton==3.5.1; sys_platform == 'linux'",
 ]
 pallas = ["jax==0.10.2"]
 dev = [
     "pytest>=8.0.0",
 ]
 
+[dependency-groups]
+cpu = ["torch>=2.6.0,<2.10.0"]
+
+[tool.uv]
+default-groups = ["cpu"]
+conflicts = [[{ group = "cpu" }, { extra = "cuda" }]]
+
 [[tool.uv.index]]
 name = "pytorch-cu126"
 url = "https://download.pytorch.org/whl/cu126"
 explicit = true
 
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
 [tool.uv.sources]
-torch = { index = "pytorch-cu126" }
+torch = [
+    { index = "pytorch-cpu", group = "cpu" },
+    { index = "pytorch-cu126", extra = "cuda" },
+]
 
 [build-system]
 requires = ["hatchling"]

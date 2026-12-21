@@ -1,4 +1,4 @@
-"""MLIR FileCheck IR unit tests & GPU/NPU end-to-end verification for core MLIR optimizations."""
+"""MLIR FileCheck IR unit tests & NPU end-to-end verification for core MLIR optimizations."""
 
 from __future__ import annotations
 
@@ -75,12 +75,12 @@ def algebraic_and_cse_kernel(
 
 def test_filecheck_canonicalize_strength_reduction_ptr_hoist_and_fma() -> None:
     n = 4096
-    x = torch.randn(n, device="cuda", dtype=torch.float32)
-    w = torch.randn(n, device="cuda", dtype=torch.float32)
-    b = torch.randn(n, device="cuda", dtype=torch.float32)
+    x = torch.randn(n, dtype=torch.float32)
+    w = torch.randn(n, dtype=torch.float32)
+    b = torch.randn(n, dtype=torch.float32)
     out = torch.empty_like(x)
 
-    compiled = affine_kernel[(4,)](x, w, b, out, n, BLOCK_SIZE=1024, target="cuda")
+    compiled = affine_kernel[(4,)](x, w, b, out, n, BLOCK_SIZE=1024)
 
     # 1. FileCheck on optimized TTIR:
     #    - `pid * 1024` strength-reduced to `arith.shli %pid, %c10`
@@ -106,19 +106,17 @@ def test_filecheck_canonicalize_strength_reduction_ptr_hoist_and_fma() -> None:
         """,
     )
 
-    # 2. Verify hardware PTX (`fma.rn.f32`) & real sm_75 SASS (`FFMA`) + GPU accuracy
-    assert "fma.rn.f32" in compiled.ptx
-    assert "FFMA" in compiled.sass
+    assert "VPU.VFMA" in compiled.npuasm
     torch.testing.assert_close(out, x * w + b, atol=1e-6, rtol=1e-6)
 
 
 def test_filecheck_commutative_cse_and_strength_reduction() -> None:
     n = 2048
-    x = torch.randn(n, device="cuda", dtype=torch.float32)
-    y = torch.randn(n, device="cuda", dtype=torch.float32)
+    x = torch.randn(n, dtype=torch.float32)
+    y = torch.randn(n, dtype=torch.float32)
     out = torch.empty_like(x)
 
-    compiled = algebraic_and_cse_kernel[(2,)](x, y, out, n, BLOCK_SIZE=1024, target="cuda")
+    compiled = algebraic_and_cse_kernel[(2,)](x, y, out, n, BLOCK_SIZE=1024)
 
     # `x + y` and `y + x` collapse to ONE `arith.addf`; `b * 2.0` becomes `addf(b, b)` (zero `mulf`, `subf`, `divf`!)
     filecheck(
@@ -140,7 +138,7 @@ def test_filecheck_commutative_cse_and_strength_reduction() -> None:
     torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)
 
 
-def test_producer_consumer_kernel_fusion_gpu_and_npu_with_vmem_reuse() -> None:
+def test_producer_consumer_kernel_fusion_npu_with_vmem_reuse() -> None:
     n = 4096
     block_size = 1024
     grid = (n // block_size,)
@@ -186,21 +184,13 @@ def test_producer_consumer_kernel_fusion_gpu_and_npu_with_vmem_reuse() -> None:
         """,
     )
 
-    # 2. Compile & execute the fused kernel on REAL NVIDIA GPU (RTX 2080 SUPER sm_75)
+    # Compare the fused TTIR with and without VMEM buffer reuse.
     torch.manual_seed(0)
-    x = torch.randn(n, device="cuda", dtype=torch.float32)
-    w = torch.randn(n, device="cuda", dtype=torch.float32)
-    b = torch.randn(n, device="cuda", dtype=torch.float32)
-    out_gpu = torch.empty_like(x)
+    x = torch.randn(n, dtype=torch.float32)
+    w = torch.randn(n, dtype=torch.float32)
+    b = torch.randn(n, dtype=torch.float32)
+    expected = torch.relu(x * w + b)
 
-    gpu_fused = mt.compile_ttir_module_to_gpu(fused_ttir, arch="sm_75", num_warps=4)
-    gpu_fused.launch(grid, [x, w, b, n, out_gpu])
-    assert "FFMA" in gpu_fused.sass
-    assert "FMNMX" in gpu_fused.sass
-    expected = torch.maximum(x * w + b, torch.tensor(0.0, device="cuda"))
-    torch.testing.assert_close(out_gpu, expected, atol=1e-6, rtol=1e-6)
-
-    # 3. Compile & execute the SAME fused TTIR on NPU with & without VMEM liveness buffer reuse
     cfg = NPUTargetConfig(tile_elems=256, vmem_size_bytes=32 * 1024)
     npu_no_reuse = compile_npu_ttir_module(fused_ttir, npu_config=cfg, reuse_intermediate_buffers=False)
     npu_reused = compile_npu_ttir_module(fused_ttir, npu_config=cfg, reuse_intermediate_buffers=True)

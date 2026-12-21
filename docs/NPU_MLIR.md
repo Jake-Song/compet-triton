@@ -31,7 +31,7 @@ uv sync --locked --extra dev --extra frontends
 .venv/bin/python -m pytest tests/test_npu_dialect.py tests/test_minitriton_frontends.py
 ```
 
-다음 명령은 PyTorch와 Triton 프런트엔드를 설치하지 않은 기본 Python 환경에서도 사용할 수 있다.
+다음 명령은 PyTorch용 추가 패키지를 설치하지 않은 기본 Python 환경에서도 사용할 수 있다.
 첫 번째 명령이 최종 IR을 저장하고 두 번째 명령이 그 파일을 다시 파싱하고 검증한다.
 
 ```bash
@@ -42,13 +42,15 @@ build/npu/npu-opt < build/kernel.mlir
 ## 계층별 동작
 
 ```text
-torch.export → Torch-MLIR ────┐
-@triton.jit → TTIR 패턴 검사 ─┴→ Linalg → 구조 검사 → linalg.to_npu
-                                                      ├→ npu.matmul → 타일·레이아웃·VMEM·DMA → MXU + VPU
-                                                      └→ npu.dma_load / npu.vpu_* / npu.dma_store
-                                                              ↑              ↓
-@mt.jit → MiniTriton TTIR → ttir.lower_to_npuir ───────────────┘       타일·VMEM·VLIW → VPU
+torch.export → Torch-MLIR → Linalg → linalg.to_npu ─┐
+@mt.jit → 자체 TTIR → ttir.lower_to_npuir ──────────┴→ NPU dialect
+                                                       ├→ 벡터 → 타일·VMEM·VLIW
+                                                       └→ 행렬곱 → 타일·레이아웃·VMEM·DMA
 ```
+
+**공통 경계는 NPU dialect다.** 프런트엔드는 입력 언어의 연산과 의존성을 NPU 연산으로 옮긴다.
+[네이티브 패스](../minitriton/npu/mlir/NPU.cpp#L438)는 모듈의 연산 종류에 따라 행렬곱 또는 벡터 패스를 실행한다.
+새 하드웨어 정책은 해당 패스와 비용 모델에 구현해 같은 종류의 연산을 만드는 모든 경로가 공유한다.
 
 | 단계 | MLIR에서 하는 일 |
 |---|---|
@@ -66,8 +68,7 @@ torch.export → Torch-MLIR ────┐
 같은 슬롯을 덮어쓰거나 K축 누산을 빠뜨린 프로그램을 거부한다. 경계 처리, 출력 타일 반복,
 실제 FP32 연산과 사이클 계산은 시뮬레이터가 담당한다. K축 타일 수에 비례해 IR 크기가 커진다.
 
-`mt.compile_npu_matmul`은 직접 `npu.matmul`에서 시작한다. `@mt.jit`의 Python AST와 자체 TTIR,
-GPU용 `mt.run_matmul_mlir_pipeline`의 교육용 IR은 기존 구현을 유지한다.
+`mt.compile_npu_matmul`은 직접 `npu.matmul`에서 시작해 PyTorch의 행렬곱과 동일한 패스를 실행한다.
 네이티브 컴파일러가 없으면 NPU 컴파일은 빌드 방법을 안내하는 오류를 반환한다.
 
 ## 예시로 보는 3단계 버퍼링
@@ -94,55 +95,54 @@ K=160이면 10개 타일을 처리한다. 아래 슬롯 번호는 A와 B에 각�
 [Pallas 예제](../examples/pallas_npu.py)의 `_pipeline`은 이미 정한 스케줄을 직접 실행한다.
 타일 크기나 버퍼 수를 자동으로 탐색하지 않는다.
 
-## 실제 구현된 공통 프런트엔드
+## 두 프런트엔드와 공통 패스
 
-[실행 예제](../examples/npu_frontends.py)에서 `graph.pass_trace`와 `kernel.pass_trace`를 순회하면
-각 단계의 `pass_name`과 `ir_text`를 확인할 수 있다. `program.linalg`는 최적화한 공통 IR이고
-`program.npuir`은 검증된 최종 MLIR, `program.npuasm`은 시뮬레이터용 어셈블리다.
+[실행 예제](../examples/npu_frontends.py)에서 PyTorch의 `program.pass_trace`와 DSL의 `kernel.npu_pass_trace`를 확인할 수 있다.
+벡터의 첫 단계는 각 프런트엔드의 변환이다. 후속 패스의 IR, VMEM 배치, 실행 타임라인이 같은지
+[두 경로의 덧셈과 affine + ReLU 테스트](../tests/test_minitriton_frontends.py)에서 검증한다.
 
 ### MLIR과 시뮬레이터의 경계
 
 - [PyTorch 경로](../minitriton/frontend/pytorch.py)는 모듈을 `torch.export`로 캡처하거나
   `ExportedProgram`을 받는다. IREE에 포함된 FX importer와 Torch-MLIR의 두 파이프라인을 통해
   Torch dialect에서 Linalg로 내린다. `mt.npu_backend`도 이 경로를 사용한다.
-- [Triton 경로](../minitriton/frontend/triton.py)는 Triton 3.5.1의 ASTSource로 실제 TTIR을 생성한다.
-  프런트엔드 옵션을 얻을 때만 SM80을 사용한다. CUDA 실행이나 GPU 성능 측정은 없다.
-  인라이닝, 정규화, CSE 이후의 TTIR 텍스트를 읽고 지원하는 패턴의 접근 범위와 SSA 의존성을 확인한다.
-  이 구현은 Triton의 내부 바인딩과 출력 형식에 의존한다.
-- [공통 패스](../minitriton/ir/linalg.py)는 MLIR verifier와 `canonicalize`, `cse`,
+- [자체 DSL 경로](../minitriton/npu/passes.py)는 Python AST에서 만든 TTIR의 SSA 값을 따라 입력 로드, VPU 연산과 저장을 생성한다.
+  중간에 Linalg 그래프를 만들지 않는다.
+- [PyTorch 경로의 Linalg 패스](../minitriton/ir/linalg.py)는 MLIR verifier와 `canonicalize`, `cse`,
   `linalg-fuse-elementwise-ops`를 실행한다. [변환 단계](../minitriton/conversion/linalg_to_npu.py)에서
   인덱스 맵, 타입, 연산 본문과 SSA 연결이 지원 패턴과 구조적으로 같은지 확인한다.
   지원 범위를 벗어난 그래프를 만나면 컴파일 오류를 반환한다.
 - [프로세스 경계](../minitriton/npu/mlir/__init__.py)에서 검증된 Linalg 모듈에 패턴과 타깃 설정을 붙여
-  MLIR 텍스트로 전달한다. IREE, Triton, upstream MLIR이 각자 사용하는 LLVM 라이브러리를 분리한다.
+  MLIR 텍스트로 전달한다. IREE와 upstream MLIR이 각자 사용하는 LLVM 라이브러리를 분리한다.
   `npu-opt --compile`은 이 구조 검사를 거친 내부 입력용이다. 일반 파일 검증에는 옵션 없이 실행한다.
 - 최종 연산 및 SSA 연결을 구조화된 데이터로 내보낸다. [행렬곱](../minitriton/npu/mlir/matrix.py)은
-  이 순서로 DMA와 MXU를 실행하고, [벡터](../minitriton/npu/mlir/vector.py)는 VLIW 번들과
-  시뮬레이터용 바이너리를 생성한다. 두 경로 모두 CPU에서 동작한다.
+  이 순서로 DMA와 MXU를 실행하고, [벡터](../minitriton/npu/mlir/vector.py)는 VLIW 번들을 구성한다.
+  CPU 시뮬레이터는 각각 `CompiledNPUMatMul`과 `CompiledNPUKernel` 객체를 직접 받는다.
 
+<a id="inputs"></a>
 ### 입력 계약
 
-모든 입력은 연속 FP32 CPU 텐서다. 매 호출에서 컴파일 시점의 형태를 검사한다.
-파라미터는 입력 텐서로 전달한다. 학습, 가변 크기, 임의의 모델 그래프, 임의의 Triton 포인터 산술은 지원하지 않는다.
+`mt.compile_torch`는 정적 크기의 비어 있지 않은 연속 FP32 CPU 텐서와 단일 출력 추론을 지원한다.
+파라미터도 입력으로 전달한다. 다음 표에 있는 연산 패턴과 입력 크기를 검사한다.
 
-| 연산 | 컴파일 함수에 전달하는 입력 | Triton 커널의 인자 순서 |
-|---|---|---|
-| 행렬곱, 선택적 bias와 ReLU | A[M,K], B[K,N], 선택적 bias[N] 또는 bias[M,N] | A, B, 선택적 bias, C, constexpr M·N·K·BM·BN·BK |
-| 벡터 덧셈 | x[N], y[N] | x, y, out, n, constexpr BLOCK_SIZE |
-| 벡터 affine + ReLU | x[N], w[N], b[N] | x, w, b, out, n, constexpr BLOCK_SIZE |
+| PyTorch 연산 | 입력 |
+|---|---|
+| 행렬곱, 선택적 bias와 ReLU | A[M,K], B[K,N], 선택적 bias[N] 또는 bias[M,N] |
+| 벡터 덧셈 | x[N], y[N] |
+| 벡터 affine + ReLU | x[N], w[N], b[N] |
 
-Triton 행렬곱은 행 우선 `tl.make_block_ptr`, 모든 축의 경계 검사, 0 패딩,
-`input_precision="ieee"`인 `tl.dot`과 `range(0, K, BK)` 축약을 사용한다.
-그리드의 0축이 행, 1축이 열을 담당한다. 벡터는 `pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)`와
-`offsets < n` 마스크를 사용한다. 벡터 ReLU는 `tl.maximum(..., propagate_nan=tl.PropagateNan.ALL)`로
-NaN 전파를 명시한다. [벡터 테스트](../tests/test_minitriton_frontends.py)에 두 커널 예제가 있다.
+`@mt.jit`의 NPU 변환은 1차원 FP32 입력에 대한 덧셈, 뺄셈, 곱셈, 나눗셈, 최댓값과 FMA 조합을 지원한다.
+한 커널 안에서 로드 폭은 일정해야 하며 출력 저장은 하나여야 한다. 행렬곱과 범용 축약은 지원하지 않는다.
+[벡터 예제](../examples/vector_add.py)처럼 `program_id(0) * BLOCK_SIZE + arange(0, BLOCK_SIZE)`와
+`offsets < n`을 사용한다. 현재 변환은 기본 포인터와 길이를 추출해 연속 DMA로 바꾼다.
+임의의 stride, 인덱스, 마스크, 경계 대체값은 파싱에 성공해도 원래 의미가 보존되지 않을 수 있다.
 
 ### 하드웨어 정책
 
 - 행렬곱에 `hw=mt.NPUMatMulHWConfig(...)`를 전달할 수 있다. PyTorch에서는 기본적으로
   MXU 한 변 길이의 두 배를 BM과 BN으로, 한 변 길이를 BK로 시도한다. 최소 슬롯 수조차 들어가지 않으면
-  각 차원을 절반으로 줄인다. Triton 기본 타일은 `(32, 32, 16)`이다. 명시한 타일과 Triton 타일은 고정한다.
-- 두 프런트엔드에서 탐색을 끄고 `num_stages`를 생략하면 VMEM에 들어가는 슬롯 수, K 타일 수, 3 중 최솟값을 사용한다.
+  각 차원을 절반으로 줄인다. 명시한 타일은 고정한다.
+- PyTorch에서 탐색을 끄고 `num_stages`를 생략하면 VMEM에 들어가는 슬롯 수, K 타일 수, 3 중 최솟값을 사용한다.
   32×32×16 타일에서 VMEM 10 KiB는 단일 버퍼, 64 KiB는 K 타일이 충분할 때 트리플 버퍼를 선택한다.
   기본 배치는 K축 누산을 마친 A/B 영역을 bias에 재사용한다. 입력 상주 또는 출력 다중 버퍼링을 켜면
   누산기와 별도 bias 공간까지 고려해 입력 슬롯 수를 정한다. VPU가 누산기에 직접 덧셈과 ReLU를 적용한다.
@@ -168,9 +168,8 @@ for candidate in kernel.cost_candidates[:3]:
 ```
 
 - `mt.compile_torch(model, *inputs, cost_model=True)`는 타일을 탐색한다. `tile=(BM, BN, BK)`를 지정하면 고정한다.
-- `mt.compile_triton(kernel, *inputs, cost_model=True)`는 TTIR 생성에 사용한 타일을 유지한다.
 - `mt.compile_npu_matmul`에서는 `block_m`, `block_n`, `block_k`를 개별적으로 고정할 수 있다.
-- 세 경로 모두 `num_stages`와 `swizzle`을 지정하면 해당 값을 유지한다. 고정한 조건을 만족하는 후보가 없으면 컴파일이 실패한다.
+- 두 행렬곱 경로 모두 `num_stages`와 `swizzle`을 지정하면 해당 값을 유지한다. 고정한 조건을 만족하는 후보가 없으면 컴파일이 실패한다.
 
 MXU 한 변 길이가 D일 때 BM과 BN은 각각 D, 2D, 4D를, BK는 D, 2D를 시도한다.
 자동 슬롯 수는 1부터 `min(3, ceil(K / BK))`까지다. 선형 배치와 XOR 배치를 비교하며
@@ -192,7 +191,7 @@ MXU 연산이 끝나야 발행할 수 있다. 전송은 버스를 순서대로 �
 <a id="l3"></a>
 ### L3 타일링과 병렬화
 
-`compile_npu_matmul`, `compile_torch`, `compile_triton`의 행렬곱 경로에서 같은 옵션을 사용한다.
+`compile_npu_matmul`과 `compile_torch`의 행렬곱 경로에서 같은 옵션을 사용한다.
 직접 호출의 기본값은 `32×32×16`, 2슬롯, XOR이다. 아래 예제는 4개 논리 코어로 실행한다.
 
 ```python
@@ -344,7 +343,7 @@ for cost in kernel.cost_candidates:
 | `"shared"` | 공유 SRAM에서 재사용 | 공유 SRAM에서 재사용 |
 | `"auto"` | 두 입력의 배치를 함께 비교해 예상 총 사이클이 가장 작은 후보를 고른다. | A와 함께 결정한다. |
 
-`compile_npu_matmul`, `compile_torch`, `compile_triton`의 행렬곱 경로에서 같은 옵션을 받는다.
+`compile_npu_matmul`과 `compile_torch`의 행렬곱 경로에서 같은 옵션을 받는다.
 정책을 생략하면 공유 SRAM 용량이 0일 때 `direct`, 양수일 때 `shared`를 적용한다.
 승격할 입력은 그룹마다 전체 K축 패널이 들어가야 한다. 고정한 정책이 용량을 초과하면 오류를 낸다.
 `auto`는 직접 전송과 그룹 안에서 하나 이상의 패널을 재사용할 수 있는 배치를 비교한다.
@@ -363,7 +362,7 @@ HBM 직접 전송이 있을 때만 해당 DMA의 시작 지연을 더한다. 실
 <a id="l5-l8"></a>
 ### L5~L8 레이아웃과 실행 자원
 
-`compile_npu_matmul`, `compile_torch`, `compile_triton`의 행렬곱에서 아래 정책을 공통으로 쓴다.
+`compile_npu_matmul`과 `compile_torch`의 행렬곱에서 아래 정책을 공통으로 쓴다.
 벡터는 `NPUTargetConfig`의 뱅크와 DMA 설정을 사용한다. [프로파일링 예제](../examples/npu_profile.py)는 두 경로를 모두 실행한다.
 
 | 계층 | 하드웨어와 정책 | 생성되는 프로그램 |

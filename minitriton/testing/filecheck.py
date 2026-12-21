@@ -7,13 +7,11 @@ Supports standard LLVM/MLIR FileCheck directives:
   - `// CHECK-LABEL: ...`
   - Regex `{{...}}` and variable capture/backref `[[NAME:...]]` / `[[NAME]]`
 
-Prefers the real LLVM `FileCheck` executable if installed (e.g., on PATH or inside
-the local `.venv`), with a pure-Python fallback so tests run everywhere.
+Prefers the real LLVM `FileCheck` executable if installed on PATH, with a pure-Python fallback so tests run everywhere.
 """
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
@@ -22,14 +20,7 @@ from pathlib import Path
 
 
 def find_filecheck() -> str | None:
-    found = shutil.which("FileCheck")
-    if found:
-        return found
-    # Check local venv triton package for bundled LLVM FileCheck binary
-    venv_fc = Path(".venv/lib/python3.11/site-packages/triton/FileCheck")
-    if venv_fc.is_file() and os.access(venv_fc, os.X_OK):
-        return str(venv_fc.resolve())
-    return None
+    return shutil.which("FileCheck")
 
 
 def filecheck(ir_text: str, check_spec: str, *, use_native_binary: bool = True) -> None:
@@ -66,7 +57,10 @@ def _compile_pattern(pattern: str, captures: dict[str, str]) -> re.Pattern[str]:
             out.append(pattern[i + 2 : end])
             i = end + 2
         elif pattern.startswith("[[", i):
+            # A captured regex can end in an escaped literal bracket before ]].
             end = pattern.index("]]", i + 2)
+            while pattern[end - 1] == "\\":
+                end = pattern.index("]]", end + 1)
             body = pattern[i + 2 : end]
             if ":" in body:
                 vname, vpat = body.split(":", 1)

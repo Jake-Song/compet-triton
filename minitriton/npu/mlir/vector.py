@@ -39,7 +39,7 @@ class VectorBuilder:
 
     def finish(self, name, value):
         store = f'  "npu.dma_store"({value}) {{hbm = "{name}"}} : ({self.tile}) -> ()'
-        return "\n".join(["func.func @main() {", *self.lines, store, "  return", "}"])
+        return "\n".join(["func.func @vector() {", *self.lines, store, "  return", "}"])
 
 
 def lower_vector_ir(body, target, block_size, name, params, length, reuse, origin, *, pattern=None):

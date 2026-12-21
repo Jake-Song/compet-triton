@@ -1,13 +1,8 @@
-"""Compiler passes (Layer 2: TTIR, Layer 3: TTGIR, Layer 4: TTGIR -> LLIR, Kernel Fusion)."""
+"""MiniTriton TTIR optimization and kernel fusion passes."""
+
 
 from minitriton.passes.fusion import fuse_ttir_kernels
 from minitriton.passes.pass_manager import Pass, PassManager, PassSnapshot
-from minitriton.passes.ttgir import (
-    CoalescePass,
-    ConvertToTTGIRPass,
-    RemoveLayoutConversionsPass,
-    run_ttgir_pipeline,
-)
 from minitriton.passes.ttir import (
     CanonicalizePass,
     CSEPass,
@@ -19,8 +14,6 @@ from minitriton.passes.ttir import (
 
 __all__ = [
     "CanonicalizePass",
-    "CoalescePass",
-    "ConvertToTTGIRPass",
     "CSEPass",
     "DCEPass",
     "FMAFusionPass",
@@ -28,8 +21,6 @@ __all__ = [
     "Pass",
     "PassManager",
     "PassSnapshot",
-    "RemoveLayoutConversionsPass",
     "fuse_ttir_kernels",
-    "run_ttgir_pipeline",
     "run_ttir_pipeline",
 ]

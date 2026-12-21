@@ -1,6 +1,6 @@
 """Layer 6 (NPU): Executable functional + cycle-model NPU simulator runtime.
 
-Simulates an explicit TPU/NPU core executing the compiled VLIW binary:
+Simulates an explicit TPU/NPU core executing the scheduled VLIW bundles:
 - Allocates a real `bytearray` representing the on-chip VMEM SRAM scratchpad.
 - Executes `DMA.LD.ASYNC`, `VPU.V*.F32`, and `DMA.ST.ASYNC` at their statically compiled
   VMEM byte offsets, verifying zero-overlap ping-pong double buffering.
@@ -10,16 +10,16 @@ Simulates an explicit TPU/NPU core executing the compiled VLIW binary:
 
 from __future__ import annotations
 
-import json
 import math
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from minitriton.npu.codegen import _BINARY_MAGIC
 from minitriton.npu.events import EventEngine, NPUEvent, NPUResourceStats
-from minitriton.npu.sram import NPUSRAMConfig
+
+if TYPE_CHECKING:
+    from minitriton.npu.compiler import CompiledNPUKernel
 
 
 @dataclass(frozen=True)
@@ -49,13 +49,7 @@ class NPUSimStats:
 
 
 class NPURuntime:
-    """Executes compiled MiniTriton NPU binaries on a simulated HBM + VMEM + DMA + VPU core."""
-
-    @staticmethod
-    def _decode_binary(binary: bytes) -> dict[str, Any]:
-        if not binary.startswith(_BINARY_MAGIC):
-            raise ValueError("Invalid MiniTriton NPU binary header")
-        return json.loads(binary[len(_BINARY_MAGIC) :].decode("utf-8"))
+    """Execute the compiled vector kernel on a simulated HBM + VMEM + DMA + VPU core."""
 
     @staticmethod
     def _to_host_f32(arg: Any) -> tuple[np.ndarray, Any | None]:
@@ -68,48 +62,46 @@ class NPURuntime:
 
     def execute(
         self,
-        binary: bytes,
+        compiled: CompiledNPUKernel,
         grid: tuple[int, int, int],
-        param_names: list[str],
         runtime_args: list[Any],
         *,
         trace: bool = False,
     ) -> NPUSimStats:
-        prog = self._decode_binary(binary)
-        target = prog["target"]
-        block_size = int(prog["block_size"])
-        vmem_cap = int(target["vmem_size_bytes"])
-        vpu_width = int(target["vpu_width"])
-        dma_bw = int(target["dma_bytes_per_cycle"])
-        dma_startup = int(target["dma_startup_cycles"])
-        vpu_lat = int(target["vpu_op_latency"])
-        sram = NPUSRAMConfig(**target["sram"]) if target.get("sram") else None
-        penalty = target.get("bank_conflict_penalty", 1)
+        module = compiled.ir
+        slots = module.slot_map()
+        target = module.target
+        vmem_cap = target.vmem_size_bytes
+        vpu_width = target.vpu_width
+        dma_bw = target.dma_bytes_per_cycle
+        dma_startup = target.dma_startup_cycles
+        vpu_lat = target.vpu_op_latency
+        sram = target.sram
+        penalty = target.bank_conflict_penalty
         bank_read = bank_write = 0
 
         # Bind HBM tensors and scalar args by parameter name
-        arg_map = dict(zip(param_names, runtime_args))
+        arg_map = dict(zip(compiled.runtime_param_names, runtime_args, strict=True))
         hbm: dict[str, np.ndarray] = {}
         torch_outputs: dict[str, Any] = {}
-        written_params: set[str] = set()
+        written_params = {
+            op.attrs["hbm_param"]
+            for bundle in module.vliw_bundles for op in bundle.dma_stores
+            if "hbm_param" in op.attrs
+        }
 
-        for b in prog["bundles"]:
-            for st in b["dma_stores"]:
-                if "hbm_param" in st:
-                    written_params.add(st["hbm_param"])
-
-        for pname in prog["hbm_params"]:
+        for pname in module.hbm_params:
             arr, orig_torch = self._to_host_f32(arg_map[pname])
             hbm[pname] = arr
             if orig_torch is not None and pname in written_params:
                 torch_outputs[pname] = orig_torch
 
-        length_param = prog["length_param"]
+        length_param = module.length_param
         n_elements = int(arg_map[length_param]) if length_param is not None else None
 
         # Allocate actual on-chip VMEM scratchpad memory (`bytearray`)
         vmem = bytearray(vmem_cap)
-        scratch = bytearray(prog.get("spill_bytes", 0))
+        scratch = bytearray(module.memory_plan.spill_bytes if module.memory_plan else 0)
         spill_read = spill_written = spill_cycles = reread = 0
 
         def transfer_region(op, block_base):
@@ -129,8 +121,8 @@ class NPURuntime:
                 raise MemoryError(f"VMEM out-of-bounds access: [{offset}, {end}) > {vmem_cap}")
             return np.frombuffer(vmem, dtype=np.float32, count=n, offset=offset)
 
-        engine = EventEngine(trace=trace, dma_channels=target.get("dma_channels", 1),
-                             dma_queue_depth=target.get("dma_queue_depth", 0))
+        engine = EventEngine(trace=trace, dma_channels=target.dma_channels,
+                             dma_queue_depth=target.dma_queue_depth)
         dma_bytes_read = 0
         dma_bytes_written = 0
         vpu_vector_ops = 0
@@ -138,25 +130,30 @@ class NPURuntime:
         num_blocks = int(grid[0]) * int(grid[1]) * int(grid[2])
 
         for pid in range(num_blocks):
-            block_base = pid * block_size
+            block_base = pid * module.block_size
 
-            for bundle in prog["bundles"]:
+            for bundle in module.vliw_bundles:
                 # All units issue from the same cursor. The engine serializes
                 # operations on each unit and the barrier retires the bundle.
-                step = bundle["step"]
+                step = bundle.step_idx
 
                 # Snapshot reads/writes within a VLIW bundle (in hardware, all units read
                 # their disjoint ping-pong VMEM slots concurrently before SYNC.BARRIER).
                 # 1. Execute VPU ops on current slot
-                for vop in bundle["vpu_ops"]:
-                    n = int(vop["tile_elems"])
-                    dst = vmem_view(int(vop["dst_offset"]), n)
-                    opc = vop["opcode"]
+                for op in bundle.vpu_ops:
+                    vop = op.attrs
+                    n = vop["tile_elems"]
+                    dst_offset = slots[vop["vmem_dst"]].offset_bytes
+                    dst = vmem_view(dst_offset, n)
+                    opc = op.opcode
+                    sources = []
 
                     def read_arg(role: str) -> np.ndarray:
                         if f"imm_{role}" in vop:
                             return np.full(n, float(vop[f"imm_{role}"]), dtype=np.float32)
-                        return vmem_view(int(vop[f"{role}_offset"]), n).copy()
+                        offset = slots[vop[f"vmem_{role}"]].offset_bytes
+                        sources.append(offset)
+                        return vmem_view(offset, n).copy()
 
                     if opc == "npu.vpu_fma":
                         dst[:] = read_arg("a") * read_arg("b") + read_arg("c")
@@ -176,10 +173,8 @@ class NPURuntime:
                     vpu_vector_ops += n_vec_insts
                     stalls = 0
                     if sram:
-                        sources = [offset for key, offset in vop.items()
-                                   if key.endswith("_offset") and key != "dst_offset"]
                         read = penalty * sram.contiguous(sources, n, width=vpu_width)
-                        write = penalty * sram.contiguous([vop["dst_offset"]], n, write=True, width=vpu_width)
+                        write = penalty * sram.contiguous([dst_offset], n, write=True, width=vpu_width)
                         bank_read += read
                         bank_write += write
                         stalls = read + write
@@ -187,40 +182,41 @@ class NPURuntime:
                                  block=pid, bundle=step, bank_stall_cycles=stalls)
 
                 # 2. Store to the output or a private HBM spill slot.
-                for st in bundle["dma_stores"]:
+                for op in bundle.dma_stores:
+                    st = op.attrs
+                    src_offset = slots[st["vmem_src"]].offset_bytes
                     region = transfer_region(st, block_base)
                     if len(region):
-                        region[:] = vmem_view(st["vmem_offset"], len(region))
+                        region[:] = vmem_view(src_offset, len(region))
                         nbytes = len(region) * 4
                         cycles = dma_startup + math.ceil(nbytes / dma_bw)
                         dma_bytes_written += nbytes
-                        stalls = penalty * sram.contiguous([st["vmem_offset"]], len(region)) if sram else 0
+                        stalls = penalty * sram.contiguous([src_offset], len(region)) if sram else 0
                         bank_read += stalls
                         cycles += stalls
-                        opcode = "npu.spill" if "spill_offset" in st else "npu.dma_store"
-                        engine.issue(0, "DMA_ST", opcode, cycles, asynchronous=True,
+                        engine.issue(0, "DMA_ST", op.opcode, cycles, asynchronous=True,
                                      block=pid, bundle=step, nbytes=nbytes, bank_stall_cycles=stalls)
                         if "spill_offset" in st:
                             spill_written += nbytes
                             spill_cycles += cycles
 
                 # 3. Read an input or restore a spilled value, masking the tail.
-                for ld in bundle["dma_loads"]:
+                for op in bundle.dma_loads:
+                    ld = op.attrs
+                    dst_offset = slots[ld["vmem_dst"]].offset_bytes
                     region = transfer_region(ld, block_base)
-                    dst = vmem_view(ld["vmem_offset"], ld["tile_elems"])
+                    dst = vmem_view(dst_offset, ld["tile_elems"])
                     dst.fill(0.0)
                     if len(region):
                         dst[:len(region)] = region
                         nbytes = len(region) * 4
                         cycles = dma_startup + math.ceil(nbytes / dma_bw)
                         dma_bytes_read += nbytes
-                        stalls = (penalty * sram.contiguous([ld["vmem_offset"]], len(region), write=True)
+                        stalls = (penalty * sram.contiguous([dst_offset], len(region), write=True)
                                   if sram else 0)
                         bank_write += stalls
                         cycles += stalls
-                        opcode = "npu.reload" if "spill_offset" in ld else "npu.dma_load"
-                        if ld.get("reread"):
-                            opcode = "npu.reread"
+                        opcode = "npu.reread" if ld.get("reread") else op.opcode
                         engine.load(0, opcode, cycles, block=pid, bundle=step,
                                     nbytes=nbytes, bank_stall_cycles=stalls)
                         if "spill_offset" in ld:
@@ -246,7 +242,7 @@ class NPURuntime:
             dma_bytes_read=dma_bytes_read,
             dma_bytes_written=dma_bytes_written,
             vpu_vector_ops=vpu_vector_ops,
-            vmem_used_bytes=int(prog["total_vmem_bytes"]),
+            vmem_used_bytes=module.total_vmem_bytes,
             vmem_capacity_bytes=vmem_cap,
             spill_storage_bytes=len(scratch),
             spill_bytes_written=spill_written,

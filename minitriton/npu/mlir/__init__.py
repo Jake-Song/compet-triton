@@ -1,4 +1,4 @@
-"""Process boundary between the IREE/Triton wheels and native upstream MLIR."""
+"""Process boundary between the IREE wheel and native upstream MLIR."""
 
 from __future__ import annotations
 

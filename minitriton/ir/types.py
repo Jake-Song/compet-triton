@@ -1,10 +1,4 @@
-"""Core IR types and GPU layout attributes mirroring Triton's MLIR type system.
-
-In Triton:
-- TTIR uses plain `tensor<1024xf32>` without layout encoding.
-- TTGIR attaches a `#ttg.blocked<...>` layout encoding to the very same `TensorType`,
-  turning `tensor<1024xf32>` into `tensor<1024xf32, #blocked>`.
-"""
+"""MiniTriton scalar, pointer and tensor types."""
 
 from __future__ import annotations
 
@@ -64,64 +58,16 @@ F64 = ScalarType("f64")
 @dataclass(frozen=True)
 class PointerType(IRType):
     elem_type: ScalarType
-    address_space: int = 1  # 1 = global memory in NVPTX/LLVM
+    address_space: int = 1
 
     def mlir_str(self) -> str:
         return f"!tt.ptr<{self.elem_type.mlir_str()}>"
 
 
 @dataclass(frozen=True)
-class BlockedLayout:
-    """Mirrors `#ttg.blocked<{sizePerThread, threadsPerWarp, warpsPerCTA, order}>`.
-
-    Defines how a block-level tensor is partitioned across threads in a CTA:
-      - `size_per_thread`: contiguous elements processed per thread per register vector
-      - `threads_per_warp`: number of threads per warp along each dim (32 for NVIDIA)
-      - `warps_per_cta`: number of warps in the CTA along each dim
-      - `order`: minor-to-major dimension ordering
-    """
-
-    size_per_thread: tuple[int, ...]
-    threads_per_warp: tuple[int, ...]
-    warps_per_cta: tuple[int, ...]
-    order: tuple[int, ...] = (0,)
-
-    @property
-    def num_threads_total(self) -> int:
-        tpw = 1
-        for x in self.threads_per_warp:
-            tpw *= x
-        wpc = 1
-        for x in self.warps_per_cta:
-            wpc *= x
-        return tpw * wpc
-
-    @property
-    def elements_per_cta_tile(self) -> int:
-        """Elements covered by one full CTA sweep of all threads * size_per_thread."""
-        total = 1
-        for s, t, w in zip(self.size_per_thread, self.threads_per_warp, self.warps_per_cta):
-            total *= s * t * w
-        return total
-
-    def mlir_attr_str(self) -> str:
-        spt = ", ".join(str(x) for x in self.size_per_thread)
-        tpw = ", ".join(str(x) for x in self.threads_per_warp)
-        wpc = ", ".join(str(x) for x in self.warps_per_cta)
-        ord_s = ", ".join(str(x) for x in self.order)
-        return (
-            f"#ttg.blocked<{{sizePerThread = [{spt}], "
-            f"threadsPerWarp = [{tpw}], "
-            f"warpsPerCTA = [{wpc}], "
-            f"order = [{ord_s}]}}>"
-        )
-
-
-@dataclass(frozen=True)
 class TensorType(IRType):
     shape: tuple[int, ...]
     elem_type: ScalarType | PointerType
-    layout: BlockedLayout | None = None
 
     @property
     def numel(self) -> int:
@@ -130,14 +76,6 @@ class TensorType(IRType):
             n *= d
         return n
 
-    def with_layout(self, layout: BlockedLayout | None) -> TensorType:
-        return TensorType(shape=self.shape, elem_type=self.elem_type, layout=layout)
-
-    def mlir_str(self, layout_aliases: dict[BlockedLayout, str] | None = None) -> str:
+    def mlir_str(self) -> str:
         dims = "x".join(str(d) for d in self.shape)
-        base = f"{dims}x{self.elem_type.mlir_str()}"
-        if self.layout is not None:
-            if layout_aliases and self.layout in layout_aliases:
-                return f"tensor<{base}, {layout_aliases[self.layout]}>"
-            return f"tensor<{base}, {self.layout.mlir_attr_str()}>"
-        return f"tensor<{base}>"
+        return f"tensor<{dims}x{self.elem_type.mlir_str()}>"

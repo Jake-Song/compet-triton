@@ -10,7 +10,7 @@ from examples.pallas_tpu_benchmark import check
 
 def compare_simulator():
     from examples.mlir_optimizations_demo import build_affine_relu_ttir
-    from examples.vector_add_gpu_vs_npu import add_kernel
+    from examples.vector_add import add_kernel
 
     rng = np.random.default_rng(0)
     n = 4096

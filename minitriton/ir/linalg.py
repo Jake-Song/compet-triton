@@ -1,4 +1,4 @@
-"""Static FP32 GEMM patterns shared by the TTIR importer and NPU conversion."""
+"""Static FP32 Linalg patterns for PyTorch to NPU conversion."""
 
 from iree.compiler import ir, passmanager
 
@@ -37,7 +37,7 @@ def gemm_module(shapes, activation: str) -> ir.Module:
           }} -> {c}""")
         value = "%sum"
     if activation != "none":
-        # Torch ReLU propagates NaNs. Triton's default maximum ignores NaNs.
+        # Torch ReLU propagates NaNs. maxnumf ignores NaNs.
         body = {
             "relu": "%p = arith.cmpf ugt, %x, %zero : f32\n%r = arith.select %p, %x, %zero : f32",
             "maxnum": "%r = arith.maxnumf %x, %zero : f32",

@@ -1,6 +1,5 @@
 """MiniTriton IR definitions."""
 
-from minitriton.ir.llir import LLFunction, LLInst, LLValue
 from minitriton.ir.ops import Block, Function, Module, Op, Value
 from minitriton.ir.types import (
     F16,
@@ -10,7 +9,6 @@ from minitriton.ir.types import (
     I32,
     I64,
     VOID,
-    BlockedLayout,
     IRType,
     PointerType,
     ScalarType,
@@ -19,7 +17,6 @@ from minitriton.ir.types import (
 
 __all__ = [
     "Block",
-    "BlockedLayout",
     "F16",
     "F32",
     "F64",
@@ -28,9 +25,6 @@ __all__ = [
     "I32",
     "I64",
     "IRType",
-    "LLFunction",
-    "LLInst",
-    "LLValue",
     "Module",
     "Op",
     "PointerType",
