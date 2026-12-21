@@ -1,0 +1,223 @@
+#include "Events.h"
+#include "Units.h"
+
+namespace npu {
+static Int routing(const py::dict &h) {
+  if (!h.contains("report")) return 0;
+  auto mode = strval(h["report"].cast<py::dict>(), "noc_routing");
+  return mode == "adaptive" ? 2 : mode == "yx" ? 1 : 0;
+}
+
+Machine::Machine(py::dict header, py::list instructions, py::dict cfg, py::dict mem, py::dict packed,
+                 Int length, bool trace)
+    : h(header), mem(mem), packed(packed), hw(hardware(cfg)),
+      clock(hw, fabricSpec(cfg, num(cfg, "num_cores", 1)), routing(h), num(cfg, "num_cores", 1),
+            num(cfg, "dma_channels", 1), num(cfg, "dma_queue_depth")),
+      timeline(trace), cores(num(cfg, "num_cores", 1)), length(length), block(num(h, "block")),
+      vpuLatency(num(cfg, "vpu_op_latency")), sharedCapacity(num(cfg, "shared_sram_bytes")) {
+  auto bytes = num(h, "vmem"), spill = num(h, "spill");
+  if (bytes < 0 || bytes > num(cfg, "vmem_size_bytes") || bytes % 4 || spill < 0 || spill % 4)
+    throw Overflow("VMEM overflow or invalid spill size");
+  for (auto &c : cores)
+    c.vmem.resize(bytes / 4);
+  scratch.resize(spill / 4);
+  for (auto i : instructions)
+    code.emplace_back(i);
+  clock.observe = [this](const Timing::Event &e) { timeline.record(e); };
+}
+
+void Machine::dispatch(Int limit) {
+  struct Loop {
+    Int head, remaining, reg;
+  };
+  std::vector<Loop> loops;
+  for (auto id : ids) {
+    auto &state = cores.at(id);
+    state.count++;
+    state.regs.clear();
+  }
+  for (pc = 0;;) {
+    if (++steps > limit) throw Hazard("Instruction budget exceeded (possible deadlock)");
+    auto &i = code.at(pc);
+    auto &d = i.d;
+    auto &op = i.op;
+    rank = num(d, "rank");
+    if (rank < 0 || rank >= Int(ids.size()))
+      throw std::invalid_argument("Invalid rank at PC " + std::to_string(pc));
+    cid = ids[rank];
+    slot = slots.at(rank);
+    auto &c = core();
+    auto &r = c.regs;
+    if (d.contains("bundle")) {
+      if (c.bundleId >= 0 && c.bundleId != num(d, "bundle"))
+        throw Hazard("Missing bundle barrier at PC " + std::to_string(pc));
+      c.bundleId = num(d, "bundle");
+    }
+    if (timeline.trace) {
+      accesses = py::list();
+      timeline.history.append(py::make_tuple(cid, pc, op, py::make_tuple(i.dst, i.a, i.b, i.c)));
+    }
+    Int next = pc + 1;
+    if (op == "HALT") break;
+    if (op == "LOOP") {
+      loops.push_back({next, i.imm, i.dst});
+      r[i.dst] = num(d, "start");
+    } else if (op == "ENDLOOP") {
+      if (loops.empty()) throw Hazard("Unmatched ENDLOOP");
+      auto &loop = loops.back();
+      if (--loop.remaining) {
+        r[loop.reg] += num(code.at(loop.head - 1).d, "step", 1);
+        next = loop.head;
+      } else {
+        loops.pop_back();
+      }
+    } else if (op == "BR") {
+      if (!i.flags || bool(r.at(i.a)) == (i.flags == 1)) next = i.imm;
+    } else if (op == "GET_PID") {
+      r[i.dst] = pid.at(i.imm);
+    } else if (op == "MOV") {
+      r[i.dst] = i.flags ? r.at(i.a) : d.contains("value") ? d["value"].cast<double>() : i.imm;
+    } else if (!d.contains("shape") && (op == "ADD" || op == "SUB" || op == "MUL" || op == "DIV" ||
+                                        op == "REM" || op == "SHL" || op == "CMP")) {
+      r[i.dst] = scalar(op == "CMP" ? strval(d, "predicate", "cmplt") : op, r.at(i.a), r.at(i.b));
+    } else if (op == "WAIT_OUTPUT" || op == "WAIT") {
+      bool input = op == "WAIT";
+      if (!input) {
+        c.chain = 0;
+        c.outputSlot = slot;
+      }
+      auto pending = (input ? c.inputs : c.outputs).extract(input ? i.token : slot);
+      if (pending.empty() && input) throw Hazard("Unmatched WAIT at PC " + std::to_string(pc));
+      if (!pending.empty()) {
+        mark(input ? "npu.wait" : "npu.wait_output");
+        clock.issue(cid, input ? Timing::InputWait : Timing::OutputWait, 0, 0, 0, false,
+                    pending.mapped().ready);
+        pending.mapped().commit();
+      }
+    } else if (op == "SYNC.BARRIER" || op == "FENCE") {
+      clock.barrier(ids, !num(d, "group"));
+      for (Int id : ids) {
+        auto &state = cores.at(id);
+        state.bundle.clear();
+        state.bundleId = -1;
+        if (op == "FENCE") {
+          for (auto queue : {&state.inputs, &state.outputs}) {
+            for (auto &[_, pending] : *queue)
+              pending.commit();
+            queue->clear();
+          }
+        }
+      }
+    } else if (op.find("DMA.") == 0) {
+      dma(i);
+    } else if (op.find("MXU.") == 0) {
+      mxu(i);
+    } else if (op == "REDUCE.ADD.F32" || op == "SEND" || op == "RECV") {
+      network(i);
+    } else if (op != "NOP") {
+      vector(i);
+    }
+    pc = next;
+  }
+  for (auto id : ids)
+    if (!cores[id].inputs.empty() || !cores[id].bundle.empty())
+      throw Hazard("HALT with unsynchronized DMA or bundle");
+}
+
+py::dict Machine::run(Shape grid, Int limit) {
+  if (h.contains("jobs")) {
+    for (auto item : h["jobs"].cast<py::list>()) {
+      job = item.cast<py::dict>();
+      ids = job["cores"].cast<Shape>();
+      slots = job["slots"].cast<Shape>();
+      tile = job["tile"].cast<Shape>();
+      if (slots.size() != ids.size() ||
+          std::any_of(slots.begin(), slots.end(), [](Int slot) { return slot < 0 || slot >= 16; }))
+        throw std::invalid_argument("Invalid output slot");
+      if (ids.empty() || std::set<Int>(ids.begin(), ids.end()).size() != ids.size() ||
+          *std::min_element(ids.begin(), ids.end()) < 0 ||
+          *std::max_element(ids.begin(), ids.end()) >= Int(cores.size()))
+        throw std::invalid_argument("Invalid core mapping");
+      pid = job.contains("pid") ? job["pid"].cast<Shape>() : Shape{tile.at(0), tile.at(1), 0};
+      if (job.contains("extent")) {
+        extent = job["extent"].cast<Shape>();
+        origin = job["origin"].cast<Shape>();
+        if (extent.size() != 2 || origin.size() != 2) throw std::invalid_argument("Expected a matrix tile");
+        elements(extent);
+      }
+      if (num(job, "wave") != wave) {
+        wave = num(job, "wave");
+        broadcasts.clear();
+      }
+      dispatch(limit);
+      ++idx;
+    }
+  } else {
+    for (Int x = 0; x < grid.at(0); ++x)
+      for (Int y = 0; y < grid.at(1); ++y)
+        for (Int z = 0; z < grid.at(2); ++z) {
+          ids = {idx % Int(cores.size())};
+          slots = {0};
+          tile = {x, y};
+          pid = {x, y, z};
+          dispatch(limit);
+          ++idx;
+        }
+  }
+  if (!messages.empty()) throw Hazard("Unmatched SEND");
+  for (auto &c : cores)
+    for (auto &[_, pending] : c.outputs)
+      pending.commit();
+  return counters(clock.complete());
+}
+
+py::dict Machine::counters(const MatrixMetrics &matrix) {
+  Shape counts;
+  for (auto &c : cores)
+    counts.push_back(c.count);
+  auto &s = stats;
+  return py::dict(
+      "history"_a = timeline.history, "events"_a = timeline.events, "resources"_a = timeline.resources(),
+      "core_cycles"_a = clock.clocks(), "counts"_a = counts, "queue"_a = clock.queueWait,
+      "wait"_a = clock.inputWait, "output_wait"_a = clock.outputWait, "hbm_wait"_a = clock.hbmWait,
+      "link_wait"_a = clock.linkWait, "link_bytes"_a = clock.nocBytes, "read"_a = (s.read + matrix.hbmRead),
+      "written"_a = s.written, "compute"_a = matrix.mxu, "bank"_a = (s.bank + matrix.bank),
+      "bank_write"_a = (s.writeBank + matrix.writeStalls), "vectors"_a = s.vectors, "vpu"_a = s.vpu,
+      "spill_read"_a = s.spillRead, "spill_written"_a = s.spillWritten, "spill_cycles"_a = s.spillCycles,
+      "reread"_a = s.reread, "shared_read"_a = s.shared, "peak_shared"_a = matrix.sharedBytes,
+      "stage"_a = matrix.staging, "multicast_saved"_a = matrix.multicastSaved, "reused"_a = matrix.reused,
+      "a_loads"_a = s.aLoads, "b_loads"_a = s.bLoads, "macs"_a = s.macs, "microtiles"_a = s.microtiles,
+      "epilogue"_a = matrix.epilogue, "store"_a = matrix.store, "reduce"_a = matrix.reduction,
+      "reduce_bytes"_a = s.reduceBytes);
+}
+} // namespace npu
+
+PYBIND11_MODULE(_native, m) {
+  using namespace npu;
+  EventClock::expose(m);
+  m.def("next_hop", [](Int cols, Int src, Int dst, bool yFirst) {
+    if (cols < 1 || src < 0 || dst < 0 || src > UINT32_MAX || dst > UINT32_MAX)
+      throw std::invalid_argument("Invalid mesh coordinates");
+    FabricSpec spec{};
+    spec.cols = cols;
+    return spec.nextHop(src, dst, yFirst);
+  });
+  m.def("matrix_banks", [](const py::dict &sram, const py::list &layouts, Int a, Int b, Int rows, Int cols,
+                           Int width, Int bk, Int bn, Int hit, bool packed) {
+    auto d = py::dict("layout"_a = layouts);
+    if (a < 0 || b < 0 || a % 4 || b % 4 || std::max({a, b, bk, bn}) > UINT32_MAX || std::min(bk, bn) < 1)
+      throw std::invalid_argument("Invalid matrix bank addresses");
+    auto cost = matrixBanks(bankLayout(sram), layout(d, 0, bk), layout(d, 1, bn), a / 4, b / 4, rows, cols,
+                            width, bk, bn, hit, packed);
+    return std::make_pair(cost.read, cost.write);
+  });
+  py::register_exception<Hazard>(m, "HazardError", PyExc_RuntimeError);
+  py::register_exception<Overflow>(m, "MemoryError", PyExc_MemoryError);
+  m.def("run", [](py::dict h, py::list code, py::dict cfg, py::dict mem, py::dict packed, Int length,
+                  bool trace, Shape grid, Int limit) {
+    if (num(cfg, "num_cores", 1) <= 0 || num(cfg, "dma_channels", 1) <= 0 ||
+        num(cfg, "dma_channels", 1) > 256)
+      throw std::invalid_argument("Invalid core or DMA channel count");
+    return Machine(h, code, cfg, mem, packed, length, trace).run(grid, limit);
+  });
+}

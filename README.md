@@ -1,6 +1,6 @@
 # MiniTriton
 
-MiniTriton은 PyTorch 모델과 자체 Python DSL 커널을 NPU용 MLIR로 변환하고 CPU 시뮬레이터에서 실행하는 학습용 컴파일러입니다.
+MiniTriton은 PyTorch 모델과 자체 Python DSL 커널을 NPU용 MLIR로 변환하고 C++ 시뮬레이터로 CPU에서 실행하는 학습용 컴파일러입니다.
 PyTorch가 모델 그래프를 담당하고 MiniTriton DSL은 개별 커널을 표현합니다. 두 경로는 행렬곱과 벡터의 네이티브 최적화 패스를 공유합니다.
 모든 MiniTriton 커널은 공통 ISA 바이너리로 변환됩니다. [독립 실행과 명령어 명세](docs/NPU_ISA.md)에서 컴파일러 없이 바이너리를 재실행하거나 수정하는 방법을 확인할 수 있습니다.
 
@@ -14,7 +14,7 @@ PyTorch가 모델 그래프를 담당하고 MiniTriton DSL은 개별 커널을 �
 
 ## 설치와 검증
 
-Python 3.11 또는 3.12와 [LLVM/MLIR 20 개발 도구](docs/NPU_MLIR.md#빌드와-확인)가 필요합니다.
+Python 3.11 또는 3.12, C++17 컴파일러, Make와 [LLVM/MLIR 20 개발 도구](docs/NPU_MLIR.md#빌드와-확인)가 필요합니다.
 저장소 루트에서 PyTorch 패키지 구성을 하나 선택하세요. 기본 설치는 CPU용 PyTorch를 사용합니다.
 
 ```bash
@@ -126,8 +126,9 @@ trial = kernel.autotune_results[0]
 print(trial.candidate.split_k, trial.candidate.num_stages, trial.stats.total_cycles)  # 4 3 956
 ```
 
-기본값은 한 코어와 경계 패딩입니다. `cost_model=True`는 정적으로 예상한 완료 시간을 비교하고,
-`autotune=True`는 모든 후보를 CPU 시뮬레이터에서 실행해 고릅니다.
+기본값은 한 코어와 경계 패딩입니다. 두 탐색 모드는 [C++ 시뮬레이터](mininpu/native/MatrixEngine.h)의 시간 계산을 공유합니다.
+`cost_model=True`는 입력 데이터 없이 후보별 완료 시간을 비교합니다.
+`autotune=True`는 모든 후보의 ISA 명령을 실행하고 FP32 출력을 NumPy와 비교합니다.
 [옵션과 비용 계산](docs/NPU_MLIR.md#l3) 및 [검증 결과](docs/NPU_IMPLEMENTATION_STATUS.md#l3-results)를 참고하세요.
 
 ### L4 메모리 계층과 버퍼 수명
@@ -211,4 +212,4 @@ TPU가 연결된 JAX 환경에서는 `python -m examples.pallas_tpu_benchmark`�
 | 자체 DSL과 TTIR | [compiler.py](minitriton/compiler.py), [ast_to_ttir.py](minitriton/frontend/ast_to_ttir.py), [passes](minitriton/passes) |
 | NPU 연산 정의와 공통 패스 | [NPUOps.td](minitriton/npu/mlir/NPUOps.td), [NPU.cpp](minitriton/npu/mlir/NPU.cpp) |
 | 벡터 코드 생성과 실행 | [compiler.py](minitriton/npu/compiler.py), [codegen.py](minitriton/npu/codegen.py), [machine.py](mininpu/machine.py) |
-| 행렬곱 실행 계획과 시뮬레이션 | [matmul_npu.py](minitriton/npu/matmul_npu.py), [units.py](mininpu/units.py) |
+| 행렬곱 실행 계획과 시뮬레이션 | [matmul_npu.py](minitriton/npu/matmul_npu.py), [MatrixEngine.h](mininpu/native/MatrixEngine.h), [Units.h](mininpu/native/Units.h) |

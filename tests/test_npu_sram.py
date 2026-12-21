@@ -75,3 +75,16 @@ def test_vector_stride_preserves_alignment_and_tail_mask():
         assert sum(e.bank_stall_cycles for e in stats.timeline) == stats.bank_read_stall_cycles
         results.append((kernel.total_vmem_bytes, stats.bank_read_stall_cycles, stats.vliw_cycles))
     assert results == [(3072, 64, 110), (3392, 0, 46), (3072, 64, 110)]
+
+
+def test_matrix_bank_probe_matches_isa_read_and_write_stalls():
+    sram = mt.NPUSRAMConfig()
+    hw = mt.NPUMatMulHWConfig(sram=sram, bank_conflict_penalty=3)
+    k = mt.compile_npu_matmul(32, 32, 32, hw=hw, block_k=32, swizzle=False,
+                              num_stages=1, bank_aware=False, cost_model=True)
+    read, write = sram.matrix(k.a_slot_offsets[0], k.b_slot_offsets[0], 32, 32, 32, 32, 32, None, None)
+    assert (read, write) == (31, 1)
+    x = np.ones((32, 32), "f")
+    stats = k.run(x, x, np.empty_like(x))
+    assert stats.bank_conflict_stall_cycles == k.estimated_cost.bank_conflict_stall_cycles == 3 * read
+    assert stats.bank_write_stall_cycles == k.estimated_cost.bank_write_stall_cycles == 3 * write

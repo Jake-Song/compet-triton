@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 
 @dataclass(frozen=True)
@@ -51,13 +51,8 @@ class NPUSRAMConfig:
 
     def matrix(self, a, b, rows, cols, width, bk, bn, swizzle_a, swizzle_b, hit="none", *, pack_b=False):
         """Sample one joint column read and one joint ingress row per K step."""
-        reads, writes = [], []
-        operands = [(a, rows, 0 if hit == "a" else width, bk, swizzle_a)]
-        if not pack_b:
-            operands.append((b, width, 0 if hit == "b" else cols, bn, swizzle_b))
-        for base, height, length, stride, layout in operands:
-            for r in range(min(height, self.lanes)):
-                col = layout.swizzle_col(r, 0) if layout else 0
-                reads.append(base + 4 * (r * stride + col))
-            writes.extend(base + 4 * i for i in range(min(length, self.lanes)))
-        return self.stalls(reads), self.stalls(writes, write=True)
+        from ._native import matrix_banks
+
+        layouts = [asdict(s) if s else None for s in (swizzle_a, swizzle_b)]
+        return matrix_banks(asdict(self), layouts, a, b, rows, cols, width, bk, bn,
+                            ("none", "a", "b").index(hit), pack_b)

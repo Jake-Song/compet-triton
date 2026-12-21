@@ -148,3 +148,19 @@ def test_vector_bundle_barriers_and_spill_timing(capacity, cycles):
         assert {e.resource for e in bundles[0, 2] if e.start_cycle == 56} == {"DMA_LD", "VPU", "DMA_ST"}
     assert kernel.launch(2, [x, out, len(x)]) == stats
     assert kernel.last_sim_stats.timeline == ()
+
+
+def test_low_level_fabric_api_uses_native_completion_tickets():
+    from mininpu.fabric import FabricEngine
+
+    hw = mt.NPUMatMulHWConfig(num_cores=2, fabric=mt.NPUFabricConfig(), dma_queue_depth=1)
+    engine = FabricEngine(hw, trace=True)
+    first = engine.load(1, "load", 2, nbytes=128, min_latency=12)
+    second = engine.load(1, "load", 2, nbytes=128)
+    engine.wait(1, first)
+    engine.wait(1, second)
+    engine.finish()
+    assert engine.core_cycles == (0, 19)
+    assert engine.input_wait == 7 and engine.queue_stalls == 12
+    assert engine.link_bytes == 256
+    assert [e.start_cycle for e in engine.timeline if e.resource == "HBM"] == [0, 12]

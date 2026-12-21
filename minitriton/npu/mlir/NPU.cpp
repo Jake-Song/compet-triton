@@ -234,17 +234,7 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
   }
   const auto &best = costs.front();
   if (problem.cores > 1 || best.promotion || best.retain) {
-    MatrixCost selected{bm, bn, bk, stages, bool(swizzle), best.bytes,
-                        best.split, best.groupM, best.groupN, best.promotion};
-    selected.padding = best.padding;
-    selected.retain = best.retain;
-    selected.outputs = best.outputs;
-    selected.mapping = best.mapping;
-    selected.routing = best.routing;
-    selected.weightPacking = best.weightPacking;
-    selected.multicast = best.multicast;
-    selected.prefetch = best.prefetch;
-    selected.panelAffinity = best.panelAffinity;
+    MatrixCost selected = best;
     scheduleGrid(problem, selected, best.balanced, &grid);
   }
   set(module, "npu.num_cores", problem.cores);
@@ -372,15 +362,11 @@ static LogicalResult pipelineMatrix(ModuleOp module) {
       set(load, "sync_id", t % stages);
       tickets.push_back(load.getTicket());
     };
-    for (int64_t t = begin; t < std::min(end, begin + prefetch); ++t)
-      issue(t);
-    for (int64_t t = begin; t < end; ++t) {
-      if (t + prefetch < end)
-        issue(t + prefetch);
+    pipelineK(begin, end, prefetch, issue, [&](int64_t t) {
       auto wait = b.create<WaitOp>(loc, aTy, bTy, tickets[t - begin]);
       set(wait, "sync_id", t % stages);
       acc = b.create<MXUOp>(loc, cTy, wait.getLhs(), wait.getRhs(), acc);
-    }
+    });
     partials.push_back(acc);
   }
   Value acc = partials.front();

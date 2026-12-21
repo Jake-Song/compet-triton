@@ -11,6 +11,7 @@ Linux에서 C++17 컴파일러, Make, LLVM/MLIR 20 개발 헤더와 공유 라�
 개발 패키지를 프로젝트 안에만 풀어서 사용할 수 있다.
 
 ```bash
+uv sync --locked --extra dev --extra frontends
 mkdir -p build/mlir-20
 (
   cd build/mlir-20
@@ -21,12 +22,12 @@ make -C minitriton/npu/mlir
 ```
 
 이미 개발 도구가 설치되어 있으면 `make -C minitriton/npu/mlir MLIR_PREFIX=/usr/lib/llvm-20`만 실행한다.
-빌드 결과는 `build/npu/npu-opt`에 생긴다. Python에서 다른 빌드를 사용하려면
+빌드 결과는 `build/npu/npu-opt`와 `mininpu/_native*.so`다. 시뮬레이터 확장은 pybind11을 사용한다.
+단독 빌드는 [MiniNPU 실행 명세](NPU_ISA.md#재현)를 참고한다. Python에서 다른 빌드를 사용하려면
 `MINITRITON_NPU_OPT`에 실행 파일의 절대 경로를 지정한다. Python 패키지 설치만으로는 네이티브
 실행 파일이 생성되지 않는다. C++ 또는 TableGen 소스 변경 후 Make를 다시 실행한다.
 
 ```bash
-uv sync --locked --extra dev --extra frontends
 .venv/bin/python -m examples.npu_frontends
 .venv/bin/python -m pytest tests/test_npu_dialect.py tests/test_minitriton_frontends.py
 ```
@@ -254,7 +255,7 @@ HBM 입력 전송량이 가장 작은 크기를 고른다. 동점이면 그룹 �
 각 그룹은 모든 코어의 이전 작업이 끝나면 패널을 한 번 읽어 온다. 전체 K축을 보관하므로
 고정 타일 하나에 필요한 패널조차 들어가지 않으면 컴파일이 실패한다.
 
-[시뮬레이터](../mininpu/memory.py)는 패널을 공유 메모리에 복사하고, 각 코어가
+[시뮬레이터](../mininpu/native/Memory.h)는 패널을 공유 메모리에 복사하고, 각 코어가
 `shared_bytes_per_cycle` 속도로 BK 길이만큼 VMEM 링에 옮긴다. 공유 SRAM 읽기의 추가 시작 지연은 0이다.
 MXU는 VMEM의 A와 B를 읽어 최대 `mxu_dim × mxu_dim`인 출력 조각으로 나누어 누산한다.
 비용은 기존 처리량 모델에 따라 K 타일마다 `ceil(실행 MAC 수 / mxu_dim²)`로 계산한다.
@@ -391,7 +392,7 @@ HBM 직접 전송이 있을 때만 해당 DMA의 시작 지연을 더한다. 실
 
 | 계층 | 하드웨어와 정책 | 생성되는 프로그램 |
 |---|---|---|
-| [L5](NPU_SIMULATOR_SPECS.md#banks) | `hw.sram=mt.NPUSRAMConfig(...)`, `bank_aware=True` | [뱅크별 요청](../minitriton/npu/mlir/BankLayout.h)을 비교해 A/B 사이 패딩 또는 벡터 슬롯 간격을 정한다. `bank_aware=False`는 패딩 탐색만 끈다. |
+| [L5](NPU_SIMULATOR_SPECS.md#banks) | `hw.sram=mt.NPUSRAMConfig(...)`, `bank_aware=True` | [뱅크별 요청](../mininpu/native/BankLayout.h)을 비교해 A/B 사이 패딩 또는 벡터 슬롯 간격을 정한다. `bank_aware=False`는 패딩 탐색만 끈다. |
 | [L6](NPU_SIMULATOR_SPECS.md#dma) | `hw.dma_channels`, `hw.dma_queue_depth`, `input_reuse="auto"` | 입력 채널과 미완료 요청 한도를 반영한다. 상주 입력은 K축 전체에 슬롯을 할당하고 코어별로 이미 보유한 타일의 전송을 생략한다. |
 | [L7](NPU_SIMULATOR_SPECS.md#outputs) | `output_stages=None` | 누산기 1~3개를 비교한다. `npu.output_stages`와 저장 연산의 `release_slots`가 일치해야 한다. 이전 출력이 완료된 슬롯에서 다음 타일을 시작한다. |
 | [L8](NPU_SIMULATOR_SPECS.md#fabric) | `hw.fabric=mt.NPUFabricConfig(...)`, `core_mapping="auto"` | `linear`, `compact`, `snake`의 링크 사용량과 예상 시간을 비교한다. 검증된 `npu.core_order`에 따라 물리 코어에 작업을 보낸다. |
@@ -401,8 +402,10 @@ HBM 직접 전송이 있을 때만 해당 DMA의 시작 지연을 더한다. 실
 
 ### 공유 HBM과 NoC의 정적 비용
 
-`hw.fabric`을 켜면 [네이티브 비용 모델](../minitriton/npu/mlir/FabricCost.h)이 각 후보의 코어 배치와 K 타일 순서를
-사용해 명령별 시작·완료 시각을 계산한다. 입력 데이터나 [ISA 시뮬레이터](../mininpu/fabric.py) 실행은 필요 없다.
+[MLIR 타일 선택](../minitriton/npu/mlir/MatmulCost.h)은 각 후보의 코어 배치와 K 타일 순서에 따라
+[C++ 시뮬레이터](../mininpu/native/MatrixEngine.h)에 DMA, MXU, VPU 명령을 발행한다.
+ISA를 실행할 때도 같은 [이벤트 엔진](../mininpu/native/Timing.h)이 자원별 시작·완료 시각을 계산한다.
+`hw.fabric`을 켜면 HBM 포트와 메시 링크의 대기까지 포함한다.
 탐욕적 코어 배정은 로컬 시간과 첫 전송 지연으로 작업을 배치하고, 완성된 배치의 순위는 아래 시간 계산을 거쳐 결정한다.
 
 1. 코어별 DMA 큐에 빈자리가 생기면 다음 명령을 발행한다. MXU는 해당 입력의 DMA 완료와 이전 누산을 모두 기다린다.
@@ -414,4 +417,4 @@ HBM 직접 전송이 있을 때만 해당 DMA의 시작 지연을 더한다. 실
 `estimated_cost.total_cycles`는 마지막 작업의 완료 시각이다. `hbm_service_cycles`는 HBM 점유 시간,
 `busiest_link_cycles`는 가장 바쁜 방향별 링크의 점유 시간이다. `hbm_wait_cycles`와 `link_wait_cycles`는
 요청별 대기 시간의 합이라 여러 코어가 동시에 기다리면 총 실행 시간보다 커질 수 있다.
-`fabric=None`이면 기존 로컬 비용 계산을 사용한다.
+`fabric=None`이면 코어 간 공유 자원이 없어 발행 시점에 완료 시각을 결정할 수 있다.

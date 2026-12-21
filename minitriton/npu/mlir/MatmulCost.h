@@ -1,13 +1,11 @@
 // Static costs and logical core assignment for the FP32 npu.pipeline program.
 #pragma once
-#include "BankLayout.h"
-#include "FabricCost.h"
+#include "MatrixEngine.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <numeric>
 #include <optional>
-#include <queue>
 #include <tuple>
 #include <vector>
 
@@ -26,25 +24,21 @@ struct MatrixProblem {
   FabricSpec fabric;
   int64_t weightPacking = 0; // -1: auto, 0: off, 1: pre-packed B
   int64_t multicast = 0;     // -1: auto, 0: off, 1: wave panel multicast
-  int64_t prefetch = -1;     // -2: auto, -1: default (stages - 1), >=0: explicit lookahead
+  int64_t prefetch = -1; // -2: auto, -1: default (stages - 1), >=0: explicit lookahead
+
+  Hardware hardware() const {
+    return {mxu, vpu, startup, bandwidth, bankPenalty, sharedBandwidth, linkStartup, linkBandwidth, layout};
+  }
 };
 
-struct MatrixCost {
+struct MatrixCost : MatrixMetrics {
   int64_t bm, bn, bk, stages;
   bool swizzle;
   int64_t bytes, split, groupM, groupN, promotion;
-  int64_t sharedBytes = 0, hbmRead = 0;
-  int64_t mxu = 0, bank = 0, wait = 0, epilogue = 0, store = 0;
-  int64_t reduction = 0, staging = 0, makespan = 0;
   bool balanced = false, panelAffinity = false;
-  int64_t padding = 0, writeStalls = 0;
-  int64_t retain = 0, reused = 0, queue = 0;
-  int64_t outputs = 1, outputWait = 0;
-  int64_t mapping = 0, hbmService = 0, nocBytes = 0, busiestLink = 0;
-  int64_t hbmWait = 0, linkWait = 0;
+  int64_t padding = 0, retain = 0, outputs = 1, mapping = 0;
   int64_t routing = 0, prefetch = 0;
   bool weightPacking = false, multicast = false;
-  int64_t multicastSaved = 0;
 
   auto rank() const {
     return std::make_tuple(makespan, bytes, split, stages, bm, bn, bk, swizzle, promotion, retain,
@@ -56,8 +50,6 @@ struct Assignment {
   int64_t row, col;
   std::vector<int64_t> cores;
 };
-
-inline int64_t ceilRatio(int64_t n, int64_t d) { return n ? 1 + (n - 1) / d : 0; }
 
 // Contiguous, nonempty K partitions. Earlier cores take the extra tiles.
 inline int64_t splitStart(int64_t count, int64_t split, int64_t part) {
@@ -73,17 +65,6 @@ inline int64_t availableSlots(int64_t capacity, int64_t acc, int64_t pair, int64
 inline bool validXorWidth(int64_t cols) {
   int64_t phase = std::min<int64_t>(16, cols);
   return (phase & (phase - 1)) == 0 && cols % phase == 0;
-}
-
-// One simultaneous column read, 32 FP32 banks and at most 16 rows.
-// Shrinking the active region leaves the physical ring stride unchanged.
-inline int64_t bankWays(int64_t rows, int64_t cols, bool swizzle) {
-  int hits[32] = {}, worst = 0;
-  for (int64_t r = 0; r < std::min<int64_t>(rows, 16); ++r) {
-    int64_t col = swizzle ? r % std::min<int64_t>(16, cols) : 0;
-    worst = std::max(worst, ++hits[(r * cols + col) % 32]);
-  }
-  return worst;
 }
 
 // Keep full-K A/B panels in shared SRAM until all their output tiles finish.
@@ -135,14 +116,11 @@ inline int64_t storage(const MatrixCost &c, int64_t words, int64_t bias) {
 
 inline BankCost accessCost(const MatrixProblem &p, const MatrixCost &c, int64_t t,
                            int64_t m, int64_t n, int64_t k, int64_t hit = 0) {
-  if (!p.layout.banks) {
-    int64_t aWays = bankWays(m, c.bk, c.swizzle);
-    int64_t bWays = c.weightPacking ? 1 : bankWays(k, c.bn, c.swizzle);
-    return {aWays + bWays - 2, 0};
-  }
   int64_t a = (t % ringSlots(p, c, 1)) * c.bm * c.bk;
   int64_t b = ringSlots(p, c, 1) * c.bm * c.bk + c.padding / 4 + (t % ringSlots(p, c, 2)) * c.bk * c.bn;
-  return matrixBanks(p.layout, c.swizzle, a, b, m, n, k, c.bk, c.bn, hit, c.weightPacking);
+  Swizzle sa{c.swizzle ? std::min<int64_t>(16, c.bk) : 1};
+  Swizzle sb{c.swizzle ? std::min<int64_t>(16, c.bn) : 1};
+  return matrixBanks(p.layout, sa, sb, a, b, m, n, k, c.bk, c.bn, hit, c.weightPacking);
 }
 
 // One bank period covers every possible phase of B relative to A.
@@ -172,122 +150,93 @@ inline void placeRings(const MatrixProblem &p, MatrixCost &c, int64_t bias) {
   c.padding = selected;
 }
 
+// Emit the same K-loop order for native MLIR operations and timing-only trials.
+template <typename Issue, typename Consume>
+inline void pipelineK(int64_t begin, int64_t end, int64_t prefetch, Issue issue, Consume consume) {
+  int64_t next = begin;
+  for (int64_t t = begin; t < end; ++t) {
+    while (next < end && next <= t + prefetch)
+      issue(next++);
+    consume(t);
+  }
+}
+
+// Instruction sequences are cached by active shape and panel residency.
+// The simulator owns the clocks, completion tickets and unit service times.
 struct PartitionWork {
-  int64_t cycles = 0, queue = 0, mxu = 0, bank = 0, writeStalls = 0, wait = 0;
-  int64_t hbmRead = 0, reused = 0, multicastSaved = 0;
-  std::vector<FabricStep> steps;
+  std::vector<MatrixStep> steps;
 
-  void account(MatrixCost &c, int64_t copies = 1) const {
-    c.mxu += copies * mxu;
-    c.bank += copies * bank;
-    c.writeStalls += copies * writeStalls;
-    c.wait += copies * wait;
-    c.queue += copies * queue;
-    c.hbmRead += copies * hbmRead;
-    c.reused += copies * reused;
-    c.multicastSaved += copies * multicastSaved;
+  void submit(MatrixEngine &engine, int64_t core, int64_t prefetch) const {
+    engine.beginPartition(core, steps.front());
+    std::vector<Timing::Id> loads;
+    loads.reserve(steps.size());
+    auto issue = [&](int64_t i) { loads.push_back(engine.loadPair(core, steps[i])); };
+    pipelineK(0, steps.size(), prefetch, issue, [&](int64_t i) {
+      engine.issue(core, Timing::InputWait, 0, 0, 0, false, loads[i]);
+      engine.compute(core, steps[i]);
+    });
   }
 };
 
-struct TileWork : OutputWork {
-  std::vector<PartitionWork> cold, warm;
-  int64_t compute = 0, epilogue = 0, reduce = 0;
-  int64_t duration() const { return compute + reduce + epilogue + store; }
-
-  void account(MatrixCost &c, int64_t copies = 1) const {
-    c.hbmRead += copies * bias;
-    c.epilogue += copies * epilogue;
-    c.store += copies * store;
-    c.reduction += copies * reduce;
-  }
-};
-
-// Resolve the ring of outstanding DMA tickets before consuming each K tile.
-// A port is reusable at the end of transfer, a queue entry at result arrival.
-// mcastMask: bit 0 = A received via multicast, bit 1 = B received via multicast.
 inline PartitionWork partitionWork(const MatrixProblem &p, const MatrixCost &c, int64_t m,
                                    int64_t n, int64_t begin, int64_t end, int64_t hit,
                                    int64_t mcastMask = 0) {
   PartitionWork w;
-  if (p.fabric.hbm)
-    w.steps.reserve(end - begin);
-  std::vector<int64_t> ready(std::min(c.stages, end - begin), 0), ports(p.channels, 0);
-  std::priority_queue<int64_t, std::vector<int64_t>, std::greater<int64_t>> pending;
-  int64_t lookahead = std::min(c.prefetch, c.stages - 1);
-  int64_t next = begin;
+  w.steps.reserve(end - begin);
   for (int64_t t = begin; t < end; ++t) {
-    while (next < std::min(end, t + lookahead + 1)) {
-      int64_t i = next++;
-      int64_t k = p.shrink ? std::min(c.bk, p.k - i * c.bk) : c.bk;
-      int64_t rows = hit == 1 ? 0 : m, cols = hit == 2 ? 0 : n;
-      int64_t shared = 4 * k * ((c.promotion & 1 ? rows : 0) + (c.promotion & 2 ? cols : 0));
-      int64_t rawDirect = 4 * (rows + cols) * k - shared;
-      int64_t mcast = 0;
-      if (mcastMask & 1 && !(c.promotion & 1))
-        mcast += 4 * rows * k;
-      if (mcastMask & 2 && !(c.promotion & 2))
-        mcast += 4 * cols * k;
-      int64_t direct = rawDirect - mcast;
-      w.hbmRead += direct;
-      w.multicastSaved += mcast;
-      w.reused += 4 * (m + n - rows - cols) * k;
-      int64_t write = p.layout.banks ? accessCost(p, c, i, m, n, k, hit).write * p.bankPenalty : 0;
-      w.writeStalls += write;
-      int64_t transfer = ceilRatio(direct, p.bandwidth) + ceilRatio(shared, p.sharedBandwidth) +
-                         ceilRatio(mcast, p.linkBandwidth) + write;
-      if (p.fabric.hbm)
-        w.steps.push_back({direct + shared + mcast, direct, transfer, 0});
-      if (p.depth) {
-        while (!pending.empty() && pending.top() <= w.cycles)
-          pending.pop();
-        if (pending.size() == p.depth) {
-          w.queue += pending.top() - w.cycles;
-          w.cycles = pending.top();
-          pending.pop();
-        }
-      }
-      auto &port = *std::min_element(ports.begin(), ports.end());
-      port = std::max(port, w.cycles) + transfer;
-      int64_t done = std::max(port, w.cycles + (direct ? p.startup : 0));
-      ready[(i - begin) % c.stages] = done;
-      if (p.depth)
-        pending.push(done);
-    }
     int64_t k = p.shrink ? std::min(c.bk, p.k - t * c.bk) : c.bk;
-    int64_t mxu = ceilRatio(m * n * k, p.mxu * p.mxu);
-    int64_t bank = accessCost(p, c, t, m, n, k).read * p.bankPenalty;
-    int64_t wait = std::max<int64_t>(0, ready[(t - begin) % c.stages] - w.cycles);
-    w.wait += wait;
-    w.mxu += mxu;
-    w.bank += bank;
-    w.cycles += wait + mxu + bank;
-    if (p.fabric.hbm)
-      w.steps[t - begin].compute = mxu + bank;
+    w.steps.push_back(p.hardware().step(m, n, k, accessCost(p, c, t, m, n, k, hit),
+                                        c.promotion, hit, mcastMask));
   }
   return w;
 }
 
-// A grid has at most four distinct output shapes, including the corner.
-inline TileWork tileWork(const MatrixProblem &p, const MatrixCost &c, int64_t m, int64_t n) {
+struct TileWork {
+  std::vector<PartitionWork> cold, warm;
+  int64_t count, biasBytes;
+  bool activation;
+  MatrixMetrics isolated;
+
+  Timing::Id output(MatrixEngine &engine, const std::vector<int64_t> &ids, bool overlap) const {
+    auto owner = ids.front();
+    if (ids.size() > 1) {
+      engine.barrier(ids, false);
+      for (size_t i = 1; i < ids.size(); ++i)
+        engine.reduce(owner, ids[i], count);
+      engine.barrier(ids, false);
+    }
+    Timing::Id chain = 0;
+    if (biasBytes) {
+      engine.bias(owner, biasBytes);
+      chain = engine.epilogue(owner, count, overlap);
+    }
+    if (activation)
+      chain = engine.epilogue(owner, count, overlap, chain);
+    return engine.store(owner, 4 * count, overlap, chain);
+  }
+};
+
+inline TileWork tileWork(const MatrixProblem &p, const MatrixCost &c, int64_t m, int64_t n, bool measure) {
   TileWork w;
   int64_t count = ceilRatio(p.k, c.bk), acc = m * n;
-  w.bias = 4 * (p.biasRank == 2 ? acc : (p.biasRank == 1 ? n : 0));
-  int64_t vpu = ceilRatio(acc, p.vpu);
-  w.vpu = vpu;
-  w.biasLoad = w.bias ? p.startup + ceilRatio(w.bias, p.bandwidth) : 0;
-  w.epilogue = w.bias ? w.biasLoad + vpu : 0;
-  if (p.activation)
-    w.epilogue += vpu;
-  w.store = p.startup + ceilRatio(4 * acc, p.bandwidth);
-  w.outputBytes = 4 * acc;
-  w.transfer = p.linkStartup + ceilRatio(w.outputBytes, p.linkBandwidth);
-  w.reduce = (c.split - 1) * (w.transfer + vpu);
+  w.count = acc;
+  w.biasBytes = 4 * (p.biasRank == 2 ? acc : (p.biasRank == 1 ? n : 0));
+  w.activation = p.activation;
   for (int64_t part = 0; part < c.split; ++part) {
     int64_t begin = splitStart(count, c.split, part), end = splitStart(count, c.split, part + 1);
     w.cold.push_back(partitionWork(p, c, m, n, begin, end, 0));
-    w.compute = std::max(w.compute, w.cold.back().cycles);
     if (c.retain)
       w.warm.push_back(partitionWork(p, c, m, n, begin, end, c.retain));
+  }
+  if (measure) {
+    MatrixEngine local(p.hardware(), {}, 0, c.split, p.channels, p.depth);
+    std::vector<int64_t> group;
+    for (int64_t i = 0; i < c.split; ++i) {
+      group.push_back(i);
+      w.cold[i].submit(local, i, c.prefetch);
+    }
+    w.output(local, group, false);
+    w.isolated = local.complete();
   }
   return w;
 }
@@ -304,30 +253,27 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
   for (int i = 0; i <= tailM; ++i)
     for (int j = 0; j <= tailN; ++j) {
       auto &w = work[i][j];
-      w = tileWork(p, c, i ? p.m % c.bm : c.bm, j ? p.n % c.bn : c.bn);
+      w = tileWork(p, c, i ? p.m % c.bm : c.bm, j ? p.n % c.bn : c.bn, simple || balance);
       int64_t copies = (i ? 1 : rows - tailM) * (j ? 1 : cols - tailN);
-      if (simple) {
-        w.account(c, copies);
-        w.cold.front().account(c, copies);
-        c.makespan += copies * w.duration();
-      }
+      if (simple)
+        c.repeat(w.isolated, copies);
     }
   if (simple)
     return;
 
   std::vector<int64_t> resident(c.retain ? p.cores * c.split : 0, -1);
   auto physical = p.fabric.order(p.cores, c.mapping);
-  int64_t home = p.fabric.home;
-  // Local clocks guide greedy assignment only. Score each resulting grid
-  // chronologically, except when regenerating an already scored dispatch plan.
-  std::optional<FabricCost> network;
-  if (p.fabric.hbm && !plan)
-    network.emplace(p.fabric, c.routing, p.cores, p.channels, p.depth, p.startup, c.outputs);
-  std::vector<int64_t> group(c.split);
-  bool needClocks = !p.fabric.hbm || balance;
-  std::vector<int64_t> clocks(p.cores, 0), ids(p.cores);
-  std::vector<int64_t> vpuFree(p.cores), storeFree(p.cores), visits(p.cores);
-  std::vector<int64_t> released(p.cores * c.outputs);
+  // Greedy placement uses local issue times. The final score always includes
+  // all configured resources, including shared HBM and directed links.
+  MatrixEngine engine(p.hardware(), plan ? FabricSpec{} : p.fabric, c.routing, p.cores, p.channels, p.depth);
+  std::optional<MatrixEngine> local;
+  if (balance && p.fabric.hbm && !plan)
+    local.emplace(p.hardware(), FabricSpec{}, 0, p.cores, p.channels, p.depth);
+  auto &placement = local ? *local : engine;
+  if (balance && p.fabric.hbm)
+    placement.estimateDistances(p.fabric);
+  std::vector<int64_t> group(c.split), ids(p.cores), visits(p.cores);
+  std::vector<Timing::Id> released(p.cores * c.outputs), localReleased(local ? released.size() : 0);
   std::iota(ids.begin(), ids.end(), 0);
   int64_t next = 0;
   int64_t waveCount = 0;
@@ -340,13 +286,9 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
         int64_t m = std::min(p.m, endM * c.bm) - r * c.bm;
         int64_t n = std::min(p.n, endN * c.bn) - s * c.bn;
         int64_t size = 4 * p.k * ((c.promotion & 1 ? m : 0) + (c.promotion & 2 ? n : 0));
-        c.sharedBytes = std::max(c.sharedBytes, size);
-        c.hbmRead += size;
-        int64_t load = p.startup + ceilRatio(size, p.bandwidth);
-        c.staging += load;
-        if (network)
-          network->stage(size, load);
-        std::fill(clocks.begin(), clocks.end(), c.makespan + load + p.fabric.service(size));
+        engine.stagePanel(size);
+        if (local)
+          local->stagePanel(size);
       }
       struct Job { int64_t row, col; const TileWork *work; };
       std::vector<Job> jobs;
@@ -359,7 +301,7 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
         });
       if (balance)
         std::stable_sort(jobs.begin(), jobs.end(), [](const Job &a, const Job &b) {
-          return a.work->duration() > b.work->duration();
+          return a.work->isolated.makespan > b.work->isolated.makespan;
         });
       for (const auto &job : jobs) {
         if (c.panelAffinity) {
@@ -369,11 +311,19 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
           ids[0] = panel % p.cores;
         } else if (balance)
           std::partial_sort(ids.begin(), ids.begin() + c.split, ids.end(), [&](auto a, auto b) {
-            return std::tie(clocks[a], a) < std::tie(clocks[b], b);
+            return std::make_pair(placement.cursor(physical[a]), a) <
+                   std::make_pair(placement.cursor(physical[b]), b);
           });
         else
           for (int64_t i = 0; i < c.split; ++i)
             ids[i] = next++ % p.cores;
+        for (int64_t i = 0; i < c.split; ++i)
+          group[i] = physical[ids[i]];
+        if (plan) {
+          plan->push_back({job.row, job.col, group});
+          if (!balance)
+            continue;
+        }
         const auto &w = *job.work;
         int64_t mcastMask = 0;
         if (c.multicast && p.cores > 1 && c.split == 1) {
@@ -391,8 +341,6 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
             waveCols.push_back(job.col);
           ++waveCount;
         }
-        int64_t ready = 0;
-        w.account(c);
         for (int64_t i = 0; i < c.split; ++i) {
           bool hit = false;
           if (c.retain) {
@@ -412,67 +360,32 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
             partPtr = &(hit ? w.warm[i] : w.cold[i]);
           }
           const auto &part = *partPtr;
-          part.account(c);
           int64_t id = ids[i], slot = visits[id]++ % c.outputs;
-          group[i] = physical[id];
-          if (network)
-            network->partition(group[i], slot, part.steps, c.prefetch);
-          if (!needClocks)
-            continue;
-          int64_t start = std::max(clocks[id], released[id * c.outputs + slot]);
-          c.outputWait += start - clocks[id];
-          int64_t extra = 0;
-          if (p.fabric.hbm) {
-            const auto &first = part.steps.front();
-            int64_t slack = first.direct ? std::max<int64_t>(0, p.startup - first.transfer) : 0;
-            extra = std::max<int64_t>(0, p.fabric.service(first.direct) +
-                                         p.fabric.transit(home, group[i], first.bytes) - slack);
-          }
-          ready = std::max(ready, start + part.cycles + extra);
+          auto submit = [&](MatrixEngine &clock, auto &slots) {
+            auto &release = slots[id * c.outputs + slot];
+            if (release) {
+              clock.issue(group[i], Timing::OutputWait, 0, 0, 0, false, release);
+              release = 0;
+            }
+            part.submit(clock, group[i], c.prefetch);
+          };
+          submit(engine, released);
+          if (local)
+            submit(*local, localReleased);
         }
-        int64_t owner = ids[0];
-        int64_t slot = (visits[owner] - 1) % c.outputs;
-        if (network)
-          network->output(group, slot, w, p.activation);
-        if (plan)
-          plan->push_back({job.row, job.col, group});
-        if (!needClocks)
-          continue;
-        if (c.split > 1) {
-          for (int64_t i = 1; i < c.split; ++i) {
-            ready += p.fabric.transit(physical[ids[i]], physical[owner], w.outputBytes);
-            ready = std::max(ready + w.transfer, vpuFree[owner]) + w.vpu;
-          }
-          vpuFree[owner] = ready;
-        }
-        for (int64_t i = 0; i < c.split; ++i)
-          clocks[ids[i]] = ready;
-        // The input port fetches bias before the next K loop. The VPU and
-        // output channel retire independently until the same C slot is needed.
-        clocks[owner] += w.biasLoad + p.fabric.service(w.bias) + p.fabric.transit(home, physical[owner], w.bias);
-        ready = clocks[owner];
-        if (w.epilogue > w.biasLoad)
-          ready = vpuFree[owner] = std::max(ready, vpuFree[owner]) + w.epilogue - w.biasLoad;
-        storeFree[owner] = std::max(ready, storeFree[owner]) + w.store;
-        int64_t done = storeFree[owner] + p.fabric.transit(physical[owner], home, w.outputBytes) +
-                       p.fabric.service(w.outputBytes);
-        released[owner * c.outputs + slot] = done;
-        if (c.outputs == 1)
-          clocks[owner] = done;
-        c.makespan = std::max(c.makespan, done);
+        auto owner = ids.front();
+        auto output = [&](MatrixEngine &clock, auto &slots) {
+          auto done = w.output(clock, group, c.outputs > 1);
+          if (c.outputs > 1)
+            slots[owner * c.outputs + (visits[owner] - 1) % c.outputs] = done;
+        };
+        output(engine, released);
+        if (local)
+          output(*local, localReleased);
       }
     }
-  if (network) {
-    c.makespan = network->finish();
-    c.wait = network->inputWait;
-    c.queue = network->queueWait;
-    c.outputWait = network->outputWait;
-    c.hbmService = network->hbmService;
-    c.hbmWait = network->hbmWait;
-    c.nocBytes = network->nocBytes;
-    c.linkWait = network->linkWait;
-    c.busiestLink = network->busiestLink;
-  }
+  if (!plan)
+    static_cast<MatrixMetrics &>(c) = engine.complete();
 }
 
 inline void scoreTile(const MatrixProblem &p, int64_t bm, int64_t bn, int64_t bk,
@@ -506,7 +419,7 @@ inline void scoreTile(const MatrixProblem &p, int64_t bm, int64_t bn, int64_t bk
         continue;
       int64_t maxOutputs = p.outputs ? p.outputs : std::min<int64_t>(3, outputs);
       for (int64_t slots = p.outputs ? p.outputs : 1; slots <= maxOutputs; ++slots) {
-        MatrixCost base{bm, bn, bk, stages, swizzle, bytes, 1, 0, 0, mode};
+        MatrixCost base{{}, bm, bn, bk, stages, swizzle, bytes, 1, 0, 0, mode};
         base.retain = retain;
         base.outputs = slots;
         int64_t words = inputWords(p, base);

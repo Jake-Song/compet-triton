@@ -41,11 +41,13 @@ torch = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "pybind11>=2.12"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["minitriton", "mininpu"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

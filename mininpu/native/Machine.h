@@ -1,0 +1,299 @@
+// MiniNPU v1 interpreter. Python supplies decoded ISA words and contiguous
+// FP32 bindings. Timings are derived from issued instructions, never reports.
+#pragma once
+#include "MatrixEngine.h"
+#include <cmath>
+#include <pybind11/numpy.h>
+#include <pybind11/stl.h>
+#include <set>
+#include <string>
+
+namespace npu {
+namespace py = pybind11;
+using namespace pybind11::literals;
+using Int = int64_t;
+using Shape = std::vector<Int>;
+using Array = py::array_t<float, py::array::c_style>;
+using std::string;
+
+struct Hazard : std::runtime_error {
+  using runtime_error::runtime_error;
+};
+struct Overflow : std::runtime_error {
+  using runtime_error::runtime_error;
+};
+
+inline Int num(const py::dict &d, const char *key, Int fallback = 0) {
+  auto value = d.contains(key) ? d[key].cast<Int>() : fallback;
+  if (value < INT32_MIN || value > UINT32_MAX)
+    throw std::invalid_argument(string("Out-of-range descriptor field ") + key);
+  return value;
+}
+inline string strval(const py::dict &d, const char *key, string fallback = {}) {
+  return d.contains(key) ? d[key].cast<string>() : fallback;
+}
+inline Int elements(const Shape &shape) {
+  Int size = 1;
+  for (Int n : shape) {
+    if (n <= 0 || n > INT32_MAX / size) throw std::invalid_argument("Invalid tensor shape");
+    size *= n;
+  }
+  return size;
+}
+struct Instruction {
+  string op;
+  Int dst, a, b, c, token, imm, flags;
+  py::dict d;
+  explicit Instruction(py::handle i)
+      : op(i.attr("op").cast<string>()), dst(i.attr("dst").cast<Int>()), a(i.attr("a").cast<Int>()),
+        b(i.attr("b").cast<Int>()), c(i.attr("c").cast<Int>()), token(i.attr("token").cast<Int>()),
+        imm(i.attr("imm").cast<Int>()), flags(i.attr("flags").cast<Int>()),
+        d(i.attr("desc").cast<py::dict>()) {}
+};
+
+struct Span {
+  Int lo, hi;
+  bool overlaps(Span b) const { return lo < b.hi && b.lo < hi; }
+};
+struct Access {
+  Span span;
+  bool writer;
+  Int pc;
+  string unit;
+};
+struct Pending {
+  Timing::Id ready;
+  std::vector<Span> spans;
+  std::function<void()> commit;
+};
+struct Core {
+  std::vector<float> vmem;
+  std::map<Int, double> regs;
+  std::map<Int, Pending> inputs, outputs;
+  std::map<Int, Int> resident;
+  std::vector<Access> bundle;
+  Int bundleId = -1, chain = 0, count = 0, outputSlot = -1;
+};
+
+struct Counters {
+  Int read = 0, written = 0, bank = 0, writeBank = 0, vectors = 0, vpu = 0;
+  Int spillRead = 0, spillWritten = 0, spillCycles = 0, reread = 0;
+  Int shared = 0, aLoads = 0, bLoads = 0;
+  Int macs = 0, microtiles = 0, reduceBytes = 0;
+};
+
+// Trace metadata is indexed by issue order. Resource arbitration can complete
+// much later, after the issuing core has moved on to a different PC or tile.
+class Timeline {
+  using Key = std::pair<Int, string>;
+  std::map<Key, std::pair<Int, Int>> usage;
+  std::vector<py::dict> metadata;
+
+public:
+  bool trace;
+  py::list events, history;
+  explicit Timeline(bool trace) : trace(trace) {}
+
+  void mark(Timing &clock, py::dict meta) {
+    clock.tag = metadata.size();
+    metadata.push_back(std::move(meta));
+  }
+
+  void record(const Timing::Event &e) {
+    using T = Timing;
+    string unit, opcode;
+    Int id = e.core;
+    switch (e.unit) {
+    case T::Load:
+      unit = e.channel ? "DMA_LD." + std::to_string(e.channel) : "DMA_LD";
+      break;
+    case T::Store:
+      unit = "DMA_ST";
+      break;
+    case T::Peer:
+      unit = "INTERCONNECT";
+      break;
+    case T::Shared:
+      unit = "SHARED_DMA";
+      id = -1;
+      break;
+    case T::MXU:
+      unit = "MXU";
+      break;
+    case T::VPU:
+      unit = "VPU";
+      break;
+    case T::InputWait:
+      unit = "CTRL";
+      opcode = "npu.wait";
+      break;
+    case T::OutputWait:
+      unit = "CTRL";
+      opcode = "npu.wait_output";
+      break;
+    case T::QueueWait:
+      unit = "CTRL";
+      opcode = "npu.dma_queue_wait";
+      break;
+    case T::HBMRead:
+    case T::HBMWrite:
+      opcode = e.unit == T::HBMWrite ? "npu.hbm_write" : "npu.hbm_read";
+      unit = "HBM";
+      id = -1;
+      break;
+    case T::LinkHop:
+      unit = "LINK." + std::to_string(e.src) + "->" + std::to_string(e.dst);
+      opcode = "npu.noc";
+      id = -1;
+      break;
+    default:
+      throw std::logic_error("Unexpected resource");
+    }
+    auto &entry = usage[{id, unit}];
+    entry.first += e.end - e.start;
+    entry.second = e.end;
+    if (!trace) return;
+    auto meta = py::dict(metadata.at(e.tag).attr("copy")());
+    string name = meta.attr("pop")("opcode").cast<string>();
+    if (e.unit == T::VPU && name == "npu.reduce") meta.attr("pop")("peer", py::none());
+    if (e.unit == T::HBMRead || e.unit == T::HBMWrite || e.unit == T::LinkHop || e.unit == T::QueueWait) {
+      meta["peer"] = e.core;
+      for (auto field : {"bank_stall_cycles", "shared_bytes", "reused_bytes"})
+        meta.attr("pop")(field, py::none());
+    }
+    meta["nbytes"] = e.bytes;
+    events.append(
+        py::make_tuple(id, unit, opcode.empty() ? name : opcode, e.issue, e.start, e.end, e.ready, meta));
+  }
+
+  py::list resources() const {
+    py::list out;
+    for (auto &[key, v] : usage)
+      out.append(py::make_tuple(key.first, key.second, v.first, v.second));
+    return out;
+  }
+};
+
+inline FabricSpec fabricSpec(const py::dict &cfg, Int count) {
+  if (!cfg.contains("fabric") || cfg["fabric"].is_none()) return {};
+  auto d = cfg["fabric"].cast<py::dict>();
+  FabricSpec f{num(d, "mesh_cols"),           num(d, "memory_node"),
+               num(d, "hbm_bytes_per_cycle"), num(d, "link_bytes_per_cycle"),
+               num(d, "hop_cycles"),          0};
+  if (!f.valid(count) || !f.hbm) throw std::invalid_argument("Invalid fabric configuration");
+  return f;
+}
+
+inline BankLayout bankLayout(const py::dict &d) {
+  BankLayout layout{num(d, "banks"), num(d, "read_ports"), num(d, "write_ports"), num(d, "lanes")};
+  if (!layout.valid() || !layout.banks) throw std::invalid_argument("Invalid SRAM layout");
+  return layout;
+}
+
+inline Hardware hardware(const py::dict &cfg) {
+  Hardware hw{num(cfg, "mxu_dim", 16),
+              num(cfg, "vpu_width"),
+              num(cfg, "dma_startup_cycles"),
+              num(cfg, "dma_bytes_per_cycle"),
+              num(cfg, "bank_conflict_penalty", 1),
+              num(cfg, "shared_bytes_per_cycle", 256),
+              num(cfg, "interconnect_startup_cycles", 20),
+              num(cfg, "interconnect_bytes_per_cycle", 128),
+              {}};
+  if (cfg.contains("sram") && !cfg["sram"].is_none()) {
+    hw.layout = bankLayout(cfg["sram"].cast<py::dict>());
+  }
+  if (!hw.layout.valid() ||
+      std::min({hw.mxu, hw.vpu, hw.bandwidth, hw.sharedBandwidth, hw.linkBandwidth}) < 1 ||
+      std::max({hw.mxu, hw.vpu, hw.startup, hw.linkStartup, hw.bankPenalty}) > INT32_MAX ||
+      std::min({hw.startup, hw.linkStartup, hw.bankPenalty}) < 0)
+    throw std::invalid_argument("Invalid hardware configuration");
+  return hw;
+}
+
+class Machine {
+  py::dict h, mem, packed;
+  Hardware hw;
+  MatrixEngine clock;
+  Timeline timeline;
+  Counters stats;
+  std::vector<Instruction> code;
+  std::vector<Core> cores;
+  std::vector<float> scratch;
+  std::map<std::tuple<Int, Int, Int>, std::vector<float>> messages;
+  std::map<string, std::pair<Int, Array>> panels;
+  std::map<std::tuple<string, Int, Int>, std::vector<float>> broadcasts;
+  Int pc = 0, idx = 0, cid = 0, slot = 0, rank = 0, wave = -1, steps = 0;
+  Int length, block, vpuLatency, sharedCapacity;
+  Shape ids, slots, tile, extent, origin, pid;
+  py::dict job;
+  py::list accesses;
+  Core &core() { return cores.at(cid); }
+
+  // All VMEM spans include physical row padding. Pending inputs prohibit any
+  // access. Pending output stores prohibit overwriting their accumulator.
+  float *view(Int owner, Int addr, Int count, bool write = false) {
+    auto &c = cores.at(owner);
+    if (addr < 0 || addr % 4 || count < 1 || count > Int(c.vmem.size()) - addr / 4)
+      throw Overflow("VMEM out of bounds at PC " + std::to_string(pc));
+    Span range{addr, addr + count * 4};
+    if (timeline.trace) accesses.append(py::make_tuple(write ? "W" : "R", addr, range.hi));
+    for (auto &[_, input] : c.inputs)
+      for (auto span : input.spans)
+        if (range.overlaps(span)) throw Hazard("Missing WAIT at PC " + std::to_string(pc));
+    for (auto &[_, output] : c.outputs)
+      if (write && range.overlaps(output.spans.front()))
+        throw Hazard("Output slot still in flight at PC " + std::to_string(pc));
+    if (c.bundleId >= 0) {
+      auto &op = code.at(pc).op;
+      auto unit = op.find("DMA.") == 0 ? op : op.substr(0, op.find('.'));
+      for (auto &a : c.bundle)
+        if (a.pc != pc && a.unit != unit && (a.writer || write) && range.overlaps(a.span))
+          throw Hazard("Conflicting VLIW access at PC " + std::to_string(pc));
+      c.bundle.push_back({range, write, pc, unit});
+    }
+    return c.vmem.data() + addr / 4;
+  }
+
+  float *acc(Int addr, const py::dict &d, Int part, bool write = false) {
+    auto pitch = num(d, "pitch");
+    if (pitch < extent.at(1)) throw Overflow("Invalid VMEM pitch");
+    return view(ids.at(part), addr + slots.at(part) * num(d, "stride"), elements({extent.at(0), pitch}),
+                write);
+  }
+
+  void mark(const string &op, Int bank = 0, Int shared = 0, Int reuse = 0, Int peer = -1) {
+    if (!timeline.trace) return;
+    auto &i = code.at(pc);
+    py::dict meta("opcode"_a = op, "pc"_a = pc, "instruction"_a = i.op,
+                  "operands"_a = py::make_tuple(i.dst, i.a, i.b, i.c), "accesses"_a = py::tuple(accesses),
+                  "bank_stall_cycles"_a = bank, "shared_bytes"_a = shared, "reused_bytes"_a = reuse);
+    if (i.d.contains("bundle")) {
+      meta["block"] = idx;
+      meta["bundle"] = i.d["bundle"];
+    } else {
+      meta["tile"] = py::cast(std::make_pair(tile.at(0), tile.at(1)));
+      for (auto key : {"k_tile", "slot"})
+        if (i.d.contains(key)) meta[key] = i.d[key];
+      if (core().outputSlot >= 0 && op != "npu.stage") meta["output_slot"] = core().outputSlot;
+    }
+    if (peer >= 0) meta["peer"] = peer;
+    timeline.mark(clock, meta);
+  }
+
+  void linear(const Instruction &i);
+  void stage(const Instruction &i);
+  void pair(const Instruction &i);
+  void dma(const Instruction &i);
+  void mxu(const Instruction &i);
+  void network(const Instruction &i);
+  void vector(const Instruction &i);
+  void dispatch(Int limit);
+  py::dict counters(const MatrixMetrics &matrix);
+
+public:
+  Machine(py::dict header, py::list instructions, py::dict cfg, py::dict mem, py::dict packed, Int length,
+          bool trace);
+  py::dict run(Shape grid, Int limit);
+};
+} // namespace npu

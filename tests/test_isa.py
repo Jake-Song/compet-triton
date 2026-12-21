@@ -311,3 +311,23 @@ def test_simultaneous_loop_yield():
     rotate[1](x, -x, a, b)
     np.testing.assert_equal(a, -x)
     np.testing.assert_equal(b, x)
+
+
+def test_replay_retimes_the_same_binary_with_hardware_override():
+    # Neither the original MLIR scores nor the original HW settings may
+    # override the commands actually issued by the C++ interpreter.
+    opts = dict(block_m=32, block_n=32, block_k=16, num_stages=2, swizzle=True,
+                cost_model=True, split_k=1)
+    k = mt.compile_npu_matmul(32, 32, 64, **opts)
+    slow = replace(k.hw, dma_bytes_per_cycle=8, dma_queue_depth=1)
+    expected = mt.compile_npu_matmul(32, 32, 64, hw=slow, **opts).estimated_cost
+    a = np.ones((32, 64), "f")
+    sim = NPUSimulator(slow).load_binary(k.binary).bind_inputs(A=a, B=a.T)
+    actual = sim.run(trace=True)
+    assert actual.total_cycles == expected.total_cycles > k.estimated_cost.total_cycles
+    assert actual.dma_queue_stall_cycles == expected.dma_queue_stall_cycles > 0
+    np.testing.assert_array_equal(sim.read_output(), 64)
+    altered = change(k.binary, "MXU.MMA", op="NOP")
+    replay = sim.load_binary(altered).bind_inputs(A=a, B=a.T).run()
+    assert replay.mxu_compute_cycles == actual.mxu_compute_cycles - 64
+    np.testing.assert_array_equal(sim.read_output(), 48)

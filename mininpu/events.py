@@ -1,14 +1,8 @@
-"""Event timing for statically ordered NPU programs.
-
-Instructions arrive in program order on each logical core. With fixed service
-times we can resolve completion tickets at issue time, without stepping through
-idle cycles. The ISA machine supplies instruction dependencies.
-"""
+"""Python event records and low-level bindings to the MiniNPU C++ clock."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from heapq import heappop, heappush
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,79 +45,52 @@ class NPUResourceStats:
     available_cycle: int
 
 
+def decode_resources(records):
+    return tuple(NPUResourceStats(None if c < 0 else c, *fields) for c, *fields in records)
+
+
+def decode_events(records):
+    events = (NPUEvent(None if c < 0 else c, *fields, **meta) for c, *fields, meta in records)
+    return tuple(sorted(events, key=lambda event: event.start_cycle))
+
+
 class ResourceTimeline:
-    """Common occupancy counters and optional event capture for both timing modes."""
-
-    def __init__(self, trace):
-        if type(trace) is not bool:
-            raise ValueError("trace must be boolean")
-        self.pc, self.operands, self.instruction, self.accesses = None, (), None, []
-        self._free: dict[tuple[int | None, str], int] = {}
-        self._busy: dict[tuple[int | None, str], int] = {}
-        self._events: list[NPUEvent] | None = [] if trace else None
+    """Expose native resource counters and the optional instruction trace."""
 
     @property
-    def resource_stats(self) -> tuple[NPUResourceStats, ...]:
-        return tuple(
-            NPUResourceStats(core, unit, busy, self._free[core, unit])
-            for (core, unit), busy in self._busy.items()
-        )
+    def resource_stats(self):
+        return decode_resources(self._clock.resources)
 
     @property
-    def timeline(self) -> tuple[NPUEvent, ...]:
-        if self._events is None:
-            return ()
-        return tuple(sorted(self._events, key=lambda event: event.start_cycle))
+    def timeline(self):
+        return decode_events(self._clock.events)
 
 
 class EventEngine(ResourceTimeline):
-    """One FIFO per (core, resource), with explicit waits and group barriers."""
+    """Submit commands directly to the same clock used by compiled kernels."""
 
-    def __init__(
-        self, num_cores: int = 1, *, trace: bool = False, dma_channels: int = 1, dma_queue_depth: int = 0
-    ):
+    def __init__(self, num_cores=1, *, trace=False, dma_channels=1, dma_queue_depth=0,
+                 fabric=None, routing="xy"):
         if type(num_cores) is not int or num_cores < 1:
             raise ValueError("num_cores must be a positive integer")
-        super().__init__(trace)
+        if type(trace) is not bool:
+            raise ValueError("trace must be boolean")
         validate_dma(dma_channels, dma_queue_depth)
-        self._channels = tuple("DMA_LD" if i == 0 else f"DMA_LD.{i}" for i in range(dma_channels))
-        self._depth = dma_queue_depth
-        self._pending = [[] for _ in range(num_cores)]
-        self.queue_stalls = 0
-        self._output_slot: list[int | None] = [None] * num_cores
-        self._cursor = [0] * num_cores  # Earliest issue time on each core.
-        self._done = [0] * num_cores  # Includes outstanding asynchronous work.
+        from ._native import EventClock
 
-    def _check_core(self, core: int) -> None:
-        if type(core) is not int or not 0 <= core < len(self._cursor):
+        self.pc, self.operands, self.instruction, self.accesses = None, (), None, []
+        self._slots = [None] * num_cores
+        self._trace = trace
+        self._clock = EventClock(num_cores, dma_channels, dma_queue_depth,
+                                 {"fabric": fabric} if fabric else {},
+                                 ("xy", "yx", "adaptive").index(routing), trace)
+
+    def _check_core(self, core):
+        if type(core) is not int or not 0 <= core < len(self._slots):
             raise ValueError("Invalid core index")
 
-    def issue(
-        self,
-        core: int | None,
-        resource: str,
-        opcode: str,
-        cycles: int,
-        *,
-        asynchronous: bool = False,
-        min_latency: int = 0,
-        after: int = 0,
-        tile: tuple[int, int] | None = None,
-        k_tile: int | None = None,
-        slot: int | None = None,
-        block: int | None = None,
-        bundle: int | None = None,
-        nbytes: int = 0,
-        shared_bytes: int = 0,
-        bank_stall_cycles: int = 0,
-        reused_bytes: int = 0,
-        peer: int | None = None,
-    ) -> int:
-        """Reserve a unit and return the cycle when the result becomes usable.
-
-        A collective (core=None) fences all cores before and after its transfer.
-        Asynchronous instructions leave the issuing core free to issue again.
-        """
+    def issue(self, core, resource, opcode, cycles, *, asynchronous=False, min_latency=0,
+              after=0, peer=None, **meta):
         if type(cycles) is not int or type(min_latency) is not int or cycles < 0 or min_latency < 0:
             raise ValueError("Event duration and latency must be nonnegative integers")
         if type(after) is not int or after < 0:
@@ -131,122 +98,43 @@ class EventEngine(ResourceTimeline):
         if core is None:
             if asynchronous:
                 raise ValueError("Collective transfers must be synchronous")
-            issue = max(max(self._done), after)
         else:
             self._check_core(core)
-            issue = max(self._cursor[core], after)
+            meta["output_slot"] = self._slots[core]
+        if peer is not None:
+            self._check_core(peer)
+            meta["peer"] = peer
+        if self._trace:
+            meta.update(opcode=opcode, pc=self.pc, operands=self.operands,
+                        instruction=self.instruction, accesses=tuple(self.accesses))
+        return self._clock.issue(-1 if core is None else core, resource, cycles,
+                                 asynchronous, min_latency, after, meta)
 
-        key = (core, resource)
-        start = max(issue, self._free.get(key, 0))
-        end = start + cycles
-        ready = max(end, issue + min_latency)
-        self._free[key] = end
-        self._busy[key] = self._busy.get(key, 0) + cycles
-        if core is None:
-            self._cursor = [ready] * len(self._cursor)
-            self._done = self._cursor.copy()
-        else:
-            self._done[core] = max(self._done[core], ready)
-            if not asynchronous:
-                self._cursor[core] = ready
-        if self._events is not None:
-            self._events.append(
-                NPUEvent(
-                    core,
-                    resource,
-                    opcode,
-                    issue,
-                    start,
-                    end,
-                    ready,
-                    tile=tile,
-                    k_tile=k_tile,
-                    slot=slot,
-                    block=block,
-                    bundle=bundle,
-                    nbytes=nbytes,
-                    shared_bytes=shared_bytes,
-                    bank_stall_cycles=bank_stall_cycles,
-                    reused_bytes=reused_bytes,
-                    output_slot=self._output_slot[core] if core is not None else None,
-                    peer=peer,
-                    pc=self.pc,
-                    operands=self.operands,
-                    instruction=self.instruction,
-                    accesses=tuple(self.accesses),
-                )
-            )
-        return ready
+    def load(self, core, opcode, cycles, **details):
+        return self.issue(core, "DMA_LD", opcode, cycles, asynchronous=True, **details)
 
-    def load(self, core: int, opcode: str, cycles: int, **details) -> int:
-        """Enqueue a read on the first available channel. A ticket occupies
-        a queue entry until the data arrives, even if the bus is free earlier.
-        """
-        self._check_core(core)
-        pending = self._pending[core]
-        if self._depth:
-            while pending and pending[0] <= self._cursor[core]:
-                heappop(pending)
-            if len(pending) == self._depth:
-                stall = heappop(pending) - self._cursor[core]
-                self.queue_stalls += stall
-                self.issue(
-                    core,
-                    "CTRL",
-                    "npu.dma_queue_wait",
-                    stall,
-                    tile=details.get("tile"),
-                    k_tile=details.get("k_tile"),
-                    block=details.get("block"),
-                    bundle=details.get("bundle"),
-                )
-        channel = min(self._channels, key=lambda name: self._free.get((core, name), 0))
-        ready = self.issue(core, channel, opcode, cycles, asynchronous=True, **details)
-        if self._depth:
-            heappush(pending, ready)
-        return ready
-
-    def wait(
-        self,
-        core: int,
-        ready: int,
-        *,
-        tile: tuple[int, int] | None = None,
-        k_tile: int | None = None,
-        slot: int | None = None,
-    ) -> int:
-        """Wait for one completion ticket. Other requests may still be in flight."""
-        self._check_core(core)
-        if type(ready) is not int or ready < 0:
-            raise ValueError("Expected a nonnegative completion cycle")
-        stall = max(0, ready - self._cursor[core])
-        self.issue(core, "CTRL", "npu.wait", stall, tile=tile, k_tile=k_tile, slot=slot)
-        return stall
+    def wait(self, core, ready, **details):
+        return self.issue(core, "WAIT", "npu.wait", 0, after=ready, **details)
 
     def begin_output(self, core, tile, slot, release):
-        """Wait for the previous store from this accumulator, leaving other slots in flight."""
         self._check_core(core)
-        self._output_slot[core] = slot
-        stall = max(0, release - self._cursor[core])
-        if stall:
-            self.issue(core, "CTRL", "npu.wait_output", stall, tile=tile)
-        return stall
+        self._slots[core] = slot
+        return self.issue(core, "WAIT_OUTPUT", "npu.wait_output", 0, tile=tile, after=release) if release else 0
 
-    def barrier(self, cores: tuple[int, ...] | list[int], *, drain: bool = True) -> None:
-        """A Split-K rendezvous need not drain unrelated asynchronous output stores."""
+    def barrier(self, cores, *, drain=True):
         if not cores:
             raise ValueError("A barrier requires at least one core")
-        ready = 0
-        for i in cores:
-            self._check_core(i)
-            ready = max(ready, self._done[i] if drain else self._cursor[i])
-        for i in cores:
-            self._cursor[i] = ready
-            self._done[i] = max(self._done[i], ready)
+        for core in cores:
+            self._check_core(core)
+        self._clock.barrier(cores, drain)
 
     @property
-    def core_cycles(self) -> tuple[int, ...]:
-        return tuple(self._done)
+    def core_cycles(self):
+        return tuple(self._clock.core_cycles)
+
+    @property
+    def queue_stalls(self):
+        return self._clock.queue_stalls
 
 
 def validate_dma(channels, depth):

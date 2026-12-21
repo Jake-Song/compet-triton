@@ -58,7 +58,7 @@ P1은 행렬곱과 벡터가 공유하는 실행 시간 모델을 구축했다. 
 | 실행 기반 자동 튜닝 | 구현 | `autotune=True`로 전체 후보를, `autotune_top_k=N`으로 정적 상위 N개를 실행한다. 출력을 검증하고 총 사이클로 선택한다. |
 
 [타일 및 코어 선택](../minitriton/npu/mlir/MatmulCost.h), [K 구간별 MLIR 생성](../minitriton/npu/mlir/NPU.cpp#L268),
-[시뮬레이터](../mininpu/units.py), [회귀 테스트](../tests/test_npu_tiling.py)와 [비교 결과](#l3-results)를 확인할 수 있다.
+[시뮬레이터](../mininpu/native/Units.h), [회귀 테스트](../tests/test_npu_tiling.py)와 [비교 결과](#l3-results)를 확인할 수 있다.
 
 <a id="l4"></a>
 ## L4. 메모리 계층과 버퍼 수명
@@ -99,7 +99,7 @@ P1은 행렬곱과 벡터가 공유하는 실행 시간 모델을 구축했다. 
 | 레이아웃 전파 | 미구현 | 인접 연산이 같은 물리 레이아웃을 공유하도록 결정해야 한다. |
 | 레이아웃 변환 제거 | 미구현 | 중복 재배열을 제거하거나 생산자가 소비자의 레이아웃으로 직접 쓰게 해야 한다. |
 
-근거는 [MLIR 뱅크 비용](../minitriton/npu/mlir/BankLayout.h), [VMEM 포트 모델](../mininpu/sram.py), [주소별 검증](../tests/test_npu_sram.py)에서 확인할 수 있다.
+근거는 [MLIR 뱅크 비용](../mininpu/native/BankLayout.h), [VMEM 포트 모델](../mininpu/sram.py), [주소별 검증](../tests/test_npu_sram.py)에서 확인할 수 있다.
 
 <a id="l6"></a>
 ## L6. 데이터 이동
@@ -120,7 +120,7 @@ P1은 행렬곱과 벡터가 공유하는 실행 시간 모델을 구축했다. 
 같은 M 구간에서 N 방향으로 출력 타일 두 개를 계산하면 두 타일이 A를 공유한다.
 A를 공유 SRAM에 올리면 같은 그룹에서 A를 HBM에서 한 번만 읽는다. 그룹을 바꾸면 공유 SRAM을 덮어쓴다.
 
-근거는 [DMA 연산 정의](../minitriton/npu/mlir/NPUOps.td#L45), [프리페치와 누산](../minitriton/npu/mlir/NPU.cpp#L268), [출력 타일별 DMA 처리](../mininpu/memory.py)에서 확인할 수 있다.
+근거는 [DMA 연산 정의](../minitriton/npu/mlir/NPUOps.td#L45), [프리페치와 누산](../minitriton/npu/mlir/NPU.cpp#L268), [출력 타일별 DMA 처리](../mininpu/native/Memory.h)에서 확인할 수 있다.
 
 <a id="l7"></a>
 ## L7. 실행 스케줄링
@@ -156,7 +156,7 @@ A를 공유 SRAM에 올리면 같은 그룹에서 A를 HBM에서 한 번만 읽�
 | 하드웨어 동기화 자원 배정 | 미구현 | 논리적 의존성을 실제 장치의 lock 또는 이벤트 자원에 대응시켜야 한다. |
 | 디스크립터 생성 | 미구현 | 특정 NPU의 주소, 길이, 간격, 완료 조건을 장치 제어 형식으로 인코딩해야 한다. |
 
-[검증기](../minitriton/npu/mlir/NPUOps.cpp)는 주소와 물리 코어 배치를 검사한다. [행렬 시뮬레이터](../mininpu/units.py)는 `fabric`을 켜면 [공유 HBM과 링크](../mininpu/fabric.py)를 도착 순서에 따라 배정한다. [벡터 시뮬레이터](../mininpu/units.py)는 바이너리의 VLIW 발행 그룹과 VMEM 주소를 사용한다.
+[검증기](../minitriton/npu/mlir/NPUOps.cpp)는 주소와 물리 코어 배치를 검사한다. [행렬 시뮬레이터](../mininpu/native/Units.h)는 `fabric`을 켜면 [공유 HBM과 링크](../mininpu/native/Timing.h)를 도착 순서에 따라 배정한다. [벡터 시뮬레이터](../mininpu/native/Units.h)는 바이너리의 VLIW 발행 그룹과 VMEM 주소를 사용한다.
 
 <a id="cost-model"></a>
 ## L3 비용 모델 검증 결과
@@ -241,7 +241,7 @@ A를 공유하면 HBM 읽기가 43.75% 줄어든다. 16 B/사이클에서는 총
 
 | 경로 | 실행 후 통계 | 해석 시 주의할 점 |
 |---|---|---|
-| [행렬곱 MXU](../mininpu/units.py) | `kernel.last_stats`에서 코어별 완료 시각, 연산과 대기, 합산 비용, HBM 전송량, VMEM과 공유 SRAM 사용량 확인 | `mxu_utilization`은 전체 코어 가용 시간 대비 MXU 연산 시간의 비율이다. `useful_mac_ratio`로 패딩 영향을 확인한다. |
-| [벡터 VPU](../mininpu/units.py) | `kernel.last_sim_stats`에서 DMA 읽기·쓰기, 입력 재전송, 스필 전송량과 비용, 벡터 연산 수와 사이클 확인. `kernel.memory_plan`에 수명, 최대 동시 사용량, 정렬 여백과 스필 공간 기록 | 번들은 모든 명령이 완료되면 끝난다. 뱅크 지연은 명령 내부에서 계산하고 실행 유닛 간 SRAM 포트 경합은 제외한다. |
+| [행렬곱 MXU](../mininpu/native/Units.h) | `kernel.last_stats`에서 코어별 완료 시각, 연산과 대기, 합산 비용, HBM 전송량, VMEM과 공유 SRAM 사용량 확인 | `mxu_utilization`은 전체 코어 가용 시간 대비 MXU 연산 시간의 비율이다. `useful_mac_ratio`로 패딩 영향을 확인한다. |
+| [벡터 VPU](../mininpu/native/Units.h) | `kernel.last_sim_stats`에서 DMA 읽기·쓰기, 입력 재전송, 스필 전송량과 비용, 벡터 연산 수와 사이클 확인. `kernel.memory_plan`에 수명, 최대 동시 사용량, 정렬 여백과 스필 공간 기록 | 번들은 모든 명령이 완료되면 끝난다. 뱅크 지연은 명령 내부에서 계산하고 실행 유닛 간 SRAM 포트 경합은 제외한다. |
 
-행렬곱의 `dma_wait_stall_cycles`는 **입력 DMA 완료를 기다린 시간**이다. bias 로드 비용은 후처리에 포함되고 결과 저장 비용은 총 사이클에 포함된다. 두 시뮬레이터의 사이클 수는 모두 가상 하드웨어 설정에 따른 추정치다.
+행렬곱의 `dma_wait_stall_cycles`는 **입력 DMA 완료를 기다린 시간**이다. bias 로드 비용은 후처리에 포함되고 결과 저장 비용은 총 사이클에 포함된다. 행렬곱과 벡터 명령의 사이클 수는 모두 가상 하드웨어 설정에 따른 추정치다.

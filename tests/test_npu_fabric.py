@@ -140,3 +140,25 @@ def test_invalid_fabric_options():
         mt.compile_npu_matmul(32, 32, 32, hw=mt.NPUMatMulHWConfig(fabric=mt.NPUFabricConfig(memory_node=1)))
     with pytest.raises(ValueError, match="fabric"):
         mt.compile_npu_matmul(32, 32, 32, core_mapping="auto")
+
+
+def test_greedy_placement_accounts_for_first_transfer_distance():
+    # The local placement clock must favor the memory node once the first
+    # three tiles have been assigned. Final scoring also includes contention.
+    hw = mt.NPUMatMulHWConfig(
+        num_cores=3, dma_startup_cycles=0, dma_queue_depth=2, shared_sram_bytes=12672,
+        fabric=mt.NPUFabricConfig(mesh_cols=3, memory_node=2, link_bytes_per_cycle=8),
+    )
+    kernel = mt.compile_npu_matmul(
+        72, 64, 33, block_m=16, block_n=48, block_k=16, split_k=1, num_stages=4,
+        swizzle=False, cost_model=True, hw=hw, tail_policy="shrink", memory_policy="shared_b",
+        input_reuse="b", output_stages=2, noc_routing="yx", multicast=True,
+        epilogue=mt.MatMulEpilogue("matrix"), prefetch_distance=0,
+    )
+    assert kernel.grid.balanced
+    assert [core for _, _, core in kernel.grid.assignments] == [0, 1, 2, 2, 2, 2, 1, 2, 2, 2]
+    a, b = np.ones((72, 33), "f"), np.ones((33, 64), "f")
+    out = np.empty((72, 64), "f")
+    stats = kernel.run(a, b, out, bias=np.ones_like(out))
+    np.testing.assert_array_equal(out, 34)
+    assert stats.total_cycles == kernel.estimated_cost.total_cycles == 5367

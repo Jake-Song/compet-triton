@@ -1,4 +1,4 @@
-"""Assemble, disassemble, or execute an image using only Python and NumPy."""
+"""Assemble, disassemble, or execute an image on the MiniNPU C++ simulator."""
 
 import argparse
 import json

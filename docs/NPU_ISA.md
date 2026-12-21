@@ -11,7 +11,12 @@ make -C minitriton/npu/mlir
 .venv/bin/python -m examples.isa_replay
 ```
 
-이후 단계에는 Python과 NumPy, `mininpu/`만 필요하다. 별도 프로세스에서 실행하고 다시 조립한 바이트열을 원본과 비교한다.
+실행에는 Python, NumPy와 C++ 확장 모듈을 포함한 `mininpu/`가 필요하다. 위 Make 명령이 MLIR 드라이버와 확장을 함께 빌드한다.
+컴파일러가 없는 환경에서 소스만 복사한 경우 Python 개발 헤더, pybind11, Make, C++17 컴파일러로
+`make -C mininpu PYTHON=python3`을 실행한다. 실행할 Python 버전과 빌드에 사용한 버전이 같아야 한다.
+어셈블과 디스어셈블은 확장을 로드하지 않는다.
+
+다음 명령은 별도 프로세스에서 실행하고 다시 조립한 바이트열을 원본과 비교한다.
 
 ```sh
 D=build/npu/replay
@@ -51,4 +56,10 @@ cmp "$D/attention.npubin" "$D/rebuilt.npubin"
 
 `trace=True`를 지정하면 `sim.history`가 제어 명령을 포함한 발행 순서를 기록한다. `stats.timeline`의 자원 이벤트에서 PC, opcode, 발행·시작·완료 사이클과 VMEM 접근 구간을 확인한다. VMEM 구간은 시작 주소를 포함하고 끝 주소를 제외한다. [회귀 테스트](../tests/test_isa.py)는 바이너리 패치, 누산·마스킹·대기 제거, 주소 오류, 독립 실행, 모델 재실행, 긴 루프와 멀티코어 실행을 다룬다.
 
-이 ISA는 FP32 가상 NPU용이다. 제어 명령의 fetch/decode에는 추가 지연을 부여하지 않는다. 유닛의 수치 연산에는 NumPy를 쓰고 자원 점유와 대기는 이벤트로 계산한다. 의존성으로 관찰할 수 있는 시점에 결과를 반영하며 매 클록의 내부 레지스터 전이를 재현하지 않는다. 가중치 사전 패킹과 호스트 바인딩 시간은 가상 사이클에서 제외한다. [MLIR 행렬곱 비용 모델](NPU_MLIR.md#공유-hbm과-noc의-정적-비용)은 HBM·NoC 경합과 명령 간 의존성을 별도로 계산한다.
+[Python 실행기](../mininpu/machine.py)는 바이너리 디코딩, 배열 바인딩, 가중치 사전 패킹과 그래프의 커널 연결을 담당한다.
+[C++ 인터프리터](../mininpu/native/Machine.cpp)가 PC와 레지스터를 갱신하고, [DMA와 VMEM](../mininpu/native/Memory.h),
+[MXU와 VPU](../mininpu/native/Units.h)를 실행한다. 바인딩과 사전 패킹, 제어 명령의 fetch/decode 비용은 가상 사이클에서 제외한다.
+
+[MLIR 후보 평가](NPU_MLIR.md#공유-hbm과-noc의-정적-비용)와 ISA 실행은 [행렬 명령별 통계](../mininpu/native/MatrixEngine.h)와
+[자원 배정 및 완료 시각](../mininpu/native/Timing.h)을 공유한다. 후보 평가에서는 데이터 이동과 수치 연산을 생략한다.
+실행 시에는 바이너리가 지정한 명령을 따라 FP32 데이터를 처리하고, 대기 명령에서 보류 중인 전송을 반영한다.
