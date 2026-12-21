@@ -119,7 +119,7 @@ K=160이면 10개 타일을 처리한다. 아래 슬롯 번호는 A와 B에 각�
   `npu-opt --compile`은 이 구조 검사를 거친 내부 입력용이다. 일반 파일 검증에는 옵션 없이 실행한다.
 - 최종 연산 및 SSA 연결을 구조화된 데이터로 내보낸다. [행렬곱](../minitriton/npu/mlir/matrix.py)은
   이 순서로 DMA와 MXU를 실행하고, [벡터](../minitriton/npu/mlir/vector.py)는 VLIW 번들을 구성한다.
-  CPU 시뮬레이터는 각각 `CompiledNPUMatMul`과 `CompiledNPUKernel` 객체를 직접 받는다.
+  두 경로는 [공통 ISA](NPU_ISA.md)의 물리 주소와 디스크립터로 변환된다. CPU 시뮬레이터는 직렬화한 바이너리를 디코딩해 실행한다.
 
 <a id="inputs"></a>
 ### PyTorch 모델의 입출력과 실행
@@ -138,7 +138,7 @@ bias와 ReLU는 별도 벡터 커널에서 처리한다. 모델의 `program.npui
 | FP32 행렬곱, 선택적 bias와 ReLU | 표준 인덱스 맵과 0 초기화를 확인하고 공통 행렬곱 패스를 적용한다. |
 | 원소별 산술과 활성화 | Linalg 영역의 SSA 연산을 VPU 연산으로 선택한다. 열 벡터와 행별 스칼라 브로드캐스트를 지원한다. |
 | 행별 합계와 평균 | 마지막 축을 합산하고 평균에 필요한 나눗셈 등은 VPU에서 처리한다. |
-| 2차원 전치 | `linalg.transpose`를 시뮬레이터의 전치 단계로 실행한다. |
+| 2차원 전치 | `linalg.transpose`를 타일별 DMA 로드, `TRANSPOSE`, DMA 저장 명령으로 변환한다. |
 
 [시뮬레이터 연결 코드](../minitriton/conversion/linalg_graph.py)는 네이티브 패스가 내보낸 SSA 번호로 커널을 연결한다.
 `program.kernel.stages`에서 개별 커널을 확인할 수 있다. 단계들은 순서대로 실행하며 중간 텐서를 마지막 소비 후 해제한다.
@@ -151,7 +151,7 @@ bias와 ReLU는 별도 벡터 커널에서 처리한다. 모델의 `program.npui
 축약은 마지막 축에 적용한다. 여러 전체 텐서 연산을 별도 커널로 분할하려면 PyTorch 모델로 작성한다.
 여러 누산기나 출력을 한 커널에서 관리하려면 `load_tile`과 `store_tile`을 사용한다.
 [FlashAttention](../examples/flash_attention.py)처럼 일반 GEMM으로 변환할 수 없는 타일 커널은
-[타일 시뮬레이터](../minitriton/conversion/tile_program.py)가 TTIR을 해석한다. 이 경로의 IR과 어셈블리는 확인용이다.
+[타일 변환기](../minitriton/conversion/tile_program.py)가 MLIR을 생성하고 [네이티브 타일 패스](../minitriton/npu/mlir/TileLowering.cpp)가 SCF 루프와 분기 안의 VMEM 위치를 할당한다. 인코더가 이를 공통 ISA로 변환한다.
 
 [벡터 예제](../examples/vector_add.py)처럼 `program_id(0) * BLOCK_SIZE + arange(0, BLOCK_SIZE)`와
 `offsets < n`을 사용한다. 현재 변환은 기본 포인터와 길이를 추출해 연속 DMA로 바꾼다.
@@ -210,7 +210,7 @@ MXU 연산이 끝나야 발행할 수 있다. 전송은 버스를 순서대로 �
 프런트엔드에서는 `program.kernel.estimated_cost`로 선택된 비용의 세부 항목을,
 `program.kernel.cost_candidates`로 순위를 확인한다. 선택된 총 사이클은 MLIR의
 `npu.estimated_cycles`에도 기록된다. 실행 후 `program.kernel.last_stats`와 대조할 수 있다.
-[검증 결과](NPU_IMPLEMENTATION_STATUS.md#cost-model)는 가상 단일 코어의 사이클 기준이다.
+[검증 결과](NPU_IMPLEMENTATION_STATUS.md#cost-model)에는 기본 단일 코어와 공유 HBM을 사용하는 멀티코어 설정이 포함된다.
 
 <a id="l3"></a>
 ### L3 타일링과 병렬화
@@ -254,7 +254,7 @@ HBM 입력 전송량이 가장 작은 크기를 고른다. 동점이면 그룹 �
 각 그룹은 모든 코어의 이전 작업이 끝나면 패널을 한 번 읽어 온다. 전체 K축을 보관하므로
 고정 타일 하나에 필요한 패널조차 들어가지 않으면 컴파일이 실패한다.
 
-[시뮬레이터](../minitriton/npu/matmul_simulator.py)는 패널을 공유 메모리에 복사하고, 각 코어가
+[시뮬레이터](../mininpu/memory.py)는 패널을 공유 메모리에 복사하고, 각 코어가
 `shared_bytes_per_cycle` 속도로 BK 길이만큼 VMEM 링에 옮긴다. 공유 SRAM 읽기의 추가 시작 지연은 0이다.
 MXU는 VMEM의 A와 B를 읽어 최대 `mxu_dim × mxu_dim`인 출력 조각으로 나누어 누산한다.
 비용은 기존 처리량 모델에 따라 K 타일마다 `ceil(실행 MAC 수 / mxu_dim²)`로 계산한다.
@@ -398,5 +398,20 @@ HBM 직접 전송이 있을 때만 해당 DMA의 시작 지연을 더한다. 실
 
 위 정책에서 `"auto"` 또는 `None`으로 지정한 축은 단독으로도 비교한다. 타일, K 분할, 입력 슬롯, XOR까지
 함께 탐색하려면 `cost_model=True` 또는 자동 튜닝을 켠다. 지정한 값은 유지한다.
-[정적 메시 비용](../minitriton/npu/mlir/FabricCost.h)은 링크와 HBM의 서비스 시간, 첫 패킷의 지연을 반영한다.
-[실행 모델](../minitriton/npu/fabric.py)은 각 요청이 공유 자원에 도착하는 순서까지 처리하므로 두 순위가 달라질 수 있다.
+
+### 공유 HBM과 NoC의 정적 비용
+
+`hw.fabric`을 켜면 [네이티브 비용 모델](../minitriton/npu/mlir/FabricCost.h)이 각 후보의 코어 배치와 K 타일 순서를
+사용해 명령별 시작·완료 시각을 계산한다. 입력 데이터나 [ISA 시뮬레이터](../mininpu/fabric.py) 실행은 필요 없다.
+탐욕적 코어 배정은 로컬 시간과 첫 전송 지연으로 작업을 배치하고, 완성된 배치의 순위는 아래 시간 계산을 거쳐 결정한다.
+
+1. 코어별 DMA 큐에 빈자리가 생기면 다음 명령을 발행한다. MXU는 해당 입력의 DMA 완료와 이전 누산을 모두 기다린다.
+2. HBM 포트와 각 방향의 링크를 도착 순으로 배정한다. 같은 시각에는 이벤트 등록 순서를 따른다.
+   `noc_routing="adaptive"`는 패킷이 메시로 들어올 때 XY와 YX 경로에서 가장 늦게 비는 링크의 시각을 비교한다. 동점이면 XY를 선택한다.
+3. Split-K는 모든 분할의 누산이 끝나면 소유 코어에서 전송과 VPU 합산을 차례로 수행한다.
+   여러 출력 슬롯을 쓰면 후처리와 저장은 다음 타일과 겹칠 수 있다. 동일한 슬롯은 HBM 쓰기가 끝나야 재사용한다.
+
+`estimated_cost.total_cycles`는 마지막 작업의 완료 시각이다. `hbm_service_cycles`는 HBM 점유 시간,
+`busiest_link_cycles`는 가장 바쁜 방향별 링크의 점유 시간이다. `hbm_wait_cycles`와 `link_wait_cycles`는
+요청별 대기 시간의 합이라 여러 코어가 동시에 기다리면 총 실행 시간보다 커질 수 있다.
+`fabric=None`이면 기존 로컬 비용 계산을 사용한다.

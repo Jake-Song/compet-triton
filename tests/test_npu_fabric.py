@@ -28,6 +28,10 @@ def run(shape, hw, mode="linear", **opts):
     np.testing.assert_allclose(out, expected, atol=1e-4, rtol=1e-4)
     assert mm.run(a, b, out, bias=bias) == stats
     assert stats.total_cycles == max(e.ready_cycle for e in stats.timeline) == max(stats.core_cycles)
+    for field in ("total_cycles", "dma_wait_stall_cycles", "dma_queue_stall_cycles", "output_wait_cycles",
+                  "hbm_wait_cycles", "link_wait_cycles", "hbm_bytes_read", "reduction_cycles",
+                  "bank_write_stall_cycles", "bank_conflict_stall_cycles", "multicast_saved_bytes"):
+        assert getattr(mm.estimated_cost, field) == getattr(stats, field), field
     slots = defaultdict(int)
     for e in stats.timeline:
         key = e.core, e.resource
@@ -92,6 +96,41 @@ def test_partial_mesh_concurrent_stores_queue_and_split_k():
             release[e.peer, e.output_slot] = e.end_cycle
         elif e.opcode == "npu.dma_load_2d":
             assert e.issue_cycle >= release[e.core, e.output_slot]
+
+
+def test_adaptive_routes_and_async_output_slots_under_contention():
+    hw = mt.NPUMatMulHWConfig(
+        num_cores=5, dma_channels=2, dma_queue_depth=2, dma_startup_cycles=0, vpu_width=2,
+        fabric=mt.NPUFabricConfig(mesh_cols=3, memory_node=4, hbm_bytes_per_cycle=1024,
+                                  link_bytes_per_cycle=16),
+    )
+    mm, stats = run((81, 127, 33), hw, noc_routing="auto", multicast=True, num_stages=3,
+                    output_stages=2, tail_policy="shrink", epilogue=mt.MatMulEpilogue("column", "relu"),
+                    autotune=True)
+    assert stats.multicast_saved_bytes > 0 and stats.output_wait_cycles > 0
+    assert stats.dma_queue_stall_cycles > 0 and stats.link_wait_cycles > stats.hbm_wait_cycles > 0
+    assert mm.grid.noc_routing == "adaptive"
+    assert {t.candidate.noc_routing for t in mm.autotune_results} == {"xy", "yx", "adaptive"}
+    for trial in mm.autotune_results:
+        assert trial.candidate.total_cycles == trial.stats.total_cycles
+        assert trial.candidate.link_wait_cycles == trial.stats.link_wait_cycles
+        assert trial.candidate.hbm_wait_cycles == trial.stats.hbm_wait_cycles
+    assert mm.tuning_summary.winner_predicted_rank == 1
+
+
+def test_split_k_ranking_across_pipeline_depths_and_mapping():
+    hw = mt.NPUMatMulHWConfig(num_cores=4, dma_channels=2, dma_queue_depth=1,
+                              fabric=mt.NPUFabricConfig(memory_node=3))
+    mm = mt.compile_npu_matmul(49, 61, 77, hw=hw, block_m=32, block_n=32, block_k=16,
+                               swizzle=True, tail_policy="shrink", core_mapping="auto",
+                               output_stages=2, autotune=True)
+    assert len(mm.autotune_results) == 3 * 3 * 4  # mappings, pipeline depths, K partitions
+    assert mm.tuning_summary.winner_predicted_rank == 1
+    for trial in mm.autotune_results:
+        assert trial.candidate.total_cycles == trial.stats.total_cycles
+        assert trial.candidate.dma_wait_stall_cycles == trial.stats.dma_wait_stall_cycles
+        assert trial.candidate.dma_queue_stall_cycles == trial.stats.dma_queue_stall_cycles
+        assert trial.candidate.output_wait_cycles == trial.stats.output_wait_cycles
 
 
 def test_invalid_fabric_options():

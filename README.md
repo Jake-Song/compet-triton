@@ -2,6 +2,7 @@
 
 MiniTriton은 PyTorch 모델과 자체 Python DSL 커널을 NPU용 MLIR로 변환하고 CPU 시뮬레이터에서 실행하는 학습용 컴파일러입니다.
 PyTorch가 모델 그래프를 담당하고 MiniTriton DSL은 개별 커널을 표현합니다. 두 경로는 행렬곱과 벡터의 네이티브 최적화 패스를 공유합니다.
+모든 MiniTriton 커널은 공통 ISA 바이너리로 변환됩니다. [독립 실행과 명령어 명세](docs/NPU_ISA.md)에서 컴파일러 없이 바이너리를 재실행하거나 수정하는 방법을 확인할 수 있습니다.
 
 > 개념 정리 및 실습 가이드는 [docs/MINITRITON_STUDY_GUIDE.md](docs/MINITRITON_STUDY_GUIDE.md)를 참고하세요.
 >
@@ -40,7 +41,7 @@ make -C minitriton/npu/mlir
 |---|---|---|
 | 여러 연산이 연결된 모델 | `mt.compile_torch`, `mt.npu_backend` | PyTorch의 FX 그래프 → Torch-MLIR → Linalg → 모델 단위 MLIR 변환 → 커널별 스케줄 |
 | 단일 GEMM, 벡터, 행 단위 축약 | `@mt.jit` | Python AST → TTIR → 네이티브 NPU 패스 |
-| 여러 타일에 걸친 직접 구현 | `@mt.jit`과 `load_tile`, `store_tile` | 표준 GEMM은 공통 행렬곱 패스를 사용하고, 그 외 타일 프로그램은 전용 Python 시뮬레이터에서 실행 |
+| 여러 타일에 걸친 직접 구현 | `@mt.jit`과 `load_tile`, `store_tile` | 표준 GEMM은 행렬곱 패스를 거치고, 복합 타일은 MLIR의 SCF 영역과 VMEM 할당을 거쳐 공통 ISA로 변환 |
 
 모델을 작성할 때는 PyTorch 연산으로 연결하세요. 이미 내보낸 `ExportedProgram`이 있으면 그 그래프를 그대로 가져옵니다.
 입력은 정적 크기의 연속 FP32 CPU 텐서입니다. 다음 예제에서 첫 번째 행렬곱은 bias와 ReLU를 함께 처리하고, 두 번째 행렬곱은 그 결과를 사용합니다.
@@ -101,6 +102,7 @@ cfg = mt.NPUTargetConfig(tile_elems=128)
 kernel = add_kernel[(2,)](x, y, out, x.size, BLOCK_SIZE=512, npu_config=cfg)
 np.testing.assert_array_equal(out, x + y)
 print(kernel.npuasm)
+# kernel.binary.save("add.npubin")
 print(kernel.last_sim_stats)
 ```
 
@@ -167,6 +169,7 @@ make -C minitriton/npu/mlir
 
 | 예제 | 실행 명령 |
 |---|---|
+| FlashAttention 바이너리 생성과 독립 실행 검증 | `.venv/bin/python -m examples.isa_replay` |
 | 벡터 덧셈의 TTIR, NPU IR, 어셈블리 및 실행 통계 | `.venv/bin/python -m examples.vector_add` |
 | 커널 융합과 VMEM 재사용 | `.venv/bin/python -m examples.mlir_optimizations_demo` |
 | 행렬곱의 XOR 스위즐과 버퍼 단계별 사이클 비교 | `.venv/bin/python -m examples.matmul_tiling_swizzle_pipeline` |
@@ -207,5 +210,5 @@ TPU가 연결된 JAX 환경에서는 `python -m examples.pallas_tpu_benchmark`�
 | PyTorch 그래프와 Linalg 변환 | [pytorch.py](minitriton/frontend/pytorch.py), [conversion](minitriton/conversion) |
 | 자체 DSL과 TTIR | [compiler.py](minitriton/compiler.py), [ast_to_ttir.py](minitriton/frontend/ast_to_ttir.py), [passes](minitriton/passes) |
 | NPU 연산 정의와 공통 패스 | [NPUOps.td](minitriton/npu/mlir/NPUOps.td), [NPU.cpp](minitriton/npu/mlir/NPU.cpp) |
-| 벡터 코드 생성과 실행 | [compiler.py](minitriton/npu/compiler.py), [codegen.py](minitriton/npu/codegen.py), [simulator.py](minitriton/npu/simulator.py) |
-| 행렬곱 실행 계획과 시뮬레이션 | [matmul_npu.py](minitriton/npu/matmul_npu.py), [matmul_simulator.py](minitriton/npu/matmul_simulator.py) |
+| 벡터 코드 생성과 실행 | [compiler.py](minitriton/npu/compiler.py), [codegen.py](minitriton/npu/codegen.py), [machine.py](mininpu/machine.py) |
+| 행렬곱 실행 계획과 시뮬레이션 | [matmul_npu.py](minitriton/npu/matmul_npu.py), [units.py](mininpu/units.py) |

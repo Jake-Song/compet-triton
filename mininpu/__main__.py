@@ -1,0 +1,49 @@
+"""Assemble, disassemble, or execute an image using only Python and NumPy."""
+
+import argparse
+import json
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+
+from . import NPUSimulator, assemble, disassemble
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="python -m mininpu")
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action in ("asm", "disasm", "run"):
+        cmd = sub.add_parser(action)
+        cmd.add_argument("source", type=Path)
+        if action == "run":
+            cmd.add_argument("inputs", type=Path, help="NPZ with argument names or model input indices")
+            cmd.add_argument("--grid", nargs="+", type=int, default=[1])
+            cmd.add_argument("--trace", type=Path)
+        cmd.add_argument("output", type=Path)
+    opts = parser.parse_args()
+    if opts.action == "asm":
+        assemble(opts.source.read_text()).save(opts.output)
+    elif opts.action == "disasm":
+        opts.output.write_text(disassemble(opts.source.read_bytes()))
+    else:
+        sim = NPUSimulator().load_binary(opts.source)
+        with np.load(opts.inputs, allow_pickle=False) as inputs:
+            values = {}
+            for key in sim.h["args"]:
+                if str(key) in inputs:
+                    value = inputs[str(key)]
+                    values[key] = value if value.ndim else value.item()
+        sim.bind_inputs(values)
+        stats = sim.run(grid=opts.grid, trace=opts.trace is not None)
+        with opts.output.open("wb") as f:
+            np.savez(f, **{str(key): sim.read_output(key) for key in sim.h["outputs"]})
+        if opts.trace:
+            opts.trace.write_text(
+                json.dumps(dict(issued=sim.history, events=[asdict(e) for e in stats.timeline]))
+            )
+        print("Virtual cycles", stats.total_cycles if hasattr(stats, "total_cycles") else stats.vliw_cycles)
+
+
+if __name__ == "__main__":
+    main()

@@ -105,6 +105,13 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
             self.env[k] = v
 
     def build_module(self, func_node: ast.FunctionDef) -> Module:
+        calls = [n.func.attr for n in ast.walk(func_node)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+        # The verified GEMM recognizer expects a flat K sequence. General
+        # tiles retain loops and scalar branches through native SCF lowering.
+        self.structured = "load_tile" in calls and not (
+            calls.count("dot") == 1 and calls.count("zeros") == 1
+            and calls.count("store_tile") == 1 and not {"trans", "transpose", "full"} & set(calls))
         for stmt in func_node.body:
             self.visit(stmt)
         if not self.fn.body.ops or self.fn.body.ops[-1].opcode != "tt.return":
@@ -113,8 +120,49 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
 
     # --- Statements ---
 
+    def _carried(self, node):
+        assigned = {v.id for stmt in node.body + node.orelse for v in ast.walk(stmt)
+                    if isinstance(v, ast.Name) and isinstance(v.ctx, ast.Store)}
+        return [key for key, v in self.env.items() if key in assigned and isinstance(v, Value)]
+
+    def _region(self, node, kind, operands, attrs):
+        # Keep region boundaries in TTIR. Flat TTIR optimizations must not
+        # move constants or expressions across these dominance boundaries.
+        outer = self.env.copy()
+        keys = self._carried(node)
+        attrs["types"] = [outer[k].ty.mlir_str() for k in keys]
+        attrs["label"] = self.fn.next_ssa_name("region")
+        if kind == "for":
+            operands = [outer[k] for k in keys]
+        op = self.fn.add_op("tt." + kind, operands, attrs=attrs)
+        if kind == "for":
+            args = [self.fn.next_ssa_name("iter") for k in keys]
+            iv = self.fn.next_ssa_name("iv")
+            op.attrs.update(args=args, iv=iv)
+            self.env[node.target.id] = Value(iv, I32)
+            for key, arg in zip(keys, args):
+                self.env[key] = Value(arg, outer[key].ty)
+        for branch in ([node.body, node.orelse] if kind == "if" else [node.body]):
+            for stmt in branch:
+                self.visit(stmt)
+            values = [self.env[k] for k in keys]
+            if any(not isinstance(v, Value) or v.ty != outer[k].ty for k, v in zip(keys, values)):
+                raise ValueError("Tile region changes a carried value's type")
+            if kind == "for":
+                # scf.yield is a simultaneous assignment. Preserve a carried
+                # source before a preceding move can overwrite its iter slot.
+                for j, value in enumerate(values):
+                    if value.name in args[:j]:
+                        values[j] = self.fn.add_op("tt.copy", [value], result_ty=value.ty).result
+            self.fn.add_op("tt.yield", values)
+            self.env = outer.copy()
+        for idx, key in enumerate(keys):
+            self.env[key] = Value(f"{op.attrs['label']}#{idx}", outer[key].ty)
+
     def visit_If(self, node: ast.If) -> None:
         cond = self.visit(node.test)
+        if self.structured and isinstance(cond, Value) and cond.ty == I1:
+            return self._region(node, "if", [cond], {})
         if not isinstance(cond, (bool, int)):
             raise NotImplementedError("Only compile-time static if conditions are supported")
         branch = node.body if cond else node.orelse
@@ -135,7 +183,10 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
         bounds = [self.visit(v) for v in node.iter.args]
         if not all(type(b) is int for b in bounds):
             raise ValueError("range bounds must be static integers")
-        for i in range(*bounds):
+        seq = range(*bounds)
+        if self.structured and seq and seq.step > 0:
+            return self._region(node, "for", [], dict(start=seq.start, end=seq.stop, step=seq.step))
+        for i in seq:
             self.env[node.target.id] = i
             for stmt in node.body:
                 self.visit(stmt)

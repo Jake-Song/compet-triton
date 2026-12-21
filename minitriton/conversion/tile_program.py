@@ -1,196 +1,196 @@
-"""General explicit-tile NPU lowering and simulator for complex tiled kernels.
-
-Handles explicit tile programs that cannot be represented as a single whole-matrix
-GEMM — e.g. FlashAttention (online softmax + chained Q@K^T and P@V), fused tiled
-MLPs / SwiGLU, tiled 2D Softmax / LayerNorm / RMSNorm, multi-output tile kernels,
-and custom-offset / masked tile schedules.
-
-Canonical single-GEMM tile loops still lift via `tiles.lift_tiles` into the full
-L3-L8 matrix optimizer; everything more general lowers here with static VMEM
-liveness allocation, NPU Tile IR / assembly generation, and multi-core EventEngine
-execution.
-"""
+"""Import tile SSA and structured regions into MLIR, then encode the selected operations."""
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass, field
+import json
+from dataclasses import dataclass, replace
 from typing import Any
 
-import numpy as np
-
-from minitriton.conversion.ttir_to_matmul import validate_matrix_buffer
+from mininpu import Binary, NPUSimulator, disassemble
+from mininpu.stats import TileProgramStats
 from minitriton.ir.elementwise import VPU_OPS
-from minitriton.ir.ops import Module, Op, Value
-from minitriton.ir.types import F32, I1, I32, PointerType, ScalarType, TensorType
-from minitriton.npu.events import EventEngine, NPUEvent, NPUResourceStats
+from minitriton.ir.ops import Module
+from minitriton.ir.types import PointerType, TensorType
+from minitriton.npu.codegen import machine
 from minitriton.npu.ir import NPUTargetConfig
 from minitriton.npu.matmul_npu import NPUMatMulHWConfig
-from minitriton.npu.simulator import NPURuntime, _VPU
+from minitriton.npu.mlir import _run
 from minitriton.passes.pass_manager import PassSnapshot
 
-
-@dataclass(frozen=True)
-class TileProgramStats:
-    total_cycles: int
-    core_cycles: tuple[int, ...]
-    grid: tuple[int, int, int]
-    programs_executed: int
-    mxu_compute_cycles: int
-    vpu_compute_cycles: int
-    hbm_bytes_read: int
-    hbm_bytes_written: int
-    vmem_used_bytes: int
-    vmem_capacity_bytes: int
-    dma_queue_stall_cycles: int = 0
-    bank_read_stall_cycles: int = 0
-    bank_write_stall_cycles: int = 0
-    resource_stats: tuple[NPUResourceStats, ...] = ()
-    timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
-
-
-_SUPPORTED_TILE_OPS = frozenset({
-    "tt.get_program_id",
-    "tt.make_range",
-    "tt.splat",
-    "tt.broadcast",
-    "tt.zeros",
-    "tt.full",
-    "tt.load_tile",
-    "tt.store_tile",
-    "tt.dot",
-    "tt.trans",
-    "tt.return",
-    "arith.constant",
-    "arith.addi",
-    "arith.subi",
-    "arith.muli",
-    "arith.shli",
-    "arith.divsi",
-    "arith.remsi",
-    "arith.cmpi",
-    *VPU_OPS,
-})
+_SELECT = {
+    "tt.get_program_id": "GET_PID",
+    "tt.make_range": "VRANGE",
+    "tt.splat": "VBROADCAST",
+    "tt.broadcast": "VBROADCAST",
+    "tt.zeros": "VFILL",
+    "tt.full": "VFILL",
+    "arith.addi": "ADD",
+    "arith.subi": "SUB",
+    "arith.muli": "MUL",
+    "arith.shli": "SHL",
+    "arith.divsi": "DIV",
+    "arith.remsi": "REM",
+}
+_DIALECT = {
+    "tt.dot": "mxu_tile_matmul",
+    "tt.trans": "tile_transpose",
+    "tt.load_tile": "dma_load_tile",
+    "tt.store_tile": "dma_store_tile",
+}
 
 
-def _align64(n: int) -> int:
-    return ((n + 63) // 64) * 64
+def _kind(op):
+    tensor = op.result and isinstance(op.result.ty, TensorType)
+    if op.opcode == "tt.copy":
+        return "COPY" if tensor else "MOV"
+    if op.opcode in VPU_OPS:
+        return VPU_OPS[op.opcode]
+    if op.opcode == "arith.constant":
+        return "VFILL" if tensor else "MOV"
+    if op.opcode == "arith.cmpi":
+        return f"VPU.VCMP{op.attrs['predicate'].lstrip('s').upper()}.F32" if tensor else "CMP"
+    if op.opcode in _DIALECT:
+        return op.opcode
+    if op.opcode not in _SELECT:
+        raise ValueError(f"Unsupported explicit tile operation {op.opcode}")
+    return _SELECT[op.opcode]
 
 
-def _allocate_tile_vmem(ops: list[Op], capacity: int) -> tuple[dict[int, int], int]:
-    """Compute exact SSA live intervals and assign non-overlapping 64B-aligned VMEM offsets."""
-    last_use: dict[int, int] = {}
-    for idx, op in enumerate(ops):
-        for v in op.operands:
-            last_use[id(v)] = idx
-
-    # Track live (end_idx, offset, size) intervals; reuse freed regions first-fit.
-    active: list[tuple[int, int, int]] = []
-    offsets: dict[int, int] = {}
-    peak = 0
-
-    for idx, op in enumerate(ops):
-        res = op.result
-        if res is None or not isinstance(res.ty, TensorType) or res.ty.elem_type != F32:
+def _source(fn, hw):
+    lines = [f"module attributes {{npu.capacity = {hw.vmem_size_bytes} : i64}} {{", f"func.func @{fn.name}() {{"]
+    stack = []
+    for idx, op in enumerate(fn.body.ops):
+        a, code = op.attrs, op.opcode
+        if code == "tt.return":
             continue
-        if op.opcode == "arith.constant":
+        if code in ("tt.for", "tt.if"):
+            stack.append(code)
+            types = ", ".join(a["types"])
+            label = f"{a['label']}:{len(a['types'])} = " if types else ""
+            suffix = f" -> ({types})" if types else ""
+            if code == "tt.if":
+                lines.append(f"{label}scf.if {op.operands[0].name}{suffix} {{")
+            else:
+                for key in ("start", "end", "step"):
+                    lines.append(f"%{key}{idx} = arith.constant {a[key]} : index")
+                args = ", ".join(f"{name} = {v.name}" for name, v in zip(a["args"], op.operands))
+                iters = f" iter_args({args})" if args else ""
+                lines.append(
+                    f"{label}scf.for %j{idx} = %start{idx} to %end{idx} step %step{idx}{iters}{suffix} {{"
+                )
+                lines.append(f"{a['iv']} = arith.index_cast %j{idx} : index to i32")
             continue
-        size = res.ty.numel * 4
-        # Expire values whose last use was strictly before this op (VPU/MXU reads inputs before writing dst).
-        active = [(end, off, sz) for (end, off, sz) in active if end >= idx]
-
-        # Find lowest 64B-aligned offset not overlapping any live buffer.
-        occupied = sorted((off, off + sz) for _, off, sz in active)
-        cursor = 0
-        for start, end in occupied:
-            if cursor + size <= start:
-                break
-            cursor = _align64(max(cursor, end))
-
-        if cursor + size > capacity:
-            raise MemoryError(
-                f"Explicit tile program VMEM overflow: requires at least {cursor + size}B > {capacity}B"
-            )
-        offsets[id(res)] = cursor
-        peak = max(peak, cursor + size)
-        end_idx = last_use.get(id(res), idx)
-        if end_idx >= idx:
-            active.append((end_idx, cursor, size))
-
-    return offsets, peak
-
-
-def _emit_tile_ir_and_asm(
-    module: Module,
-    offsets: dict[int, int],
-    vmem_bytes: int,
-    hw: NPUMatMulHWConfig,
-) -> tuple[str, str]:
-    fn = module.function
-    params = ", ".join(f"{p.name}: {p.ty.mlir_str()}" for p in fn.params)
-    ir_lines = [
-        f'module attributes {{npu.mode = "explicit_tile", npu.bytes = {vmem_bytes} : i64, '
-        f"npu.capacity = {hw.vmem_size_bytes} : i64, npu.num_cores = {hw.num_cores} : i64}} {{",
-        f"  func.func @{fn.name}({params}) {{",
-    ]
-    asm_lines = [
-        f"; Generated by MiniTriton Explicit Tile NPU Backend (target={hw.name})",
-        f".kernel @{fn.name}",
-        f".grid mode=explicit_tile, cores={hw.num_cores}, mxu={hw.mxu_dim}x{hw.mxu_dim}, vpu_w={hw.vpu_width}",
-        f".vmem_bytes {vmem_bytes}",
-        "",
-    ]
-
-    for op in fn.body.ops:
-        if op.opcode == "tt.return":
-            ir_lines.append("    return")
-            asm_lines.append("  HALT")
+        if code == "tt.yield":
+            vals = ", ".join(v.name for v in op.operands)
+            types = ", ".join(v.ty.mlir_str() for v in op.operands)
+            lines.append(f"scf.yield {vals} : {types}" if types else "scf.yield")
+            if stack.pop() == "tt.if":
+                lines.append("} else {")
+                stack.append("else")
+            else:
+                lines.append("}")
             continue
-        res = op.result
-        off = offsets.get(id(res)) if res is not None else None
-        off_attr = f" {{vmem_offset = {off} : i64}}" if off is not None else ""
-        op_args = ", ".join(v.name for v in op.operands)
-        if op.opcode == "tt.load_tile":
-            shape = res.ty.shape
-            ir_lines.append(f'    {res.name} = "npu.dma_load_tile"({op_args}){off_attr} : -> {res.ty.mlir_str()}')
-            asm_lines.append(f"  DMA.LD.TILE  vmem[0x{off:04x}], {op_args}, shape={shape}")
-        elif op.opcode == "tt.store_tile":
-            src = op.operands[-1]
-            src_off = offsets.get(id(src), 0)
-            ir_lines.append(f'    "npu.dma_store_tile"({op_args}) : ({src.ty.mlir_str()}) -> ()')
-            asm_lines.append(f"  DMA.ST.TILE  {op.operands[0].name}[{', '.join(v.name for v in op.operands[1:-1])}], vmem[0x{src_off:04x}]")
-        elif op.opcode == "tt.dot":
-            ir_lines.append(f'    {res.name} = "npu.mxu_tile_matmul"({op_args}){off_attr} : -> {res.ty.mlir_str()}')
-            asm_lines.append(f"  MXU.TILE_MATMUL vmem[0x{off:04x}], {op_args}, shape={res.ty.shape}")
-        elif op.opcode == "tt.trans":
-            ir_lines.append(f'    {res.name} = "npu.dma_transpose"({op_args}){off_attr} : -> {res.ty.mlir_str()}')
-            asm_lines.append(f"  VPU.TRANSPOSE vmem[0x{off:04x}], {op_args}, shape={res.ty.shape}")
-        elif op.opcode in VPU_OPS:
-            npu_op = VPU_OPS[op.opcode]
-            ir_lines.append(f'    {res.name} = "{npu_op}"({op_args}){off_attr} : -> {res.ty.mlir_str()}')
-            mnem = "VPU.V" + npu_op.removeprefix("npu.vpu_").upper() + ".F32"
-            asm_lines.append(f"  {mnem} vmem[0x{off:04x}], {op_args}, elems={res.ty.numel}")
-        elif op.opcode in ("tt.zeros", "tt.full"):
-            val = op.attrs.get("value", 0.0)
-            ir_lines.append(f'    {res.name} = "npu.vmem_fill"() {{value = {val}, vmem_offset = {off} : i64}} : () -> {res.ty.mlir_str()}')
-            asm_lines.append(f"  VPU.FILL     vmem[0x{off:04x}], #{val}, shape={res.ty.shape}")
+        args = op.operands
+        attr = [f'kind = "{_kind(op)}"', f"npu.id = {idx} : i64"]
+        if code in ("tt.load_tile", "tt.store_tile"):
+            attr.append(f'npu.binding = "{args[0].name[1:]}"')
+            args = args[1:]
+        if a:
+            attr.append("npu.params = " + json.dumps(json.dumps(a)))
+        vals = ", ".join(v.name for v in args)
+        types = ", ".join(v.ty.mlir_str() for v in args)
+        dst = op.result.name + " = " if op.result else ""
+        ty = op.result.ty.mlir_str() if op.result else "()"
+        mnemonic = _DIALECT.get(code, "tile_compute")
+        lines.append(f'{dst}"npu.{mnemonic}"({vals}) {{{", ".join(attr)}}} : ({types}) -> {ty}')
+    return "\n".join([*lines, "return", "}", "}"])
+
+
+def _copy(p, dst, src, types):
+    for target, source, ty in zip(dst, src, types, strict=True):
+        if target == source:
+            continue
+        if ty.startswith("tensor"):
+            shape = list(map(int, ty[7:-1].split("x")[:-1]))
+            p.emit("COPY", target, source, desc=dict(shape=shape, arity=1))
         else:
-            ir_lines.append(f"    {op}")
-
-    ir_lines.extend(["  }", "}"])
-    return "\n".join(ir_lines) + "\n", "\n".join(asm_lines) + "\n"
+            p.emit("MOV", target, source, flags=1)
 
 
-def _eval_cmpi(pred: str, lhs: Any, rhs: Any) -> Any:
-    ops = {
-        "slt": lambda a, b: a < b,
-        "sle": lambda a, b: a <= b,
-        "sgt": lambda a, b: a > b,
-        "sge": lambda a, b: a >= b,
-        "eq": lambda a, b: a == b,
-        "ne": lambda a, b: a != b,
-    }
-    return ops[pred](lhs, rhs)
+def _encode(p, fn, plan):
+    regions = iter(op for op in fn.body.ops if op.opcode in ("tt.for", "tt.if"))
+    stack, offsets = [], {}
+    for node in plan:
+        name, src = node["op"], node["src"]
+        if name in ("LOOP", "IF"):
+            attrs = next(regions).attrs
+            targets = node["dst"]
+            if name == "LOOP":
+                _copy(p, targets, src[3:], attrs["types"])
+                seq = range(attrs["start"], attrs["end"], attrs["step"])
+                p.emit("LOOP", node["iv"], imm=len(seq), desc=dict(start=seq.start, step=seq.step))
+            else:
+                p.emit("BR", a=src[0], flags=2)
+            stack.append((name, targets, attrs["types"], len(p.code) - 1))
+            continue
+        if name == "YIELD":
+            branch, targets, types, pc = stack.pop()
+            _copy(p, targets, src, types)
+            if branch == "LOOP":
+                p.emit("ENDLOOP")
+            else:
+                if branch == "IF":
+                    stack.append(("ELSE", targets, types, len(p.code)))
+                    p.emit("BR")
+                p.code[pc] = replace(p.code[pc], imm=len(p.code))
+            continue
+        op = fn.body.ops[node["id"]]
+        a = op.attrs
+        dst = node["dst"][0] if node["dst"] else 0
+        tensor = op.result and isinstance(op.result.ty, TensorType)
+        if tensor:
+            offsets[id(op.result)] = dst
+        if name in ("DMA.LD.2D", "DMA.ST.2D"):
+            load = name == "DMA.LD.2D"
+            ty = op.result.ty if load else op.operands[-1].ty
+            p.emit(
+                name,
+                dst if load else src[-1],
+                desc=dict(
+                    binding=op.operands[0].name[1:],
+                    coords=src if load else src[:-1],
+                    shape=ty.shape,
+                    other=a.get("other", 0.0),
+                ),
+            )
+        elif name == "GET_PID":
+            p.emit(name, dst, imm="xyz".index(a["axis"]))
+        elif name == "VRANGE":
+            p.emit(name, dst, imm=a["start"], desc=dict(shape=op.result.ty.shape))
+        elif name == "MOV" and src:
+            p.emit(name, dst, src[0], flags=1)
+        elif name in ("MOV", "VFILL"):
+            desc = dict(value=a.get("value", 0))
+            if tensor:
+                desc["shape"] = op.result.ty.shape
+            p.emit(name, dst, desc=desc)
+        elif name == "MXU.MATMUL":
+            p.emit(name, dst, *src, desc=dict(shape=op.result.ty.shape, width=op.operands[0].ty.shape[1]))
+        elif tensor:
+            inputs = [getattr(v.ty, "shape", None) for v in op.operands]
+            regs = {str(j): True for j, shape in enumerate(inputs) if shape is None}
+            p.emit(
+                name,
+                dst,
+                *src,
+                desc=dict(arity=len(src), inputs=inputs, registers=regs, shape=op.result.ty.shape),
+            )
+        else:
+            p.emit(
+                name, dst, *src, desc=dict(predicate="cmp" + a["predicate"].lstrip("s")) if name == "CMP" else {}
+            )
+    p.emit("HALT")
+    return offsets
 
 
 @dataclass
@@ -205,7 +205,7 @@ class CompiledTileProgram:
     vmem_offsets: dict[int, int]
     total_vmem_bytes: int
     npuir: str
-    npuasm: str
+    binary: Binary
     npu_pass_trace: list[PassSnapshot]
     constexprs: dict[str, Any]
     python_source: str
@@ -214,6 +214,10 @@ class CompiledTileProgram:
     ttir: str
     ttir_pass_trace: list[PassSnapshot]
     last_sim_stats: TileProgramStats | None = None
+
+    @property
+    def npuasm(self):
+        return disassemble(self.binary)
 
     @property
     def name(self) -> str:
@@ -246,210 +250,8 @@ class CompiledTileProgram:
         if any(runtime_args[i] != value for i, value in self.scalars):
             raise ValueError("Static tile loop arguments changed. Recompile for the new dimensions.")
 
-        args = dict(zip(self.runtime_param_names, runtime_args, strict=True))
-        buffers: dict[str, np.ndarray] = {}
-        torch_outputs: dict[str, Any] = {}
-        written = {
-            op.operands[0].name.lstrip("%")
-            for op in self.module.function.body.ops
-            if op.opcode == "tt.store_tile"
-        }
-        for key, shape in self.buffer_shapes.items():
-            arg = args[key]
-            validate_matrix_buffer(arg)
-            if tuple(arg.shape) != shape:
-                raise ValueError(f"Expected static shape {shape} for {key}")
-            arr, orig_torch = NPURuntime._to_host_f32(arg)
-            buffers[key] = arr
-            if orig_torch is not None and key in written:
-                torch_outputs[key] = orig_torch
-
-        # Protect inputs if any output aliases an input buffer.
-        for out_key in written:
-            if any(k != out_key and np.may_share_memory(buffers[out_key], buffers[k]) for k in buffers):
-                buffers[out_key] = buffers[out_key].copy()
-
-        hw = self.hw
-        engine = EventEngine(hw.num_cores, trace=trace, dma_channels=hw.dma_channels,
-                             dma_queue_depth=hw.dma_queue_depth)
-        mxu_cycles = vpu_cycles = hbm_read = hbm_written = 0
-        ops = self.module.function.body.ops
-        params_by_id = {id(p): p.name.lstrip("%") for p in self.module.function.params}
-        prog_idx = 0
-
-        for pid_x in range(g[0]):
-            for pid_y in range(g[1]):
-                for pid_z in range(g[2]):
-                    core = prog_idx % hw.num_cores
-                    prog_idx += 1
-                    tile_tag = (pid_x, pid_y)
-                    env: dict[int, Any] = {}
-                    for p in self.module.function.params:
-                        pname = p.name.lstrip("%")
-                        env[id(p)] = buffers[pname] if pname in buffers else args[pname]
-
-                    for op in ops:
-                        opc = op.opcode
-                        if opc == "tt.return":
-                            break
-                        if opc == "tt.get_program_id":
-                            axis = op.attrs["axis"]
-                            env[id(op.result)] = {"x": pid_x, "y": pid_y, "z": pid_z}[axis]
-                        elif opc == "arith.constant":
-                            val = op.attrs["value"]
-                            if isinstance(op.result.ty, TensorType):
-                                dtype = np.float32 if op.result.ty.elem_type == F32 else np.int32
-                                env[id(op.result)] = np.full(op.result.ty.shape, val, dtype=dtype)
-                            else:
-                                env[id(op.result)] = float(val) if op.result.ty == F32 else int(val)
-                        elif opc == "tt.make_range":
-                            env[id(op.result)] = np.arange(op.attrs["start"], op.attrs["end"], dtype=np.int32)
-                        elif opc == "tt.zeros":
-                            env[id(op.result)] = np.zeros(op.result.ty.shape, dtype=np.float32)
-                        elif opc == "tt.full":
-                            env[id(op.result)] = np.full(op.result.ty.shape, float(op.attrs["value"]), dtype=np.float32)
-                        elif opc == "tt.splat":
-                            val = env[id(op.operands[0])]
-                            dtype = np.float32 if op.result.ty.elem_type == F32 else np.int32
-                            env[id(op.result)] = np.full(op.result.ty.shape, val, dtype=dtype)
-                        elif opc == "tt.broadcast":
-                            src = env[id(op.operands[0])]
-                            env[id(op.result)] = np.broadcast_to(src, op.result.ty.shape).copy()
-                        elif opc == "tt.load_tile":
-                            ptr_name = params_by_id[id(op.operands[0])]
-                            buf = buffers[ptr_name]
-                            coords = [int(env[id(idx)]) for idx in op.operands[1:]]
-                            shape = op.result.ty.shape
-                            other = float(op.attrs.get("other", 0.0))
-                            tile = np.full(shape, other, dtype=np.float32)
-                            src_slices, dst_slices = [], []
-                            valid_elems = 1
-                            for c, sz, dim in zip(coords, shape, buf.shape, strict=True):
-                                s0 = max(0, c)
-                                s1 = min(dim, c + sz)
-                                d0 = s0 - c
-                                d1 = d0 + max(0, s1 - s0)
-                                src_slices.append(slice(s0, max(s0, s1)))
-                                dst_slices.append(slice(d0, d1))
-                                valid_elems *= max(0, s1 - s0)
-                            if valid_elems:
-                                tile[tuple(dst_slices)] = buf[tuple(src_slices)]
-                            nbytes = valid_elems * 4
-                            hbm_read += nbytes
-                            cycles = hw.dma_startup_cycles + math.ceil(nbytes / hw.dma_bytes_per_cycle) if nbytes else 0
-                            if cycles:
-                                ready = engine.load(core, "npu.dma_load_tile", cycles, tile=tile_tag, nbytes=nbytes)
-                                engine.wait(core, ready, tile=tile_tag)
-                            env[id(op.result)] = tile
-                        elif opc == "tt.store_tile":
-                            ptr_name = params_by_id[id(op.operands[0])]
-                            buf = buffers[ptr_name]
-                            coords = [int(env[id(idx)]) for idx in op.operands[1:-1]]
-                            val = np.asarray(env[id(op.operands[-1])], dtype=np.float32)
-                            src_slices, dst_slices = [], []
-                            valid_elems = 1
-                            for c, sz, dim in zip(coords, val.shape, buf.shape, strict=True):
-                                d0 = max(0, c)
-                                d1 = min(dim, c + sz)
-                                s0 = d0 - c
-                                s1 = s0 + max(0, d1 - d0)
-                                dst_slices.append(slice(d0, max(d0, d1)))
-                                src_slices.append(slice(s0, s1))
-                                valid_elems *= max(0, d1 - d0)
-                            if valid_elems:
-                                buf[tuple(dst_slices)] = val[tuple(src_slices)]
-                            nbytes = valid_elems * 4
-                            hbm_written += nbytes
-                            cycles = hw.dma_startup_cycles + math.ceil(nbytes / hw.dma_bytes_per_cycle) if nbytes else 0
-                            if cycles:
-                                engine.issue(core, "DMA_ST", "npu.dma_store_tile", cycles, tile=tile_tag, nbytes=nbytes)
-                        elif opc == "tt.dot":
-                            a = env[id(op.operands[0])]
-                            b = env[id(op.operands[1])]
-                            out = np.matmul(a, b, dtype=np.float32)
-                            m, k = a.shape
-                            n = b.shape[1]
-                            cycles = math.ceil(m * n * k / (hw.mxu_dim * hw.mxu_dim))
-                            mxu_cycles += cycles
-                            engine.issue(core, "MXU", "npu.mxu_tile_matmul", cycles, tile=tile_tag)
-                            env[id(op.result)] = out
-                        elif opc == "tt.trans":
-                            src = env[id(op.operands[0])]
-                            out = np.ascontiguousarray(src.T)
-                            cycles = math.ceil(out.size / hw.vpu_width)
-                            vpu_cycles += cycles
-                            engine.issue(core, "VPU", "npu.dma_transpose", cycles, tile=tile_tag)
-                            env[id(op.result)] = out
-                        elif opc in ("arith.addi", "arith.subi", "arith.muli", "arith.shli", "arith.divsi", "arith.remsi"):
-                            a, b = env[id(op.operands[0])], env[id(op.operands[1])]
-                            env[id(op.result)] = {
-                                "arith.addi": lambda x, y: x + y,
-                                "arith.subi": lambda x, y: x - y,
-                                "arith.muli": lambda x, y: x * y,
-                                "arith.shli": lambda x, y: x << y,
-                                "arith.divsi": lambda x, y: x // y,
-                                "arith.remsi": lambda x, y: x % y,
-                            }[opc](a, b)
-                        elif opc == "arith.cmpi":
-                            a, b = env[id(op.operands[0])], env[id(op.operands[1])]
-                            env[id(op.result)] = _eval_cmpi(op.attrs["predicate"], a, b)
-                        elif opc in VPU_OPS:
-                            npu_name = VPU_OPS[opc].removeprefix("npu.vpu_")
-                            vals = [env[id(x)] for x in op.operands]
-                            with np.errstate(all="ignore"):
-                                if npu_name.startswith("reduce_"):
-                                    fn_red = {
-                                        "reduce_sum": np.sum,
-                                        "reduce_mean": np.mean,
-                                        "reduce_max": np.max,
-                                        "reduce_min": np.min,
-                                    }[npu_name]
-                                    reduced = fn_red(vals[0], axis=-1, keepdims=True).astype(np.float32)
-                                    res = (
-                                        reduced
-                                        if reduced.shape == op.result.ty.shape
-                                        else np.broadcast_to(reduced, op.result.ty.shape).copy()
-                                    )
-                                elif npu_name == "select":
-                                    cond = vals[0]
-                                    mask = cond if cond.dtype == np.bool_ else (cond != 0.0)
-                                    res = np.where(mask, vals[1], vals[2]).astype(np.float32)
-                                else:
-                                    res = np.asarray(_VPU[npu_name](*vals), dtype=np.float32)
-                            numel = op.result.ty.numel if isinstance(op.result.ty, TensorType) else 1
-                            cycles = math.ceil(numel / hw.vpu_width)
-                            if npu_name.startswith("reduce_"):
-                                cycles += max(1, (min(vals[0].shape[-1], hw.vpu_width) - 1).bit_length())
-                            vpu_cycles += cycles
-                            engine.issue(core, "VPU", VPU_OPS[opc], cycles, tile=tile_tag)
-                            env[id(op.result)] = res
-                        else:
-                            raise ValueError(f"Unsupported tile operation {opc}")
-
-        for key in written:
-            dest = args[key]
-            if key in torch_outputs:
-                import torch
-                torch_outputs[key].copy_(torch.from_numpy(buffers[key]).to(device=torch_outputs[key].device))
-            elif isinstance(dest, np.ndarray) and dest is not buffers[key]:
-                dest[...] = buffers[key]
-
-        clocks = engine.core_cycles
-        self.last_sim_stats = TileProgramStats(
-            total_cycles=max(clocks, default=0),
-            core_cycles=clocks,
-            grid=g,
-            programs_executed=prog_idx,
-            mxu_compute_cycles=mxu_cycles,
-            vpu_compute_cycles=vpu_cycles,
-            hbm_bytes_read=hbm_read,
-            hbm_bytes_written=hbm_written,
-            vmem_used_bytes=self.total_vmem_bytes,
-            vmem_capacity_bytes=hw.vmem_size_bytes,
-            dma_queue_stall_cycles=engine.queue_stalls,
-            resource_stats=engine.resource_stats,
-            timeline=engine.timeline,
-        )
+        sim = NPUSimulator().load_binary(self.binary).bind_inputs(*runtime_args)
+        self.last_sim_stats = sim.run(grid=g, trace=trace)
         return self.last_sim_stats
 
 
@@ -476,20 +278,32 @@ def lower_tile_program(
         cfg = hw
 
     fn = module.function
-    for op in fn.body.ops:
-        if op.opcode not in _SUPPORTED_TILE_OPS:
-            raise ValueError(f"Unsupported explicit tile operation: {op.opcode}")
-    if not any(op.opcode == "tt.store_tile" for op in fn.body.ops):
+    outputs = sorted({op.operands[0].name[1:] for op in fn.body.ops if op.opcode == "tt.store_tile"})
+    if not outputs:
         raise ValueError("Explicit tile program requires at least one store_tile")
-
-    offsets, peak_bytes = _allocate_tile_vmem(fn.body.ops, cfg.vmem_size_bytes)
-    npuir, npuasm = _emit_tile_ir_and_asm(module, offsets, peak_bytes, cfg)
+    source = _source(fn, cfg)
+    plan = json.loads(_run(source, "--select-tiles"))
+    npuir, peak_bytes = plan["ir"], plan["bytes"]
     buffer_shapes = {
         p.name.lstrip("%"): p.ty.shape
         for p in fn.params
         if isinstance(p.ty, TensorType) and isinstance(p.ty.elem_type, PointerType)
     }
-    scalars = tuple((i, p.attrs["tt.specialized"]) for i, p in enumerate(fn.params) if "tt.specialized" in p.attrs)
+    scalars = tuple(
+        (i, p.attrs["tt.specialized"]) for i, p in enumerate(fn.params) if "tt.specialized" in p.attrs
+    )
+    names = [v.name[1:] for v in fn.params]
+    program = machine(
+        fn.name,
+        cfg,
+        names,
+        outputs,
+        peak_bytes,
+        "tile",
+        shapes=buffer_shapes,
+        scalars={names[idx]: value for idx, value in scalars},
+    )
+    offsets = _encode(program, fn, plan["ops"])
     artifacts.pop("tile_launch", None)
     return CompiledTileProgram(
         module=module,
@@ -500,7 +314,7 @@ def lower_tile_program(
         vmem_offsets=offsets,
         total_vmem_bytes=peak_bytes,
         npuir=npuir,
-        npuasm=npuasm,
-        npu_pass_trace=[PassSnapshot("ttir.lower_tile_program", npuir)],
+        binary=program.encode(),
+        npu_pass_trace=[PassSnapshot("ttir.tile", source), PassSnapshot("npu.select_tiles", npuir)],
         **artifacts,
     )

@@ -1,7 +1,7 @@
 """Target configuration and the VLIW emitter's decoded MLIR operands.
 
 The native dialect owns all SSA transformations and physical placement.
-These objects carry the final schedule across the simulator ABI.
+The ISA encoder consumes these schedules before binary serialization.
 """
 
 from __future__ import annotations

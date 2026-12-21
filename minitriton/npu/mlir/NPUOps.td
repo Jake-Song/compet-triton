@@ -150,3 +150,20 @@ def StoreOp : NPU_Op<"dma_store"> {
   let hasVerifier = 1;
   let arguments = (ins Tile:$input, StrAttr:$hbm);
 }
+
+// Explicit multidimensional tile SSA. These operations participate in scf
+// regions before physical VMEM allocation and instruction selection.
+class TileCompute<string name> : NPU_Op<name> {
+  let arguments = (ins Variadic<AnyType>:$inputs, StrAttr:$kind);
+  let results = (outs AnyType:$result);
+}
+def TileComputeOp : TileCompute<"tile_compute">;
+def TileLoadOp : TileCompute<"dma_load_tile">;
+def TileTransposeOp : TileCompute<"tile_transpose">;
+def TileProductOp : NPU_Op<"mxu_tile_matmul"> {
+  let arguments = (ins Matrix:$lhs, Matrix:$rhs, StrAttr:$kind);
+  let results = (outs Matrix:$result);
+}
+def TileStoreOp : NPU_Op<"dma_store_tile"> {
+  let arguments = (ins Variadic<AnyType>:$inputs, StrAttr:$kind);
+}

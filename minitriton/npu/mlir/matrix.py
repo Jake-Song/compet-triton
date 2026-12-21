@@ -67,6 +67,8 @@ class MatMulCost:
     multicast: bool = False
     multicast_saved_bytes: int = 0
     prefetch_distance: int = 0
+    hbm_wait_cycles: int = 0
+    link_wait_cycles: int = 0
 
     @property
     def total_cycles(self) -> int:

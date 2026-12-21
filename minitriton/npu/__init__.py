@@ -1,5 +1,6 @@
 """MiniTriton NPU Backend (TPU/NPU-style SRAM + DMA + VPU + VLIW target)."""
 
+from mininpu import NPUSimulator, assemble, disassemble
 from minitriton.npu.codegen import emit_npu_assembly
 from minitriton.npu.compiler import CompiledNPUKernel, compile_npu_kernel, compile_npu_ttir_module
 from minitriton.npu.events import NPUEvent, NPUResourceStats
@@ -11,6 +12,9 @@ from minitriton.npu.simulator import NPURuntime, NPUSimStats
 from minitriton.npu.sram import NPUSRAMConfig
 
 __all__ = [
+    "NPUSimulator",
+    "assemble",
+    "disassemble",
     "BufferLifetime",
     "CompiledNPUKernel",
     "NPUEvent",

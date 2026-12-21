@@ -58,7 +58,7 @@ def is_canonical_gemm_tile(module: Module) -> bool:
     dots = [op for op in ops if op.opcode == "tt.dot"]
     if not dots:
         return False
-    if any(op.opcode in ("tt.trans", "tt.full", "arith.select", "arith.cmpi") or op.opcode.startswith("tt.reduce_")
+    if any(op.opcode in ("tt.for", "tt.if", "tt.trans", "tt.full", "arith.select", "arith.cmpi") or op.opcode.startswith("tt.reduce_")
            for op in ops):
         return False
     zeros = [op for op in ops if op.opcode == "tt.zeros"]

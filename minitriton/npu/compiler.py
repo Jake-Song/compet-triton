@@ -5,13 +5,19 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 
+from mininpu import Binary, disassemble
 from minitriton.conversion.tile_program import CompiledTileProgram, lower_tile_program
 from minitriton.conversion.tiles import is_canonical_gemm_tile, lift_tiles
-from minitriton.conversion.ttir_to_matmul import CompiledDSLMatMul, MatrixOptions, lower_dot, validate_matrix_buffer
+from minitriton.conversion.ttir_to_matmul import (
+    CompiledDSLMatMul,
+    MatrixOptions,
+    lower_dot,
+    validate_matrix_buffer,
+)
 from minitriton.frontend.ast_to_ttir import ParamSpec, parse_python_to_raw_ttir
 from minitriton.ir.ops import Module
 from minitriton.ir.types import TensorType
-from minitriton.npu.codegen import emit_npu_assembly
+from minitriton.npu.codegen import vector_program
 from minitriton.npu.ir import NPUModule, NPUTargetConfig, VectorMemoryPlan
 from minitriton.npu.matmul_npu import NPUMatMulHWConfig
 from minitriton.npu.passes import run_npu_pipeline
@@ -37,10 +43,14 @@ class CompiledNPUKernel:
 
     # Artifacts shared by both NPU frontends.
     npu_pass_trace: list[PassSnapshot]
-    npuasm: str
+    binary: Binary
     last_sim_stats: NPUSimStats | None = None
     # A whole-tensor VPU kernel dispatches one vector block per row.
     row_shapes: dict[str, tuple[int, ...]] | None = None
+
+    @property
+    def npuasm(self):
+        return disassemble(self.binary)
 
     @property
     def name(self) -> str:
@@ -92,8 +102,6 @@ class CompiledNPUKernel:
                     validate_matrix_buffer(arg)
                     if tuple(arg.shape) != self.row_shapes[name]:
                         raise ValueError(f"Expected static shape {self.row_shapes[name]} for {name}")
-                    runtime_args[i] = arg.reshape(-1)
-            g = (next(shape[0] for shape in self.row_shapes.values() if len(shape) == 2), 1, 1)
         stats = NPURuntime().execute(self, g, runtime_args, trace=trace)
         self.last_sim_stats = stats
         return stats
@@ -105,6 +113,7 @@ def emit_vector_kernel(
     runtime_param_names: list[str],
     constexprs: dict[str, Any],
     *,
+    row_shapes=None,
     python_source: str = "",
     python_ast: str = "",
     raw_ttir: str = "",
@@ -112,6 +121,10 @@ def emit_vector_kernel(
     ttir_pass_trace: list[PassSnapshot] | None = None,
 ) -> CompiledNPUKernel:
     """Package the verified NPU schedule identically for both frontends."""
+    program = vector_program(module, runtime_param_names)
+    if row_shapes:
+        count = next(shape[0] for shape in row_shapes.values() if len(shape) == 2)
+        program.header.update(shapes=row_shapes, grid=count)
     return CompiledNPUKernel(
         ir=module,
         runtime_param_names=runtime_param_names,
@@ -122,7 +135,8 @@ def emit_vector_kernel(
         ttir=ttir,
         ttir_pass_trace=ttir_pass_trace or [],
         npu_pass_trace=snapshots,
-        npuasm=emit_npu_assembly(module),
+        binary=program.encode(),
+        row_shapes=row_shapes,
     )
 
 
@@ -168,11 +182,11 @@ def _lower_ttir(module: Module, npu_config: DSLTarget, reuse: bool, options: Mat
     if npu_config is not None and not isinstance(npu_config, NPUTargetConfig):
         raise TypeError("Vector kernels require NPUTargetConfig")
     mod, trace = run_npu_pipeline(module, target=npu_config, reuse_intermediate_buffers=reuse)
-    kernel = emit_vector_kernel(mod, trace, [p.name.lstrip("%") for p in module.function.params], **artifacts)
-    kernel.row_shapes = {op.operands[0].name.lstrip("%"): op.operands[0].ty.shape
+    row_shapes = {op.operands[0].name.lstrip("%"): op.operands[0].ty.shape
                          for op in module.function.body.ops if op.opcode in ("tt.load", "tt.store")
                          and isinstance(op.operands[0].ty, TensorType) and not op.operands[0].defining_op} or None
-    return kernel
+    return emit_vector_kernel(mod, trace, [p.name.lstrip("%") for p in module.function.params],
+                              row_shapes=row_shapes, **artifacts)
 
 
 def compile_npu_ttir_module(
@@ -201,6 +215,11 @@ def compile_npu_kernel(
 ) -> DSLKernel:
     """Compile a MiniTriton DSL kernel through TTIR and the native NPU passes."""
     fe = parse_python_to_raw_ttir(fn, runtime_params, constexprs)
+    if any(op.opcode in ("tt.for", "tt.if") for op in fe.raw_ttir_module.function.body.ops):
+        raw = fe.raw_ttir_module
+        return _lower_ttir(raw, npu_config, reuse_intermediate_buffers, options,
+                           constexprs=dict(constexprs), python_source=fe.python_source,
+                           python_ast=fe.ast_dump, raw_ttir=raw.dump(), ttir=raw.dump(), ttir_pass_trace=[])
     ttir, pm = run_ttir_pipeline(fe.raw_ttir_module)
     return _lower_ttir(
         ttir, npu_config, reuse_intermediate_buffers, options, constexprs=dict(constexprs),

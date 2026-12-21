@@ -1,5 +1,6 @@
 """MiniTriton: Educational NPU compiler and CPU simulator."""
 
+from mininpu import NPUSimulator, assemble, disassemble
 from minitriton import language
 from minitriton.compiler import JITFunction, jit
 from minitriton.ir.matmul_ir import MatMulIR, SwizzleEncoding, analyze_sram_bank_conflicts
@@ -21,6 +22,9 @@ from minitriton.npu.matmul_npu import (
 from minitriton.passes import fuse_ttir_kernels
 
 __all__ = [
+    "NPUSimulator",
+    "assemble",
+    "disassemble",
     "BufferLifetime",
     "CompiledNPUKernel",
     "CompiledNPUMatMul",

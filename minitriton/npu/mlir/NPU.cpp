@@ -5,6 +5,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -606,6 +607,7 @@ LogicalResult compile(ModuleOp m) {
                                {"weight_packing", c.weightPacking}, {"multicast", c.multicast},
                                {"multicast_saved_bytes", c.multicastSaved}, {"prefetch_distance", c.prefetch},
                                {"hbm_service_cycles", c.hbmService},
+                               {"hbm_wait_cycles", c.hbmWait}, {"link_wait_cycles", c.linkWait},
                                {"noc_bytes", c.nocBytes}, {"busiest_link_cycles", c.busiestLink},
                                {"dma_wait_stall_cycles", c.wait},
                                {"epilogue_cycles", c.epilogue}, {"store_cycles", c.store},
@@ -627,6 +629,7 @@ int main(int argc, char **argv) {
   ctx.getOrLoadDialect<arith::ArithDialect>();
   ctx.getOrLoadDialect<linalg::LinalgDialect>();
   ctx.getOrLoadDialect<math::MathDialect>();
+  ctx.getOrLoadDialect<scf::SCFDialect>();
   ctx.getOrLoadDialect<tensor::TensorDialect>();
   auto input = llvm::MemoryBuffer::getSTDIN();
   if (!input)
@@ -634,6 +637,8 @@ int main(int argc, char **argv) {
   auto module = parseSourceString<ModuleOp>((*input)->getBuffer(), &ctx);
   if (!module || failed(verify(*module)))
     return 1;
+  if (argc == 2 && StringRef(argv[1]) == "--select-tiles")
+    return failed(npu::selectTiles(*module));
   if (argc == 2 && StringRef(argv[1]) == "--compile")
     return failed(compile(*module));
   if (argc == 2 && StringRef(argv[1]) == "--lower-graph") {
@@ -643,7 +648,7 @@ int main(int argc, char **argv) {
       return 1;
     return failed(npu::exportGraph(*module));
   } else if (argc != 1) {
-    llvm::errs() << "usage: npu-opt [--compile|--lower-graph] < kernel.mlir\n";
+    llvm::errs() << "usage: npu-opt [--compile|--lower-graph|--select-tiles] < kernel.mlir\n";
     return 1;
   }
   module->print(llvm::outs());

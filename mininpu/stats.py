@@ -1,0 +1,185 @@
+from dataclasses import dataclass, field, replace
+
+from .events import NPUEvent, NPUResourceStats
+
+
+@dataclass(frozen=True)
+class NPUSimStats:
+    blocks_executed: int
+    vliw_cycles: int
+    unpipelined_cycles: int
+    dma_bytes_read: int
+    dma_bytes_written: int
+    vpu_vector_ops: int
+    vmem_used_bytes: int
+    vmem_capacity_bytes: int
+    spill_storage_bytes: int = 0
+    spill_bytes_written: int = 0
+    spill_bytes_read: int = 0
+    spill_cycles: int = 0
+    input_reread_bytes: int = 0
+    bank_read_stall_cycles: int = 0
+    bank_write_stall_cycles: int = 0
+    dma_queue_stall_cycles: int = 0
+    resource_stats: tuple[NPUResourceStats, ...] = ()
+    timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
+
+    @property
+    def pipeline_speedup(self) -> float:
+        return self.unpipelined_cycles / max(1, self.vliw_cycles)
+
+
+@dataclass(frozen=True)
+class NPUMatMulStats:
+    total_cycles: int
+    mxu_compute_cycles: int
+    bank_conflict_stall_cycles: int
+    dma_wait_stall_cycles: int
+    bank_conflicts_a: int
+    bank_conflicts_b: int
+    vmem_used_bytes: int
+    vmem_capacity_bytes: int
+    num_stages: int
+    swizzled: bool
+    epilogue_cycles: int = 0
+    store_cycles: int = 0
+    core_cycles: tuple[int, ...] = ()
+    core_tile_counts: tuple[int, ...] = ()
+    split_k: int = 1
+    reduction_cycles: int = 0
+    reduction_bytes: int = 0
+    shared_sram_used_bytes: int = 0
+    shared_load_cycles: int = 0
+    shared_bytes_read: int = 0
+    memory_policy: str = "direct"
+    hbm_bytes_read: int = 0
+    hbm_bytes_written: int = 0
+    useful_macs: int = 0
+    executed_macs: int = 0
+    mxu_tiles: int = 0
+    bank_padding_bytes: int = 0
+    bank_write_stall_cycles: int = 0
+    input_reuse: str = "none"
+    vmem_reused_bytes: int = 0
+    dma_queue_stall_cycles: int = 0
+    a_loads: int = 0
+    b_loads: int = 0
+    output_stages: int = 1
+    output_wait_cycles: int = 0
+    core_mapping: str = "linear"
+    hbm_wait_cycles: int = 0
+    link_wait_cycles: int = 0
+    noc_bytes: int = 0
+    noc_routing: str = "xy"
+    weight_packing: bool = False
+    multicast: bool = False
+    multicast_saved_bytes: int = 0
+    prefetch_distance: int = 0
+    resource_stats: tuple[NPUResourceStats, ...] = ()
+    timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
+
+    @property
+    def useful_mac_ratio(self) -> float:
+        return self.useful_macs / max(1, self.executed_macs)
+
+    @property
+    def load_imbalance_cycles(self) -> int:
+        return self.total_cycles - min(self.core_cycles, default=self.total_cycles)
+
+    @property
+    def mxu_utilization(self) -> float:
+        cores = len(self.core_cycles) or 1
+        return self.mxu_compute_cycles / max(1, self.total_cycles * cores)
+
+
+@dataclass(frozen=True)
+class TileProgramStats:
+    total_cycles: int
+    core_cycles: tuple[int, ...]
+    grid: tuple[int, int, int]
+    programs_executed: int
+    mxu_compute_cycles: int
+    vpu_compute_cycles: int
+    hbm_bytes_read: int
+    hbm_bytes_written: int
+    vmem_used_bytes: int
+    vmem_capacity_bytes: int
+    dma_queue_stall_cycles: int = 0
+    bank_read_stall_cycles: int = 0
+    bank_write_stall_cycles: int = 0
+    resource_stats: tuple[NPUResourceStats, ...] = ()
+    timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class GraphStats:
+    stages: tuple
+
+    @property
+    def total_cycles(self) -> int:
+        return sum(s.total_cycles if hasattr(s, "total_cycles") else s.vliw_cycles for s in self.stages)
+
+    @property
+    def hbm_bytes_read(self) -> int:
+        return sum(s.hbm_bytes_read if hasattr(s, "hbm_bytes_read") else s.dma_bytes_read for s in self.stages)
+
+    @property
+    def hbm_bytes_written(self) -> int:
+        return sum(
+            s.hbm_bytes_written if hasattr(s, "hbm_bytes_written") else s.dma_bytes_written for s in self.stages
+        )
+
+    @property
+    def dma_queue_stall_cycles(self) -> int:
+        return sum(s.dma_queue_stall_cycles for s in self.stages)
+
+    @property
+    def bank_read_stall_cycles(self) -> int:
+        return sum(
+            s.bank_conflict_stall_cycles if hasattr(s, "bank_conflict_stall_cycles") else s.bank_read_stall_cycles
+            for s in self.stages
+        )
+
+    @property
+    def bank_write_stall_cycles(self) -> int:
+        return sum(s.bank_write_stall_cycles for s in self.stages)
+
+    @property
+    def vmem_used_bytes(self) -> int:
+        return max((s.vmem_used_bytes for s in self.stages), default=0)
+
+    @property
+    def vmem_capacity_bytes(self) -> int:
+        return max((s.vmem_capacity_bytes for s in self.stages), default=0)
+
+    @property
+    def resource_stats(self) -> tuple[NPUResourceStats, ...]:
+        totals: dict[tuple[int | None, str], list[int]] = {}
+        offset = 0
+        for s in self.stages:
+            for r in s.resource_stats:
+                key = (r.core, r.resource)
+                if key not in totals:
+                    totals[key] = [0, 0]
+                totals[key][0] += r.busy_cycles
+                totals[key][1] = max(totals[key][1], r.available_cycle + offset)
+            offset += s.total_cycles if hasattr(s, "total_cycles") else s.vliw_cycles
+        return tuple(NPUResourceStats(core, unit, busy, avail) for (core, unit), (busy, avail) in totals.items())
+
+    @property
+    def timeline(self):
+        offset = 0
+        events = []
+        for s in self.stages:
+            for e in s.timeline:
+                events.append(
+                    replace(
+                        e,
+                        issue_cycle=e.issue_cycle + offset,
+                        start_cycle=e.start_cycle + offset,
+                        end_cycle=e.end_cycle + offset,
+                        ready_cycle=e.ready_cycle + offset,
+                    )
+                )
+            offset += s.total_cycles if hasattr(s, "total_cycles") else s.vliw_cycles
+        return tuple(events)

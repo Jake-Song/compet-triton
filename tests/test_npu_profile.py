@@ -105,22 +105,29 @@ def test_top_k_reorders_predictions_and_exports_only_evaluated_trials(tmp_path):
                  num_stages=2, core_mapping="auto")
     shape = (65, 96, 83)
     static = mt.compile_npu_matmul(*shape, cost_model=True, **fixed)
+    assert static.tuning_summary is None
+    assert [(c.core_mapping, c.total_cycles) for c in static.cost_candidates] == [
+        ("compact", 4272), ("linear", 4656), ("snake", 4660)
+    ]
+    # A preference inside the slack window deliberately moves linear ahead
+    # of compact. Exercise tuning's reordering independently of model error.
+    fixed["hints"] = mt.MatMulHints(core_mapping="linear", slack_percent=10)
+    hinted = mt.compile_npu_matmul(*shape, cost_model=True, **fixed)
     tuned = mt.compile_npu_matmul(*shape, autotune_top_k=2, **fixed)
     full = mt.compile_npu_matmul(*shape, autotune=True, **fixed)
-    assert static.tuning_summary is None
-    assert static.cost_candidates == tuned.cost_candidates == full.cost_candidates
+    assert hinted.cost_candidates == tuned.cost_candidates == full.cost_candidates
     assert full.tuning_summary.evaluated_count == 3
     assert tuned.last_stats is None
     summary = tuned.tuning_summary
     assert (summary.evaluated_count, summary.candidate_count, summary.winner_predicted_rank) == (2, 3, 2)
     assert (summary.baseline_cycles, summary.winner_cycles) == (4656, 4272)
     assert summary.speedup == 4656 / 4272
-    assert tuned.estimated_cost == full.estimated_cost == static.cost_candidates[1]
+    assert tuned.estimated_cost == full.estimated_cost == static.cost_candidates[0]
     assert tuned.grid.core_mapping == "compact"
     assert [t.predicted_rank for t in tuned.autotune_results] == [2, 1]
     assert all(not t.stats.timeline for t in tuned.autotune_results)
-    assert tuned.autotune_results[0].prediction_error_pct == pytest.approx(100 * (4032 - 4272) / 4272)
-    assert summary.mean_absolute_error_pct == pytest.approx(50 * (240 / 4272 + 624 / 4656))
+    assert all(t.prediction_error_pct == 0 for t in full.autotune_results)
+    assert summary.mean_absolute_error_pct == 0
     a, b = np.ones((65, 83), "f"), np.ones((83, 96), "f")
     out = np.empty((65, 96), "f")
     stats = tuned.run(a, b, out, trace=True)

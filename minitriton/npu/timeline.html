@@ -224,6 +224,8 @@ function detail(e){
     return;
   }
   const context=[key(e),e.opcode,d.matrix?"타일 ("+tag(e)+")":"블록 "+e.block+" · 번들 "+e.bundle];
+  if(e.pc!=null)context.push("PC "+e.pc+" "+e.instruction);
+  for(const [mode,lo,hi] of e.accesses||[]) context.push(mode+" VMEM [0x"+lo.toString(16)+", 0x"+hi.toString(16)+")");
   if(e.k_tile!==null)context.push("K "+e.k_tile);
   if(e.slot!==null)context.push("입력 슬롯 "+e.slot);
   if(e.output_slot!==null)context.push("출력 슬롯 "+e.output_slot);

@@ -55,6 +55,10 @@ class NPUProgram:
         return self.kernel.npuir
 
     @property
+    def binary(self):
+        return self.kernel.binary
+
+    @property
     def npuasm(self) -> str:
         return self.kernel.npuasm
 
@@ -70,7 +74,8 @@ class NPUProgram:
         a, b, *bias = inputs
         if isinstance(self.kernel, CompiledNPUKernel):
             out = a.new_empty(a.shape)
-            block = self.kernel.ir.block_size
+            from mininpu import Program
+            block = Program.decode(self.binary).header["block"]
             self.kernel.launch((a.numel() + block - 1) // block, [*inputs, out, a.numel()], trace=trace)
             return spec.unflatten([out])
         out = a.new_empty((a.shape[0], b.shape[1]))
