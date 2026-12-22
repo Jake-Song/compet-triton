@@ -9,3 +9,4 @@ build/
 *.egg-info/
 /trends/
 /mininpu/_native*.so*
+.vscode/
