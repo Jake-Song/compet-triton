@@ -10,6 +10,8 @@ def machine(name, hw, args, outputs, vmem, counters, **extra):
     config = asdict(hw)
     if config.get("pe_dataflow") == "throughput":
         del config["pe_dataflow"]  # Keep the original v1 default encoding.
+    if config.get("pe_mac") == "mul_add":
+        del config["pe_mac"]
     return Program(
         dict(name=name, hw=config, args=args, outputs=outputs, vmem=vmem, counters=counters, **extra)
     )

@@ -23,6 +23,7 @@ class NPUSimulator:
 
     def __init__(self, hw_config=None):
         self.config = hw_config
+        self._pc_offset = 0
 
     def load_binary(self, binary):
         if isinstance(binary, (str, Path)):
@@ -51,7 +52,7 @@ class NPUSimulator:
             return data.astype(np.float16, copy=False)
         return data
 
-    def _run_entries(self, trace, max_steps, on_pe_update):
+    def _run_entries(self, trace, max_steps, on_pe_update, check_bits, reference_only=False):
         # Linked entry points have local PCs. Launch fences make intermediate
         # HBM bindings ready for the next entry, even across different grids.
         arrays = {}
@@ -73,13 +74,19 @@ class NPUSimulator:
             out = np.empty(entry["shape"], np.float32)
             child = NPUSimulator(self.config)
             child.program, child.h = part, part.header
+            child._pc_offset = start
             child.bind_inputs({**bound, output: out})
             callback = None
             if on_pe_update is not None:
                 def callback(update, offset=start):
                     on_pe_update(update._replace(pc=update.pc + offset))
 
-            record = child.run(grid=entry["grid"], trace=trace, max_steps=max_steps, on_pe_update=callback)
+            if reference_only:
+                out = child.reference(grid=entry["grid"], max_steps=max_steps)[output]
+                record = None
+            else:
+                record = child.run(grid=entry["grid"], trace=trace, max_steps=max_steps,
+                                   on_pe_update=callback, check_bits=check_bits)
             if trace:
                 self.history.extend((core, pc + start, op, operands) for core, pc, op, operands in child.history)
                 record = replace(
@@ -94,6 +101,8 @@ class NPUSimulator:
                 if last_use[key] == j and key not in self.h["outputs"]:
                     arrays.pop(key, None)
         self.mem = arrays
+        if reference_only:
+            return {k: arrays[k] for k in self.h["outputs"]}
         return GraphStats(tuple(records))
 
     def _bind(self):
@@ -103,6 +112,8 @@ class NPUSimulator:
             config.update(asdict(self.config))
         if config.get("pe_dataflow", "throughput") not in PE_DATAFLOWS:
             raise ValueError(f"pe_dataflow must be one of {PE_DATAFLOWS}")
+        if config.get("pe_mac", "mul_add") not in ("mul_add", "fma"):
+            raise ValueError("pe_mac must be 'mul_add' or 'fma'")
         validate_dma(config.get("dma_channels", 1), config.get("dma_queue_depth", 0))
         if config.get("sram"):
             NPUSRAMConfig(**config["sram"])
@@ -157,27 +168,7 @@ class NPUSimulator:
             self.packed[name] = tiles.transpose(0, 2, 1, 3).copy()
         return config
 
-    def run(self, *, grid=1, trace=False, max_steps=10_000_000, on_pe_update=None):
-        """Stream PEUpdate values to an optional callback in instruction issue order."""
-        if type(trace) is not bool:
-            raise ValueError("trace must be boolean")
-        if on_pe_update is not None and not callable(on_pe_update):
-            raise TypeError("on_pe_update must be callable")
-        if "entries" in self.h:
-            return self._run_entries(trace, max_steps, on_pe_update)
-        try:
-            from . import _native
-        except ImportError as exc:
-            raise RuntimeError("Build the C++ simulator with make -C mininpu") from exc
-        config = self._bind()
-        observe = None
-        if on_pe_update is not None and self.h["counters"] != "vector":
-            if config.get("pe_dataflow", "throughput") == "throughput":
-                raise ValueError("on_pe_update requires output_stationary or weight_stationary")
-
-            def observe(*fields):
-                on_pe_update(PEUpdate(*fields))
-
+    def _prepare(self, grid):
         grid = self.h.get("grid", grid)
         g = (grid,) if isinstance(grid, int) else tuple(grid)
         if not 1 <= len(g) <= 3 or any(int(n) <= 0 for n in g):
@@ -185,13 +176,61 @@ class NPUSimulator:
         self.grid = g + (1,) * (3 - len(g))
         if self.h["counters"] == "vector" and self.grid[1:] != (1, 1):
             raise ValueError("Contiguous vector kernels require a 1D grid")
+        return self._bind()
+
+    def reference(self, *, grid=1, max_steps=10_000_000):
+        """Compute expected outputs by name, without running native code or modifying bindings."""
+        from ._replay import Replay
+
+        ref = NPUSimulator(self.config)
+        ref.program, ref.h, ref.bindings = self.program, self.h, self.bindings
+        if "entries" in self.h:
+            return ref._run_entries(False, max_steps, None, False, reference_only=True)
+        config = ref._prepare(grid)
+        return Replay(ref, config, max_steps, self._pc_offset).finish()
+
+    def run(self, *, grid=1, trace=False, max_steps=10_000_000, on_pe_update=None, check_bits=False):
+        """Optionally stream PEUpdate records and check numeric writebacks and output bits."""
+        if type(trace) is not bool:
+            raise ValueError("trace must be boolean")
+        if type(check_bits) is not bool:
+            raise ValueError("check_bits must be boolean")
+        if on_pe_update is not None and not callable(on_pe_update):
+            raise TypeError("on_pe_update must be callable")
+        if "entries" in self.h:
+            return self._run_entries(trace, max_steps, on_pe_update, check_bits)
+        try:
+            from . import _native
+        except ImportError as exc:
+            raise RuntimeError("Build the C++ simulator with make -C mininpu") from exc
+        config = self._prepare(grid)
+        detailed = config.get("pe_dataflow", "throughput") != "throughput"
+        if check_bits:
+            from ._replay import Replay
+
+            reference = Replay(self, config, max_steps, self._pc_offset, verify_pe=detailed)
+        observe = None
+        if (on_pe_update is not None or (check_bits and detailed)) and self.h["counters"] != "vector":
+            if not detailed:
+                raise ValueError("on_pe_update requires output_stationary or weight_stationary")
+
+            def observe(*fields):
+                update = PEUpdate(*fields)
+                if check_bits:
+                    reference.check_pe(update)
+                if on_pe_update is not None:
+                    on_pe_update(update)
+
         try:
             result = _native.run(
                 self.h, self.program.code, config, self.mem, self.packed,
                 int(self.length) if self.length is not None else -1, trace, self.grid, max_steps, observe,
+                reference.check if check_bits else None,
             )
         except _native.HazardError as exc:
             raise HazardError(str(exc)) from exc
+        if check_bits:
+            expected = reference.finish(self.mem)
         self.history = result.pop("history") if trace else None
         self._stats = self._decode_stats(config, SimpleNamespace(**result))
         for name in self.h["outputs"]:
@@ -199,9 +238,20 @@ class NPUSimulator:
             if hasattr(dst, "detach"):
                 import torch
 
-                dst.copy_(torch.from_numpy(self.mem[name]).to(device=dst.device, dtype=dst.dtype))
+                if self.h.get("dtypes", {}).get(name) == "bf16":
+                    # The DMA already rounded these values. A second numerical
+                    # conversion in torch would remap the BF16 NaN bit pattern.
+                    raw = (self.mem[name].view(np.uint32) >> 16).astype(np.uint16)
+                    src = torch.from_numpy(raw.view(np.int16)).view(torch.bfloat16)
+                else:
+                    src = torch.from_numpy(self.mem[name])
+                dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
             elif dst is not None:
                 dst[...] = self.mem[name]
+            if check_bits and dst is not None:
+                from .reference import assert_bit_exact
+
+                assert_bit_exact(dst, expected[name], name=f"Output {name}")
         return self.stats()
 
     def stats(self):

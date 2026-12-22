@@ -33,7 +33,21 @@ inline Int byteWidth(Type type) {
   return words(type) * 4;
 }
 
+// Typed numerical transfers use a wider register representation. Set the
+// quiet bit explicitly before widening an sNaN to preserve its sign/payload.
+// Raw DMA and vector bitcasts operate on the original storage bits.
+inline Number numericLane(float x) {
+  uint32_t bits;
+  std::memcpy(&bits, &x, 4);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    bits |= 0x00400000u;
+    std::memcpy(&x, &bits, 4);
+  }
+  return x;
+}
+
 inline float narrow(float x, Type type) {
+  if (std::isnan(x) && (type == Type::F16 || type == Type::BF16)) return fpResult(x);
   if (!std::isfinite(x) || x == 0) return x;
   if (type == Type::BF16) {
     uint32_t bits;
@@ -68,7 +82,7 @@ inline Number readLane(const float *data, Int n, Type type) {
     std::memcpy(&value, data + n, sizeof(value));
     return value;
   }
-  return data[n];
+  return numericLane(data[n]);
 }
 
 inline void writeLane(float *data, Int n, Type type, Number x) {
@@ -98,7 +112,7 @@ struct Buffer {
     if (type == Type::I64) return static_cast<const Int *>(array.data())[n];
     if (type == Type::I32) return static_cast<const int32_t *>(array.data())[n];
     if (type == Type::I1) return static_cast<const bool *>(array.data())[n];
-    return static_cast<const float *>(array.data())[n];
+    return numericLane(static_cast<const float *>(array.data())[n]);
   }
   void write(Int n, Number x) {
     if (type == Type::I64) static_cast<Int *>(array.mutable_data())[n] = integer(x, type);

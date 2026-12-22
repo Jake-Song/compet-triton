@@ -9,11 +9,12 @@ static Int routing(const py::dict &h) {
 }
 
 Machine::Machine(py::dict header, py::list instructions, py::dict cfg, py::dict mem, py::dict packed,
-                 Int length, bool trace, py::object onPEUpdate)
+                 Int length, bool trace, py::object onPEUpdate, py::object onResult)
     : h(header), mem(mem), packed(packed), hw(hardware(cfg)),
       clock(hw, fabricSpec(cfg, num(cfg, "num_cores", 1)), routing(h), num(cfg, "num_cores", 1),
             num(cfg, "dma_channels", 1), num(cfg, "dma_queue_depth")),
-      timeline(trace), onPEUpdate(std::move(onPEUpdate)), cores(num(cfg, "num_cores", 1)),
+      timeline(trace), onPEUpdate(std::move(onPEUpdate)), onResult(std::move(onResult)),
+      cores(num(cfg, "num_cores", 1)),
       length(length), block(num(h, "block")),
       vpuLatency(num(cfg, "vpu_op_latency")), sharedCapacity(num(cfg, "shared_sram_bytes")) {
   auto bytes = num(h, "vmem"), spill = num(h, "spill");
@@ -225,10 +226,11 @@ PYBIND11_MODULE(_native, m) {
   py::register_exception<Hazard>(m, "HazardError", PyExc_RuntimeError);
   py::register_exception<Overflow>(m, "MemoryError", PyExc_MemoryError);
   m.def("run", [](py::dict h, py::list code, py::dict cfg, py::dict mem, py::dict packed, Int length,
-                  bool trace, Shape grid, Int limit, py::object onPEUpdate) {
+                  bool trace, Shape grid, Int limit, py::object onPEUpdate, py::object onResult) {
     if (num(cfg, "num_cores", 1) <= 0 || num(cfg, "dma_channels", 1) <= 0 ||
         num(cfg, "dma_channels", 1) > 256)
       throw std::invalid_argument("Invalid core or DMA channel count");
-    return Machine(h, code, cfg, mem, packed, length, trace, std::move(onPEUpdate)).run(grid, limit);
+    return Machine(h, code, cfg, mem, packed, length, trace, std::move(onPEUpdate),
+                   std::move(onResult)).run(grid, limit);
   });
 }

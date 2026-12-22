@@ -62,7 +62,7 @@ class NPUProgram:
     def npuasm(self) -> str:
         return self.kernel.npuasm
 
-    def __call__(self, *inputs: torch.Tensor, trace: bool = False):
+    def __call__(self, *inputs: torch.Tensor, trace: bool = False, check_bits: bool = False):
         if _shapes(inputs) != self.shapes:
             raise ValueError(f"Program was compiled for static shapes {self.shapes}")
         from minitriton.conversion.linalg_graph import CompiledGraph
@@ -70,16 +70,17 @@ class NPUProgram:
         inputs = _bind(self.bindings, inputs)
         spec = self.exported.call_spec.out_spec
         if isinstance(self.kernel, CompiledGraph):
-            return spec.unflatten(self.kernel.run(inputs, trace=trace))
+            return spec.unflatten(self.kernel.run(inputs, trace=trace, check_bits=check_bits))
         a, b, *bias = inputs
         if isinstance(self.kernel, CompiledNPUKernel):
             out = a.new_empty(a.shape)
             from mininpu import Program
             block = Program.decode(self.binary).header["block"]
-            self.kernel.launch((a.numel() + block - 1) // block, [*inputs, out, a.numel()], trace=trace)
+            self.kernel.launch((a.numel() + block - 1) // block, [*inputs, out, a.numel()],
+                               trace=trace, check_bits=check_bits)
             return spec.unflatten([out])
         out = a.new_empty((a.shape[0], b.shape[1]))
-        self.kernel.run(a, b, out, bias=bias[0] if bias else None, trace=trace)
+        self.kernel.run(a, b, out, bias=bias[0] if bias else None, trace=trace, check_bits=check_bits)
         return spec.unflatten([out])
 
 

@@ -293,6 +293,7 @@ class CompiledTileProgram:
         sync: bool = True,
         *,
         trace: bool = False,
+        check_bits: bool = False,
     ) -> TileProgramStats:
         if isinstance(grid, int):
             g = (grid, 1, 1)
@@ -312,7 +313,7 @@ class CompiledTileProgram:
             raise ValueError("Static tile loop arguments changed. Recompile for the new dimensions.")
 
         sim = NPUSimulator().load_binary(self.binary).bind_inputs(*runtime_args)
-        self.last_sim_stats = sim.run(grid=g, trace=trace)
+        self.last_sim_stats = sim.run(grid=g, trace=trace, check_bits=check_bits)
         return self.last_sim_stats
 
 

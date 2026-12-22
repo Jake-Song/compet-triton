@@ -13,7 +13,8 @@ class PEUpdate(NamedTuple):
     """One register update. Coordinates and cycle are local to the MXU instruction.
 
     A weight shift has m=-1 and only b, n and k are meaningful payloads.
-    For a MAC, partial_out = partial_in + a*b in FP32. The prior ISA
+    For a MAC, partial_out = partial_in + a*b in FP32. pe_mac selects
+    separate mul/add rounding or a single fused rounding. The prior ISA
     accumulator is added after the array drains, outside these updates.
     """
 

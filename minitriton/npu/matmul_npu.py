@@ -58,10 +58,13 @@ class NPUMatMulHWConfig:
     dma_queue_depth: int = 0
     fabric: NPUFabricConfig | None = None
     pe_dataflow: Literal["throughput", "output_stationary", "weight_stationary"] = "throughput"
+    pe_mac: Literal["mul_add", "fma"] = "mul_add"
 
     def __post_init__(self):
         if self.pe_dataflow not in PE_DATAFLOWS:
             raise ValueError(f"pe_dataflow must be one of {PE_DATAFLOWS}")
+        if self.pe_mac not in ("mul_add", "fma"):
+            raise ValueError("pe_mac must be 'mul_add' or 'fma'")
 
 
 def validate_tile(tile):
@@ -270,13 +273,14 @@ class CompiledNPUMatMul:
     def npuasm(self):
         return disassemble(self.binary)
 
-    def run(self, a: Any, b: Any, c: Any, *, bias: Any = None, trace: bool = False,
+    def run(self, a: Any, b: Any, c: Any, *, bias: Any = None, trace: bool = False, check_bits: bool = False,
             on_pe_update: Callable[[PEUpdate], None] | None = None) -> NPUMatMulStats:
         """Retain instruction timings with trace=True or stream array values with on_pe_update."""
         sim = NPUSimulator().load_binary(self.binary)
         if ("bias" in sim.h["args"]) != (bias is not None):
             raise ValueError("Expected bias shape matching the compiled program")
-        stats = sim.bind_inputs(A=a, B=b, C=c, bias=bias).run(trace=trace, on_pe_update=on_pe_update)
+        sim.bind_inputs(A=a, B=b, C=c, bias=bias)
+        stats = sim.run(trace=trace, on_pe_update=on_pe_update, check_bits=check_bits)
         self.last_stats = stats
         return stats
 

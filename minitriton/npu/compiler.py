@@ -83,7 +83,7 @@ class CompiledNPUKernel:
         return self.ir.memory_plan
 
     def launch(self, grid: tuple[int, ...] | int, runtime_args: list[Any], sync: bool = True,
-               *, trace: bool = False) -> NPUSimStats:
+               *, trace: bool = False, check_bits: bool = False) -> NPUSimStats:
         """Execute VLIW bundles. Set trace=True to retain per-instruction resource timings."""
         if isinstance(grid, int):
             g = (grid, 1, 1)
@@ -107,7 +107,7 @@ class CompiledNPUKernel:
                         raise ValueError(f"Expected static shape {self.row_shapes[name]} for {name}")
         elif g[1:] != (1, 1):
             raise ValueError("Contiguous vector kernels require a 1D grid")
-        stats = NPURuntime().execute(self, g, runtime_args, trace=trace)
+        stats = NPURuntime().execute(self, g, runtime_args, trace=trace, check_bits=check_bits)
         self.last_sim_stats = stats
         return stats
 

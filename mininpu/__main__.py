@@ -20,6 +20,7 @@ def main():
             cmd.add_argument("inputs", type=Path, help="NPZ with argument names or model input indices")
             cmd.add_argument("--grid", nargs="+", type=int, default=[1])
             cmd.add_argument("--trace", type=Path)
+            cmd.add_argument("--check-bits", action="store_true", help="Verify results with the integer reference")
         cmd.add_argument("output", type=Path)
     opts = parser.parse_args()
     if opts.action == "asm":
@@ -35,13 +36,15 @@ def main():
                     value = inputs[str(key)]
                     values[key] = value if value.ndim else value.item()
         sim.bind_inputs(values)
-        stats = sim.run(grid=opts.grid, trace=opts.trace is not None)
+        stats = sim.run(grid=opts.grid, trace=opts.trace is not None, check_bits=opts.check_bits)
         with opts.output.open("wb") as f:
             np.savez(f, **{str(key): sim.read_output(key) for key in sim.h["outputs"]})
         if opts.trace:
             opts.trace.write_text(
                 json.dumps(dict(issued=sim.history, events=[asdict(e) for e in stats.timeline]))
             )
+        if opts.check_bits:
+            print("Bit-exact verification passed")
         print("Virtual cycles", stats.total_cycles if hasattr(stats, "total_cycles") else stats.vliw_cycles)
 
 

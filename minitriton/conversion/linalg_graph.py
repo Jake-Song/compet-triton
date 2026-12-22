@@ -118,11 +118,11 @@ class CompiledGraph:
     def total_vmem_bytes(self):
         return max((stage.kernel.total_vmem_bytes for stage in self.stages), default=0)
 
-    def run(self, inputs, *, trace=False):
+    def run(self, inputs, *, trace=False, check_bits=False):
         import torch
 
         sim = NPUSimulator().load_binary(self.binary).bind_inputs(*inputs)
-        self.last_sim_stats = sim.run(trace=trace)
+        self.last_sim_stats = sim.run(trace=trace, check_bits=check_bits)
         return [torch.from_numpy(sim.read_output(key)) for key in self.outputs]
 
 

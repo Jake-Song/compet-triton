@@ -103,7 +103,7 @@ class CompiledDSLMatMul(CompiledNPUMatMul):
         return self.last_stats
 
     def launch(self, grid: int | tuple[int, ...], runtime_args: list[Any], sync: bool = True,
-               *, trace: bool = False) -> NPUMatMulStats:
+               *, trace: bool = False, check_bits: bool = False) -> NPUMatMulStats:
         if self.tile_launch:
             self.tile_launch.validate(grid, runtime_args)
         elif grid not in (1, (1,), (1, 1), (1, 1, 1)):
@@ -112,7 +112,7 @@ class CompiledDSLMatMul(CompiledNPUMatMul):
         a, b, out, *bias = (args[name] for name in self.operands)
         for buffer in (a, b, out, *bias):
             validate_matrix_buffer(buffer)
-        return self.run(a, b, out, bias=bias[0] if bias else None, trace=trace)
+        return self.run(a, b, out, bias=bias[0] if bias else None, trace=trace, check_bits=check_bits)
 
 
 def lower_dot(module: Module, hw: NPUMatMulHWConfig, options: MatrixOptions, **artifacts) -> CompiledDSLMatMul | None:

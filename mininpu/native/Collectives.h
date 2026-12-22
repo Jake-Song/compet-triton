@@ -39,13 +39,15 @@ inline Number identity(const string &op, Type type) {
 }
 
 inline Number combine(const string &op, Number a, Number b, Type type) {
-  if (op == "min") return std::isnan(b) ? b : std::min(a, b);
-  if (op == "max") return std::isnan(b) ? b : std::max(a, b);
+  if ((op == "min" || op == "max") && (std::isnan(a) || std::isnan(b)))
+    return std::numeric_limits<float>::quiet_NaN();
+  if (op == "min") return std::min(a, b);
+  if (op == "max") return std::max(a, b);
   if (op == "any") return a || b;
   if (op == "all") return a && b;
   Number value = op == "prod" ? a*b : a+b;
   if (type == Type::I32 || type == Type::I64) return integer(value, type);
-  return float(value);
+  return fpResult(float(value));
 }
 
 inline void collective(const string &name, const py::dict &d, const Operand &x,

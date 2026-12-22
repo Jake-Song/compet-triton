@@ -1,13 +1,26 @@
 // One square array per MXU. Microtiles run serially and drain before reuse.
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace npu {
 inline int64_t ceilRatio(int64_t n, int64_t d) { return n ? 1 + (n - 1) / d : 0; }
 
 enum class PEDataflow : int64_t { Throughput, OutputStationary, WeightStationary };
+
+// Arithmetic NaNs have a fixed encoding. Raw copies and vector bitcasts retain their bits.
+inline float fpResult(float x) {
+  return std::isnan(x) ? std::numeric_limits<float>::quiet_NaN() : x;
+}
+
+// The simulator is built with -ffp-contract=off. Only an explicit FMA may
+// carry extra product bits across the adder.
+inline float mac32(float x, float y, float sum, bool fused) {
+  return fpResult(fused ? std::fma(x, y, sum) : x * y + sum);
+}
 
 struct PEWork {
   int64_t cycles, tiles, wavefront, preload;
@@ -48,7 +61,7 @@ inline int64_t streamPEs(int64_t rows, int64_t cols, int64_t length, Tick tick) 
 // K fragments. MXU.MMA adds the old VMEM accumulator once after draining.
 template <bool Weights, class ReadA, class ReadB, class Observe>
 PEWork runPEArray(int64_t dim, int64_t m, int64_t n, int64_t k, ReadA readA, ReadB readB,
-                  float *result, Observe observe) {
+                  float *result, bool fused, Observe observe) {
   int64_t height = Weights ? k : m, length = Weights ? m : k;
   std::vector<PE> cells(std::min(dim, height) * std::min(dim, n));
   PEWork work{};
@@ -83,7 +96,7 @@ PEWork runPEArray(int64_t dim, int64_t m, int64_t n, int64_t k, ReadA readA, Rea
           pe.b = i ? cells[p - cols].b : readB(q, c);
         }
         float before = pe.sum;
-        pe.sum += pe.a * pe.b;
+        pe.sum = mac32(pe.a, pe.b, before, fused);
         observe(work.cycles + t, i, j, r, c, q, pe.a, pe.b, before, pe.sum);
         if (Weights ? i == rows - 1 : s == length - 1) result[r * n + c] = pe.sum;
       });

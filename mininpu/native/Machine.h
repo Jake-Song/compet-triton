@@ -210,6 +210,10 @@ inline Hardware hardware(const py::dict &cfg) {
     hw.dataflow = PEDataflow::WeightStationary;
   else if (flow != "throughput")
     throw std::invalid_argument("Invalid pe_dataflow");
+  auto mac = strval(cfg, "pe_mac", "mul_add");
+  if (mac != "mul_add" && mac != "fma")
+    throw std::invalid_argument("Invalid pe_mac");
+  hw.fused = mac == "fma";
   if (!hw.layout.valid() ||
       std::min({hw.mxu, hw.vpu, hw.bandwidth, hw.sharedBandwidth, hw.linkBandwidth}) < 1 ||
       std::max({hw.mxu, hw.vpu, hw.startup, hw.linkStartup, hw.bankPenalty}) > INT32_MAX ||
@@ -224,7 +228,7 @@ class Machine {
   Hardware hw;
   MatrixEngine clock;
   Timeline timeline;
-  py::object onPEUpdate;
+  py::object onPEUpdate, onResult;
   Counters stats;
   std::vector<Instruction> code;
   std::vector<Core> cores;
@@ -238,6 +242,16 @@ class Machine {
   py::dict job;
   py::list accesses;
   Core &core() { return cores.at(cid); }
+
+  // Only verification runs cross the Python boundary. Copy logical elements
+  // before VMEM is recycled, omitting any physical padding between rows.
+  void report(const float *src, Int rows, Int cols, Int pitch) {
+    if (onResult.is_none()) return;
+    Array out(rows * cols);
+    for (Int r = 0; r < rows; ++r)
+      std::copy_n(src + r * pitch, cols, out.mutable_data() + r * cols);
+    onResult(cid, pc, out);
+  }
 
   // All VMEM spans include physical row padding. Pending inputs prohibit any
   // access. Pending output stores prohibit overwriting their accumulator.
@@ -313,7 +327,7 @@ class Machine {
 
 public:
   Machine(py::dict header, py::list instructions, py::dict cfg, py::dict mem, py::dict packed, Int length,
-          bool trace, py::object onPEUpdate);
+          bool trace, py::object onPEUpdate, py::object onResult);
   py::dict run(Shape grid, Int limit);
 };
 } // namespace npu

@@ -15,6 +15,7 @@ struct Hardware {
   int64_t mxu, vpu, startup, bandwidth, bankPenalty, sharedBandwidth, linkStartup, linkBandwidth;
   BankLayout layout;
   PEDataflow dataflow = PEDataflow::Throughput;
+  bool fused = false;
 
   int64_t dma(int64_t bytes) const { return bytes ? startup + ceilRatio(bytes, bandwidth) : 0; }
   int64_t vector(int64_t count) const { return ceilRatio(count, vpu); }

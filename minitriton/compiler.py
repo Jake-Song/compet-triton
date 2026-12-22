@@ -174,10 +174,11 @@ class JITFunction:
         def launcher(*args: Any, **kwargs: Any) -> DSLKernel:
             kw = dict(kwargs)
             trace = kw.pop("trace", False) if "trace" not in self.sig.parameters else False
+            check_bits = kw.pop("check_bits", False) if "check_bits" not in self.sig.parameters else False
             runtime_specs, runtime_vals, constexprs, npu_config, options, reuse = self._bind(args, kw)
             compiled = self._get_or_compile(runtime_specs, constexprs, npu_config, options, reuse)
             resolved_grid = grid(constexprs) if callable(grid) else grid
-            compiled.launch(resolved_grid, runtime_vals, trace=trace)
+            compiled.launch(resolved_grid, runtime_vals, trace=trace, check_bits=check_bits)
             return compiled
 
         return launcher

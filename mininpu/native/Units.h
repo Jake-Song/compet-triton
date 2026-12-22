@@ -68,14 +68,14 @@ void Machine::mxu(const Instruction &i) {
       for (Int r = 0; r < m; ++r) {
         float x = readA(r, t);
         for (Int col = 0; col < n; ++col)
-          partial[r * n + col] += x * row[col];
+          partial[r * n + col] = mac32(x, row[col], partial[r * n + col], hw.fused);
       }
     }
   } else {
     auto execute = [&](auto observe) {
       if (hw.dataflow == PEDataflow::WeightStationary)
-        return runPEArray<true>(hw.mxu, m, n, k, readA, readB, partial.data(), observe);
-      return runPEArray<false>(hw.mxu, m, n, k, readA, readB, partial.data(), observe);
+        return runPEArray<true>(hw.mxu, m, n, k, readA, readB, partial.data(), hw.fused, observe);
+      return runPEArray<false>(hw.mxu, m, n, k, readA, readB, partial.data(), hw.fused, observe);
     };
     // Trace values only on explicit request. Normal instruction tracing has
     // constant space per MXU issue and no Python calls in the inner loop.
@@ -88,8 +88,10 @@ void Machine::mxu(const Instruction &i) {
   for (Int r = 0; r < m; ++r)
     for (Int col = 0; col < n; ++col) {
       auto &v = dst[r * pitch + col];
-      v = (i.flags & 1 || i.op == "MXU.MMA" ? v : 0.f) + partial[r * n + col];
+      float part = partial[r * n + col];
+      v = (i.flags & 1 || i.op == "MXU.MMA") ? fpResult(v + part) : part;
     }
+  report(dst, m, n, pitch);
   stats.macs += m * n * k;
   mark("npu.mxu_matmul", work.bank, 0, 0, -1, {m, n, k});
   ++stats.mxuIssued;
@@ -105,7 +107,8 @@ void Machine::network(const Instruction &i) {
     Int pitch = num(i.d, "pitch");
     for (Int r = 0; r < extent.at(0); ++r)
       for (Int j = 0; j < extent.at(1); ++j)
-        dst[r * pitch + j] += src[r * pitch + j];
+        dst[r * pitch + j] = fpResult(dst[r * pitch + j] + src[r * pitch + j]);
+    report(dst, extent[0], extent[1], pitch);
     count = elements(extent);
   } else {
     count = elements(i.d["shape"].cast<Shape>());
@@ -150,20 +153,23 @@ inline Number scalar(const string &op, Number x, Number y) {
 }
 
 inline float evaluate(const string &name, float x, float y, float z) {
-  if (name == "add") return x + y;
-  if (name == "sub") return x - y;
-  if (name == "mul") return x * y;
-  if (name == "div") return x / y;
-  if (name == "fma") return x * y + z;
+  if (name == "add") return fpResult(x + y);
+  if (name == "sub") return fpResult(x - y);
+  if (name == "mul") return fpResult(x * y);
+  if (name == "div") return fpResult(x / y);
+  if (name == "fma") return mac32(x, y, z, true);
   if (name == "pow") return std::pow(x, y);
-  if (name == "max") return std::isnan(y) ? y : std::max(x, y);
-  if (name == "maxnum") return std::fmax(x, y);
-  if (name == "min") return std::isnan(y) ? y : std::min(x, y);
+  if (name == "max") return fpResult(std::isnan(y) ? y : std::max(x, y));
+  if (name == "maxnum") {
+    if (x == 0 && y == 0) return std::signbit(x) ? y : x;
+    return fpResult(std::fmax(x, y));
+  }
+  if (name == "min") return fpResult(std::isnan(y) ? y : std::min(x, y));
   if (name == "select") return x != 0 ? y : z;
   if (name == "abs") return std::abs(x);
   if (name == "neg") return -x;
-  if (name == "sqrt") return std::sqrt(x);
-  if (name == "rsqrt") return 1.f / std::sqrt(x);
+  if (name == "sqrt") return fpResult(std::sqrt(x));
+  if (name == "rsqrt") return fpResult(1.f / std::sqrt(x));
   if (name == "exp") return std::exp(x);
   if (name == "log") return std::log(x);
   if (name == "sin") return std::sin(x);
@@ -180,16 +186,16 @@ inline float evaluate(const string &name, float x, float y, float z) {
   if (name == "log2") return std::log2(x);
   if (name == "expm1") return std::expm1(x);
   if (name == "log1p") return std::log1p(x);
-  if (name == "reciprocal") return 1.f / x;
-  if (name == "floor") return std::floor(x);
-  if (name == "ceil") return std::ceil(x);
-  if (name == "round") return std::nearbyint(x);
-  if (name == "trunc") return std::trunc(x);
-  if (name == "sign") return std::isnan(x) ? x : float((x > 0) - (x < 0));
+  if (name == "reciprocal") return fpResult(1.f / x);
+  if (name == "floor") return fpResult(std::floor(x));
+  if (name == "ceil") return fpResult(std::ceil(x));
+  if (name == "round") return fpResult(std::nearbyint(x));
+  if (name == "trunc") return fpResult(std::trunc(x));
+  if (name == "sign") return std::isnan(x) ? fpResult(x) : float((x > 0) - (x < 0));
   if (name == "isinf") return std::isinf(x);
   if (name == "isnan") return std::isnan(x);
   if (name == "atan2") return std::atan2(x, y);
-  if (name == "fmod") return std::fmod(x, y);
+  if (name == "fmod") return fpResult(std::fmod(x, y));
   if (name == "tanh") return std::tanh(x);
   if (name == "sigmoid") {
     float mag = std::exp(-std::abs(x));
@@ -220,6 +226,7 @@ void Machine::vector(const Instruction &i) {
       writeLane(lane, 0, type, value);
     }
     regs[i.dst] = readLane(lane, 0, type);
+    if (type == Type::F32 || type == Type::BF16 || type == Type::F16) report(lane, 1, 1, 1);
     return;
   }
   if (d.contains("stride")) {
@@ -231,6 +238,7 @@ void Machine::vector(const Instruction &i) {
     for (Int r = 0; r < m; ++r)
       for (Int j = 0; j < n; ++j)
         dst[r * pitch + j] = evaluate(name, src[r * pitch + j], bias ? y[column ? j : r * n + j] : value, 0);
+    report(dst, m, n, pitch);
     mark(bias ? "npu.vpu_bias" : "npu.vpu_relu");
     core().chain = clock.epilogue(cid, m * n, num(d, "overlap"), core().chain);
     return;
@@ -339,6 +347,7 @@ void Machine::vector(const Instruction &i) {
   } else {
     for (Int j = 0; j < n; ++j) writeLane(dst, j, type, result[j]);
   }
+  if (type == Type::F32 || type == Type::BF16 || type == Type::F16) report(dst, 1, n, n);
   auto read = hw.bankPenalty * contiguous(hw.layout, sources, n, false, hw.vpu);
   auto write = hw.bankPenalty * contiguous(hw.layout, {i.dst}, n, true, hw.vpu);
   auto cycles = vpuLatency + count + read + write;

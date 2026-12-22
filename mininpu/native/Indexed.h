@@ -41,6 +41,7 @@ struct IndexMap {
 };
 
 inline Number atomicResult(const string &op, Type type, Number old, Number value, Number replacement) {
+  if (op == "ATOMIC.ADD" && type == Type::F32) return fpResult(float(old) + float(value));
   if (op == "ATOMIC.ADD") return old + value;
   if (op == "ATOMIC.MIN") return std::min(old, value);
   if (op == "ATOMIC.MAX") return std::max(old, value);
