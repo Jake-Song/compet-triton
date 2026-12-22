@@ -5,8 +5,6 @@ import torch
 
 import minitriton as mt
 
-pytest.importorskip("iree.compiler")
-
 from examples.npu_frontends import Add, Projection, add
 
 
@@ -273,3 +271,27 @@ def test_projection_frontends_share_native_schedule():
     assert kernel.total_vmem_bytes == graph.kernel.total_vmem_bytes
     assert stats == graph.kernel.last_stats
     assert stats.timeline == graph.kernel.last_stats.timeline
+
+
+def test_one_mlir_context_and_direct_module_handoff(monkeypatch):
+    from minitriton._mlir import ir, native
+    from minitriton.npu.mlir import lower_model
+    from minitriton.ir.linalg import gemm_module, optimize
+
+    def reject_text(*args):
+        pytest.fail("The imported Linalg module must stay in memory")
+
+    monkeypatch.setattr(native, "run_text", reject_text)
+    assert native.llvm_version == "20.1.2"
+    with ir.Context() as ctx:
+        for op in ("torch.aten.matmul", "linalg.matmul", "npu.matmul"):
+            assert ctx.is_registered_operation(op)
+        module = gemm_module(((8, 16), (16, 4)), "none")
+        optimize(module)
+        before = str(module)
+        assert lower_model(module)["stages"][0]["op"] == "npu.matmul"
+        assert str(module) == before
+
+    data = inputs()
+    program = mt.compile_torch(Projection(), *data, autotune_top_k=2)
+    torch.testing.assert_close(program(*data), Projection()(*data), atol=1e-4, rtol=1e-4)

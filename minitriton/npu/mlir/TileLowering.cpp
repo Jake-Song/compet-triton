@@ -120,7 +120,7 @@ struct Allocator {
 };
 } // namespace
 
-LogicalResult selectTiles(ModuleOp m) {
+LogicalResult selectTiles(ModuleOp m, llvm::raw_ostream &out) {
   Allocator a;
   auto functions = m.getOps<func::FuncOp>();
   if (!llvm::hasSingleElement(functions)) return m.emitError("expected one tile program");
@@ -133,7 +133,7 @@ LogicalResult selectTiles(ModuleOp m) {
   std::string text;
   llvm::raw_string_ostream os(text);
   m.print(os);
-  llvm::outs() << llvm::json::Value(llvm::json::Object{
+  out << llvm::json::Value(llvm::json::Object{
       {"ops", std::move(a.plan)}, {"bytes", a.peak}, {"ir", os.str()}}) << "\n";
   return success();
 }

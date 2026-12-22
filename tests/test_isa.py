@@ -149,7 +149,6 @@ assert not any(k.startswith(('minitriton', 'torch', 'iree')) for k in sys.module
 
 def test_graph_linked_image_and_transpose():
     torch = pytest.importorskip("torch")
-    pytest.importorskip("iree.compiler")
 
     class Model(torch.nn.Module):
         def forward(self, x, w, bias):

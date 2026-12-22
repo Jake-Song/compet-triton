@@ -1,6 +1,6 @@
 """Static FP32 Linalg patterns for PyTorch to NPU conversion."""
 
-from iree.compiler import ir, passmanager
+from minitriton._mlir import ir, passmanager
 
 
 def optimize(module: ir.Module) -> None:

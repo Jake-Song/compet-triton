@@ -114,12 +114,9 @@ def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=N
     if tile is not None and (not isinstance(tile, tuple) or len(tile) != (1 if vector else 3)
                              or any(type(d) is not int or d <= 0 for d in tile)):
         raise ValueError("Expected positive tile dimensions (BLOCK_SIZE,) or (BM, BN, BK)")
-    try:
-        from iree.compiler import ir
-        from minitriton.frontend.pytorch import import_torch
-        from minitriton.conversion.linalg_to_npu import lower_to_npu
-    except ModuleNotFoundError as exc:
-        raise ImportError("Install the MLIR frontends with uv sync --extra frontends") from exc
+    from minitriton._mlir import ir
+    from minitriton.frontend.pytorch import import_torch
+    from minitriton.conversion.linalg_to_npu import lower_to_npu
 
     with ir.Context() as context:
         module, trace, exported, bindings = import_torch(model, inputs, context)

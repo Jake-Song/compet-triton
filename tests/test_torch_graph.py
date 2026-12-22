@@ -6,8 +6,6 @@ import torch
 import minitriton as mt
 from minitriton.npu.mlir import verify_npu_ir
 
-pytest.importorskip("iree.compiler")
-
 
 def inputs(*shapes):
     rng = torch.Generator().manual_seed(13)

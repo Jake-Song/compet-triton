@@ -191,7 +191,7 @@ static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
 
 // The simulator consumes this flat ABI directly from verified MLIR SSA. No
 // parallel TTIR model graph or parsing of human-readable MLIR is required.
-LogicalResult exportGraph(ModuleOp module) {
+LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
   auto fn = *module.getOps<func::FuncOp>().begin();
   llvm::DenseMap<Value, int64_t> ids;
   for (Value arg : fn.getArguments()) {
@@ -243,7 +243,7 @@ LogicalResult exportGraph(ModuleOp module) {
   llvm::raw_string_ostream os(ir);
   module.print(os);
   Object plan{{"ir", os.str()}, {"stages", std::move(stages)}, {"outputs", std::move(outputs)}};
-  llvm::outs() << llvm::json::Value(std::move(plan)) << "\n";
+  out << llvm::json::Value(std::move(plan)) << "\n";
   return success();
 }
 } // namespace npu

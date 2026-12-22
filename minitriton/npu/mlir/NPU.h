@@ -12,9 +12,11 @@
 #include "op-decls.inc"
 
 namespace npu {
-mlir::LogicalResult selectTiles(mlir::ModuleOp module);
+void registerDialects(mlir::DialectRegistry &registry);
+mlir::LogicalResult run(mlir::ModuleOp module, llvm::StringRef mode, llvm::raw_ostream &out);
+mlir::LogicalResult selectTiles(mlir::ModuleOp module, llvm::raw_ostream &out);
 mlir::LogicalResult lowerGraph(mlir::ModuleOp module);
-mlir::LogicalResult exportGraph(mlir::ModuleOp module);
+mlir::LogicalResult exportGraph(mlir::ModuleOp module, llvm::raw_ostream &out);
 mlir::LogicalResult allocateVector(mlir::ModuleOp module);
 mlir::LogicalResult scheduleVector(mlir::ModuleOp module);
 

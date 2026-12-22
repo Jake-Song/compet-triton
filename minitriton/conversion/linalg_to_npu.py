@@ -1,6 +1,6 @@
 """Select a specialized kernel where possible, otherwise lower the entire MLIR graph."""
 
-from iree.compiler import ir
+from minitriton._mlir import ir, native
 
 from minitriton.ir.linalg import gemm_module, optimize
 from minitriton.npu.matmul_npu import MatMulEpilogue, MatMulPolicy, _compile_matmul
@@ -14,9 +14,7 @@ def _match_epilogue(module, shapes):
     for activation in ("none", "relu", "maxnum"):
         pattern = gemm_module(shapes, activation)
         optimize(pattern)
-        if module.operation.is_structurally_equivalent(
-            pattern.operation, ir.OperationEquivalenceFlags.IGNORE_LOCATIONS
-        ):
+        if native.equivalent(module, pattern):
             return MatMulEpilogue(bias, activation)
     return None
 

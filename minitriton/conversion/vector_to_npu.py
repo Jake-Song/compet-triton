@@ -1,6 +1,6 @@
 """Lower structurally matched vector Linalg directly to the NPU dialect."""
 
-from iree.compiler import ir
+from minitriton._mlir import native
 
 from minitriton.ir.linalg import optimize, vector_module
 from minitriton.npu.compiler import emit_vector_kernel
@@ -13,7 +13,7 @@ def lower_vector(module, trace, shapes, block_size, hw):
     affine = len(shapes) == 3
     pattern = vector_module(shapes[0][0], affine)
     optimize(pattern)
-    if not module.operation.is_structurally_equivalent(pattern.operation, ir.OperationEquivalenceFlags.IGNORE_LOCATIONS):
+    if not native.equivalent(module, pattern):
         return None
     names = ("x", "y", "bias", "out") if affine else ("x", "y", "out")
     pattern = "affine_relu" if affine else "add"

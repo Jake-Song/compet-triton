@@ -1,8 +1,8 @@
 """Import the exported FX graph directly. Keep lifted state as MLIR inputs."""
 
 import torch
-from iree.compiler import ir, passmanager
-from iree.compiler.extras.fx_importer import FxImporter
+from minitriton._mlir import ir, passmanager
+from minitriton._mlir.extras.fx_importer import FxImporter
 
 from minitriton.passes.pass_manager import PassSnapshot
 

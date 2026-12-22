@@ -1,4 +1,4 @@
-// Standalone driver keeps the upstream MLIR ABI isolated from IREE.
+// The Python extension and CLI run the same passes on a native module.
 #include "NPU.h"
 #include "MatmulCost.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -11,12 +11,10 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Verifier.h"
-#include "mlir/Parser/Parser.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/JSON.h"
-#include "llvm/Support/MemoryBuffer.h"
 
 using namespace mlir;
 
@@ -27,7 +25,7 @@ static MatmulOp matmul(ModuleOp module) {
   return mm;
 }
 
-// The IREE importer marks only whole functions matched by structural equivalence,
+// The frontend marks only whole functions matched by structural equivalence,
 // including affine maps, body SSA, FP semantics, and argument order. Consume the
 // matched MLIR, including its original argument and result types, in this pass.
 static LogicalResult convertLinalg(ModuleOp m) {
@@ -511,7 +509,7 @@ Object exportPlan(ModuleOp module) {
   return plan;
 }
 
-LogicalResult compile(ModuleOp m) {
+LogicalResult compile(ModuleOp m, llvm::raw_ostream &out) {
   if (!llvm::hasSingleElement(m.getOps<func::FuncOp>()) ||
       !llvm::hasSingleElement((*m.getOps<func::FuncOp>().begin()).getBody()))
     return m.emitError("expected one single-block kernel");
@@ -603,40 +601,33 @@ LogicalResult compile(ModuleOp m) {
     plan["costs"] = std::move(ranking);
   }
   plan["snapshots"] = std::move(snapshots);
-  llvm::outs() << llvm::json::Value(std::move(plan)) << "\n";
+  out << llvm::json::Value(std::move(plan)) << "\n";
   return success();
 }
 } // namespace
 
-int main(int argc, char **argv) {
-  MLIRContext ctx;
-  ctx.getOrLoadDialect<npu::NPUDialect>();
-  ctx.getOrLoadDialect<func::FuncDialect>();
-  ctx.getOrLoadDialect<arith::ArithDialect>();
-  ctx.getOrLoadDialect<linalg::LinalgDialect>();
-  ctx.getOrLoadDialect<math::MathDialect>();
-  ctx.getOrLoadDialect<scf::SCFDialect>();
-  ctx.getOrLoadDialect<tensor::TensorDialect>();
-  auto input = llvm::MemoryBuffer::getSTDIN();
-  if (!input)
-    return 1;
-  auto module = parseSourceString<ModuleOp>((*input)->getBuffer(), &ctx);
-  if (!module || failed(verify(*module)))
-    return 1;
-  if (argc == 2 && StringRef(argv[1]) == "--select-tiles")
-    return failed(npu::selectTiles(*module));
-  if (argc == 2 && StringRef(argv[1]) == "--compile")
-    return failed(compile(*module));
-  if (argc == 2 && StringRef(argv[1]) == "--lower-graph") {
-    PassManager pm(&ctx);
+void npu::registerDialects(DialectRegistry &registry) {
+  registry.insert<npu::NPUDialect, func::FuncDialect, arith::ArithDialect,
+                  linalg::LinalgDialect, math::MathDialect, scf::SCFDialect,
+                  tensor::TensorDialect>();
+}
+
+LogicalResult npu::run(ModuleOp module, StringRef mode, llvm::raw_ostream &out) {
+  if (failed(verify(module)))
+    return failure();
+  if (mode == "--select-tiles")
+    return selectTiles(module, out);
+  if (mode == "--compile")
+    return compile(module, out);
+  if (mode == "--lower-graph") {
+    PassManager pm(module.getContext());
     pm.addPass(std::make_unique<NPUPass<npu::lowerGraph>>());
-    if (failed(pm.run(*module)) || failed(verify(*module)))
-      return 1;
-    return failed(npu::exportGraph(*module));
-  } else if (argc != 1) {
-    llvm::errs() << "usage: npu-opt [--compile|--lower-graph|--select-tiles] < kernel.mlir\n";
-    return 1;
+    if (failed(pm.run(module)) || failed(verify(module)))
+      return failure();
+    return exportGraph(module, out);
   }
-  module->print(llvm::outs());
-  return 0;
+  if (!mode.empty())
+    return module.emitError("unknown npu-opt mode");
+  module.print(out);
+  return success();
 }

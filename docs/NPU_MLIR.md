@@ -2,30 +2,44 @@
 
 MiniTriton의 NPU 백엔드는 [TableGen 연산 정의](../minitriton/npu/mlir/NPUOps.td)와
 [C++ 검증기](../minitriton/npu/mlir/NPUOps.cpp), [MLIR 패스](../minitriton/npu/mlir/NPU.cpp)를 사용한다.
-`npu-opt`가 upstream MLIR에 `npu` dialect를 등록하고, 패스마다 MLIR 검증기를 실행한다.
+Python 바인딩과 `npu-opt`는 같은 C++ 패스와 MLIR 검증기를 사용한다.
 
 ## 빌드와 확인
 
-Linux에서 C++17 컴파일러, Make, LLVM/MLIR 20 개발 헤더와 공유 라이브러리, `mlir-tblgen`이 필요하다.
-아래 명령은 저장소 루트에서 실행한다. Ubuntu에서 `libllvm20`과 빌드 도구가 설치되어 있으면
-개발 패키지를 프로젝트 안에만 풀어서 사용할 수 있다.
+Linux에서 Python 3.11 또는 3.12, C++17 컴파일러, Make, curl과 tar가 필요하다.
+저장소 루트에서 아래 명령을 실행한다. GPU용 PyTorch를 유지하려면 [README](../README.md#설치와-검증)의 CUDA용 동기화 명령을 사용한다.
 
 ```bash
 uv sync --locked --extra dev --extra frontends
+make -C minitriton/npu/mlir
+```
+
+[빌드 스크립트](../minitriton/npu/mlir/build_compiler.py)는 LLVM 20.1.2와 Torch-MLIR 리비전
+`169032010793ee7fe3e305ab920e4119fdfc3b11`의 압축 파일을 내려받아 SHA-256을 확인하고
+`build/src`에 소스를 보관한다. 최초 빌드에는 네트워크가 필요하다. [CMake 설정](../minitriton/npu/mlir/CMakeLists.txt)은
+LLVM 소스에서 버전을 읽고 LLVM과 MLIR의 버전 및 경로를 고정한다. Python 바인딩, Torch-MLIR의
+FX → Linalg 패스, NPU 패스가 같은 `libMLIR`과 `libLLVM`을 사용한다.
+
+- 새 환경에서는 LLVM과 MLIR을 `build/llvm`에 빌드한다. 첫 빌드는 시간이 오래 걸린다. 메모리가 부족하면 `JOBS=1`을 지정한다. 기본값은 3이다.
+- `build/mlir-20/usr/lib/llvm-20`에 로컬 개발 패키지가 있으면 이를 재사용한다. 전체 소스 빌드를 강제하려면 `make -C minitriton/npu/mlir from-source`를 실행한다.
+- 기존 20.1.2 설치를 사용하려면 `make -C minitriton/npu/mlir MLIR_PREFIX=/usr/lib/llvm-20`을 실행한다. CMake 설정 파일, 개발 헤더, LLVM·MLIR 공유 라이브러리, MLIR C API 정적 라이브러리, `mlir-tblgen`이 필요하다. 이 경우에도 Python 바인딩과 Torch-MLIR는 고정된 소스에서 빌드한다.
+
+Ubuntu 24.04에서 20.1.2 패키지를 사용할 수 있다면 아래와 같이 프로젝트 안에만 풀어 둘 수 있다.
+
+```bash
 mkdir -p build/mlir-20
 (
   cd build/mlir-20
-  apt-get download libmlir-20 libmlir-20-dev llvm-20-dev mlir-20-tools
+  apt-get download libllvm20 llvm-20 llvm-20-dev llvm-20-runtime llvm-20-tools llvm-20-linker-tools \
+    libmlir-20 libmlir-20-dev mlir-20-tools clang-20 libclang-cpp20 libclang-common-20-dev
   for pkg in ./*.deb; do dpkg-deb --extract "$pkg" .; done
 )
 make -C minitriton/npu/mlir
 ```
 
-이미 개발 도구가 설치되어 있으면 `make -C minitriton/npu/mlir MLIR_PREFIX=/usr/lib/llvm-20`만 실행한다.
-빌드 결과는 `build/npu/npu-opt`와 `mininpu/_native*.so`다. 시뮬레이터 확장은 pybind11을 사용한다.
-단독 빌드는 [MiniNPU 실행 명세](NPU_ISA.md#재현)를 참고한다. Python에서 다른 빌드를 사용하려면
-`MINITRITON_NPU_OPT`에 실행 파일의 절대 경로를 지정한다. Python 패키지 설치만으로는 네이티브
-실행 파일이 생성되지 않는다. C++ 또는 TableGen 소스 변경 후 Make를 다시 실행한다.
+빌드 결과는 `build/native/python`의 MLIR 바인딩과 FX importer, `build/npu/npu-opt`, `mininpu/_native*.so`다.
+Python에서 다른 빌드를 사용하려면 `MINITRITON_MLIR_PATH`를 해당 빌드의 `python` 디렉터리로 설정한다.
+Python 패키지 설치만으로는 컴파일러가 생성되지 않는다. 시뮬레이터만 빌드하려면 [MiniNPU 실행 명세](NPU_ISA.md#재현)를 참고한다.
 
 ```bash
 .venv/bin/python -m examples.npu_frontends
@@ -106,7 +120,7 @@ K=160이면 10개 타일을 처리한다. 아래 슬롯 번호는 A와 B에 각�
 ### MLIR과 시뮬레이터의 경계
 
 - [PyTorch 경로](../minitriton/frontend/pytorch.py)는 모듈을 `torch.export`로 캡처하거나
-  `ExportedProgram`을 받는다. IREE에 포함된 FX importer와 Torch-MLIR의 두 파이프라인을 통해
+  `ExportedProgram`을 받는다. Torch-MLIR의 FX importer와 두 변환 파이프라인을 통해
   Torch dialect에서 Linalg로 내린다. `mt.npu_backend`도 이 경로를 사용한다.
 - [자체 DSL 경로](../minitriton/npu/passes.py)는 Python AST에서 만든 TTIR의 SSA 값을 따라 입력 로드, VPU 연산과 저장을 생성한다.
   중간에 Linalg 그래프를 만들지 않는다.
@@ -115,8 +129,9 @@ K=160이면 10개 타일을 처리한다. 아래 슬롯 번호는 A와 B에 각�
   인덱스 맵, 타입, 연산 본문과 SSA 연결이 지원 패턴과 구조적으로 같은지 확인한다.
   함수 전체가 기존 단일 커널 패턴에 맞으면 전용 패스를 사용한다. 그 외의 함수는
   [모델 변환 패스](../minitriton/npu/mlir/Graph.cpp)에서 분석한다. 지원하지 않는 연산과 축약 축은 컴파일 오류로 진단한다.
-- [프로세스 경계](../minitriton/npu/mlir/__init__.py)에서 검증된 Linalg 모듈에 패턴과 타깃 설정을 붙여
-  MLIR 텍스트로 전달한다. IREE와 upstream MLIR이 각자 사용하는 LLVM 라이브러리를 분리한다.
+- [Python 바인딩](../minitriton/npu/mlir/Bindings.cpp)은 검증된 Linalg 모듈의 핸들을 C++에 직접 전달한다.
+  같은 컨텍스트에서 모듈을 복제하고 타깃 설정을 붙여 자동 튜닝의 각 시도가 원본을 유지한다.
+  패스 기록에는 IR 텍스트를 저장한다. DSL이 생성한 텍스트와 외부 IR은 프로세스 안에서 파싱한다.
   `npu-opt --compile`은 이 구조 검사를 거친 내부 입력용이다. 일반 파일 검증에는 옵션 없이 실행한다.
 - 최종 연산 및 SSA 연결을 구조화된 데이터로 내보낸다. [행렬곱](../minitriton/npu/mlir/matrix.py)은
   이 순서로 DMA와 MXU를 실행하고, [벡터](../minitriton/npu/mlir/vector.py)는 VLIW 번들을 구성한다.
@@ -129,7 +144,7 @@ K=160이면 10개 타일을 처리한다. 아래 슬롯 번호는 A와 B에 각�
 `ExportedProgram.graph`를 FX importer에 전달한다. 파라미터와 버퍼는 그래프 서명의 입력 순서에 따라 바인딩한다.
 모델이 반환하는 텐서의 순서와 튜플, 딕셔너리 구조는 PyTorch 출력 명세로 복원한다.
 
-`npu-opt --lower-graph`는 최적화된 Linalg 모듈을 읽고 모델 함수의 SSA 연결을 유지한다.
+모델 변환 패스는 최적화된 Linalg 모듈을 받아 모델 함수의 SSA 연결을 유지한다.
 예를 들어 `h = x @ w`와 `return h, torch.relu(h + b)`에서 원래 행렬곱 결과가 출력에도 쓰이므로
 bias와 ReLU는 별도 벡터 커널에서 처리한다. 모델의 `program.npuir`에는 네이티브 검증을 거친
 `npu.matmul`, `linalg.generic`, `linalg.transpose`가 함께 나타날 수 있다.

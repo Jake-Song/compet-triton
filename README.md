@@ -14,7 +14,8 @@ PyTorch가 모델 그래프를 담당하고 MiniTriton DSL은 개별 커널을 �
 
 ## 설치와 검증
 
-Python 3.11 또는 3.12, C++17 컴파일러, Make와 [LLVM/MLIR 20 개발 도구](docs/NPU_MLIR.md#빌드와-확인)가 필요합니다.
+Linux에서 Python 3.11 또는 3.12, C++17 컴파일러, Make, curl과 tar가 필요합니다.
+[LLVM/MLIR 빌드](docs/NPU_MLIR.md#빌드와-확인)는 20.1.2 소스 트리를 공유하며 같은 버전의 개발 패키지도 사용할 수 있습니다.
 저장소 루트에서 PyTorch 패키지 구성을 하나 선택하세요. 기본 설치는 CPU용 PyTorch를 사용합니다.
 
 ```bash
@@ -25,7 +26,7 @@ uv sync --locked --extra dev --extra frontends --extra pallas
 uv sync --locked --no-group cpu --extra cuda --extra dev --extra frontends --extra pallas
 ```
 
-`frontends`는 PyTorch → Linalg 변환에 쓰는 IREE를 설치합니다. `pallas`는 비교 예제용입니다.
+`frontends`는 컴파일러와 Python 바인딩을 빌드하는 CMake, Ninja, nanobind를 설치합니다. `pallas`는 비교 예제용입니다.
 CUDA 환경을 유지할 때는 이후 동기화에도 `--no-group cpu --extra cuda`를 지정하세요.
 Linux에서 CUDA용 PyTorch가 Triton 패키지를 간접 설치할 수 있습니다. 두 설치 구성 모두 MiniTriton의 실행 대상은 가상 NPU입니다.
 
