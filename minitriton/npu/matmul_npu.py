@@ -16,12 +16,12 @@ from typing import Any, Callable, Literal
 import numpy as np
 
 from mininpu import Binary, NPUSimulator, PEUpdate, disassemble
-from mininpu.events import PE_DATAFLOWS
+from mininpu.events import PE_DATAFLOWS, validate_dma
+from mininpu.fabric import NPUFabricConfig
+from mininpu.sram import NPUSRAMConfig
 from mininpu.stats import NPUMatMulStats
 from minitriton.ir.matmul_ir import MatMulIR
 from minitriton.npu.codegen import matrix_program
-from minitriton.npu.events import validate_dma
-from minitriton.npu.fabric import NPUFabricConfig
 from minitriton.npu.mlir.matrix import (
     MAPPINGS,
     PLACEMENTS,
@@ -33,7 +33,6 @@ from minitriton.npu.mlir.matrix import (
     MatrixStep,
     lower_matrix,
 )
-from minitriton.npu.sram import NPUSRAMConfig
 from minitriton.passes.pass_manager import PassSnapshot
 
 

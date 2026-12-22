@@ -7,7 +7,7 @@ import pytest
 
 import minitriton as mt
 from examples.npu_memory import branches
-from minitriton.npu.events import EventEngine
+from mininpu.events import EventEngine
 
 
 def check_timeline(stats, cycles):

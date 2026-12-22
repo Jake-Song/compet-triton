@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from minitriton.npu.sram import NPUSRAMConfig
+from mininpu.sram import NPUSRAMConfig
 
 
 @dataclass(frozen=True)

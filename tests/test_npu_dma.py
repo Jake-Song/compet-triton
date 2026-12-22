@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 
 import minitriton as mt
+from mininpu.events import EventEngine
 from minitriton.npu.mlir import verify_npu_ir
-from minitriton.npu.events import EventEngine
 
 
 def run(kernel):

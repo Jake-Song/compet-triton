@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import struct
 
+from mininpu.events import validate_dma
+from mininpu.sram import NPUSRAMConfig
 from minitriton.ir.elementwise import operand_roles
 from minitriton.npu.ir import BufferLifetime, NPUModule, NPUOp, VectorMemoryPlan, VLIWBundle, VMEMSlot
 from minitriton.npu.mlir import compile_module
-from minitriton.npu.sram import NPUSRAMConfig
-from minitriton.npu.events import validate_dma
 
 
 class VectorBuilder:

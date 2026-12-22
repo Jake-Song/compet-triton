@@ -8,9 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from minitriton.npu.events import NPUEvent
-from minitriton.npu.matmul_simulator import NPUMatMulStats
-from minitriton.npu.simulator import NPUSimStats
+from mininpu.events import NPUEvent
+from mininpu.stats import NPUMatMulStats, NPUSimStats
 
 
 @dataclass(frozen=True)
