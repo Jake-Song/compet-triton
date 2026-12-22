@@ -16,13 +16,13 @@ LLVM/MLIR 빌드는 20.1.2 소스 트리를 공유하며 같은 버전의 개발
 
 ```bash
 # CPU 환경
-uv sync --locked --extra dev --extra frontends --extra pallas
+uv sync --locked --extra dev --extra frontends
 
 # NVIDIA GPU 환경에서 CUDA 12.6용 PyTorch가 필요한 경우
-uv sync --locked --no-group cpu --extra cuda --extra dev --extra frontends --extra pallas
+uv sync --locked --no-group cpu --extra cuda --extra dev --extra frontends
 ```
 
-`frontends`는 컴파일러와 Python 바인딩을 빌드하는 CMake, Ninja, nanobind를 설치합니다. `pallas`는 비교 예제용입니다.
+`frontends`는 컴파일러와 Python 바인딩을 빌드하는 CMake, Ninja, nanobind를 설치합니다.
 CUDA 환경을 유지할 때는 이후 동기화에도 `--no-group cpu --extra cuda`를 지정하세요.
 Linux에서 CUDA용 PyTorch가 Triton 패키지를 간접 설치할 수 있습니다. 두 설치 구성 모두 MiniTriton의 실행 대상은 가상 NPU입니다.
 
@@ -65,6 +65,7 @@ print(program.npuir)   # 한 함수에 연결된 두 npu.matmul
 기존 DSL에서 여러 전체 행렬곱을 연결한 코드는 위처럼 모델로 옮기세요. 타일을 직접 공유하거나 누산 상태를 제어하려면
 [FlashAttention 커널](examples/flash_attention.py)처럼 한 타일 프로그램 안에 여러 연산을 작성할 수 있습니다.
 이 커널은 마지막 K/V 타일의 유효하지 않은 열을 최댓값과 정규화 계산 전에 제외합니다.
+`.venv/bin/python -m examples.flash_attention`을 실행하면 `build/npu/replay/`에 바이너리와 입력을 저장하고 독립 실행 결과를 NumPy와 비교합니다.
 
 [DSL 통합 예제](examples/dsl_ops.py)는 FP16 테이블에서 토큰을 조회하고, RMSNorm과 배치 행렬곱을 거쳐 토큰별 상위 두 전문가를 선택합니다.
 `atomic_add`로 선택 횟수를 집계하고 NumPy 기준값과 바이너리 재실행 결과를 대조합니다.
@@ -95,13 +96,13 @@ y = model(x, w, bias)
 ```python
 import numpy as np
 import minitriton as mt
-from examples.vector_add import add_kernel
+from examples.npu_frontends import add
 
 x = np.arange(1003, dtype=np.float32)
 y = np.ones_like(x)
 out = np.empty_like(x)
 cfg = mt.NPUTargetConfig(tile_elems=128)
-kernel = add_kernel[(2,)](x, y, out, x.size, BLOCK_SIZE=512, npu_config=cfg)
+kernel = add[(2,)](x, y, out, x.size, BLOCK_SIZE=512, npu_config=cfg)
 np.testing.assert_array_equal(out, x + y)
 print(kernel.npuasm)
 # kernel.binary.save("add.npubin")
@@ -184,43 +185,6 @@ make -C minitriton/npu/mlir
 `build/npu/pe_output_stationary.html`과 `build/npu/pe_weight_stationary.html`을 생성합니다.
 보고서의 **PE 배열** 탭에서 MXU 명령과 사이클을 고르고 PE를 누르면 해당 연산의 A·B·C 좌표가 표시됩니다.
 [PE 배열 검증 결과](docs/NPU_IMPLEMENTATION_STATUS.md#pe-results)에서 데이터플로별 사이클을 비교할 수 있습니다.
-
-## 추가 실행 예제
-
-| 예제 | 실행 명령 |
-|---|---|
-| FlashAttention 바이너리 생성과 독립 실행 검증 | `.venv/bin/python -m examples.isa_replay` |
-| 벡터 덧셈의 TTIR, NPU IR, 어셈블리 및 실행 통계 | `.venv/bin/python -m examples.vector_add` |
-| 커널 융합과 VMEM 재사용 | `.venv/bin/python -m examples.mlir_optimizations_demo` |
-| 행렬곱의 XOR 스위즐과 버퍼 단계별 사이클 비교 | `.venv/bin/python -m examples.matmul_tiling_swizzle_pipeline` |
-
-### Pallas로 NPU 최적화 재현하기
-
-[Pallas 커널](examples/pallas_npu.py)은 MiniTriton 패스를 호출하지 않고 같은 연산과 스케줄을 직접 표현합니다.
-CPU에서도 [TPU 해석 모드](https://docs.jax.dev/en/latest/pallas/tpu/pipelining.html)로 DMA와 세마포어 동작을 확인할 수 있습니다.
-
-```bash
-.venv/bin/python -m examples.pallas_npu_demo
-.venv/bin/python -m pytest tests/test_minitriton_pallas.py
-```
-
-| MiniTriton 최적화 | Pallas에서 표현한 방식 |
-|---|---|
-| 2D 타일링 | 프로그램 하나가 `BlockSpec`으로 출력 타일 하나를 맡고 K축을 순회 |
-| XOR 스위즐 | DMA 이후 VMEM 슬롯의 열을 `col ^ (row % min(16, width))`로 재배열하고 dot 전에 복원 |
-| 멀티버퍼와 DMA | A/B별 VMEM 링과 슬롯별 DMA 세마포어를 할당. S−1개를 미리 읽고, 각 단계에서 다음 복사를 시작한 뒤 현재 복사를 대기 |
-| 벡터 덧셈 | 입력과 출력 DMA에 별도 핑퐁 버퍼를 사용하고 슬롯 재사용 전에 이전 쓰기 완료를 확인 |
-| affine + ReLU 융합 | 한 커널에서 출력 VMEM을 중간값에 재사용. FP32 256원소 × 2슬롯 기준 2,048바이트 절약 |
-
-기본 데모는 MiniTriton 시뮬레이터와 수치 결과를 비교합니다. VMEM 바이트와 사이클은 가상 NPU 모델 값입니다.
-타일 경계에서는 입력을 0으로 패딩하므로 원본의 부분 DMA와 전송량이 다를 수 있습니다.
-XOR은 가상 NPU의 주소 변환을 소프트웨어로 재현합니다. TPU에서의 뱅크 충돌 감소나 FMA 명령 선택을 보장하지 않습니다.
-
-TPU가 연결된 JAX 환경에서는 `python -m examples.pallas_tpu_benchmark`로 네이티브 실행을 비교합니다.
-이때는 FP32 1024² 행렬, 128×128×128 타일, 1 MiB 논리 VMEM 예산을 사용합니다.
-컴파일과 전송을 제외하고 3회 예열 후 20회 동기화한 호출의 중앙값과 p90을 출력합니다.
-
----
 
 ## 코드 위치
 

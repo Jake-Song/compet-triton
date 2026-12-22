@@ -302,7 +302,7 @@ PE는 기본적으로 곱셈과 덧셈을 따로 반올림하고 `pe_mac="fma"`�
 PE의 반올림 위치와 K 누산 순서, FP16·BF16 변환, 중간 결과 및 출력의 1비트 오류 검출을 확인한다.
 
 저장소 루트에서 [설치와 빌드](../README.md#설치와-검증)를 마친 뒤 실행한다. Python 3.11.13으로
-전체 테스트 **405개가 통과**했다. 비트 단위 검증을 다루는 테스트 35개를 포함한다.
+전체 테스트 **393개가 통과**했다. 비트 단위 검증을 다루는 테스트 35개를 포함한다.
 PyTorch의 NVML 초기화 경고가 1건 있었다. 아래 예제는 별도 실행했다.
 
 ```bash
@@ -313,12 +313,12 @@ PyTorch의 NVML 초기화 경고가 1건 있었다. 아래 예제는 별도 실�
 .venv/bin/python -m examples.npu_memory
 .venv/bin/python -m examples.npu_profile
 .venv/bin/python -m examples.npu_pe_array
-.venv/bin/python -m examples.isa_replay
+.venv/bin/python -m examples.flash_attention
 ```
 
 - [DSL 통합 예제](../examples/dsl_ops.py)는 FP16 테이블에서 10개 토큰을 조회해 배치 행렬곱과 GELU, top-k, 원자 갱신을 수행한다. VMEM은 3,648 B, HBM 읽기는 952 B, MAC은 1,280회다. 세 출력을 NumPy와 비교하고 바이너리 재실행으로 확인했다.
 - [프로파일링](../examples/npu_profile.py)에서 `(M,N,K)=(65,96,83)`, 열 bias와 ReLU, 4코어로 9,576개 후보 중 정적 상위 12개를 실행했다. 12개 모두 예상·실행 사이클이 일치했다. 정적 1위가 2,385사이클로 이 중 가장 빨랐다. 나머지 후보는 수치 실행하지 않았다. 벡터는 345사이클 중 DMA와 VPU가 206사이클 겹쳤다.
-- [FlashAttention 독립 실행](../examples/isa_replay.py)에서 Q는 17×32, K와 V는 49×32, BM=BN=16이다. 정적 명령 63개를 두 프로그램에서 총 322회 실행했다. 기존 v1 바이너리는 4,830사이클, 새 바이너리는 4,846사이클이다. [축약 입력 폭을 반영한 비용](../mininpu/native/Units.h) 때문에 16사이클이 늘었다. 두 출력이 원소별로 같고 NumPy 허용 오차를 만족하며 재조립한 바이트열도 각각 원본과 일치했다.
+- [FlashAttention 독립 실행](../examples/flash_attention.py)에서 Q는 17×32, K와 V는 49×32, BM=BN=16이다. 정적 명령 63개를 두 프로그램에서 총 322회 실행했다. 기존 v1 바이너리는 4,830사이클, 새 바이너리는 4,846사이클이다. [축약 입력 폭을 반영한 비용](../mininpu/native/Units.h) 때문에 16사이클이 늘었다. 두 출력이 원소별로 같고 NumPy 허용 오차를 만족하며 재조립한 바이트열도 각각 원본과 일치했다.
 
 <a id="pe-results"></a>
 ## L8 PE 배열 검증 결과

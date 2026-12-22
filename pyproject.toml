@@ -14,7 +14,6 @@ frontends = [
     "ninja>=1.11",
     "nanobind==2.4.0",
 ]
-pallas = ["jax==0.10.2"]
 dev = [
     "pytest>=8.0.0",
 ]

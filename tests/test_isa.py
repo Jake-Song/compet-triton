@@ -9,7 +9,7 @@ import pytest
 
 import minitriton as mt
 from examples.flash_attention import flash_attention_tiled
-from examples.vector_add import add_kernel
+from examples.npu_frontends import add
 from mininpu import HazardError, NPUSimulator, Program, assemble, disassemble
 from mininpu.isa import CODES, HEADER, WORD
 
@@ -33,7 +33,7 @@ def test_assembly_edit_and_word_patch():
     a = np.arange(19, dtype=np.float32)
     b = np.ones_like(a)
     out = np.zeros_like(a)
-    binary = roundtrip(add_kernel[2](a, b, out, len(a), BLOCK_SIZE=16, tile_elems=8))
+    binary = roundtrip(add[2](a, b, out, len(a), BLOCK_SIZE=16, tile_elems=8))
     np.testing.assert_equal(out, a + b)
     asm = disassemble(binary).replace("VPU.VADD.F32", "VPU.VSUB.F32")
     raw = bytearray(binary)

@@ -111,6 +111,22 @@ def affine_relu(x, y, bias, out, n, BLOCK_SIZE: mt.constexpr):
     mt.store(out + i, mt.maximum(a * b + c, 0.0), mask=i < n)
 
 
+@pytest.mark.parametrize("n,block", [(98432, 1024), (1024, 512), (1003, 256), (17, 64), (4098, 512)])
+def test_vector_add_default_target(n, block):
+    x, y = torch.randn((2, n), generator=torch.Generator().manual_seed(42))
+    out = torch.empty_like(x)
+    grid = ((n + block - 1) // block,)
+    compiled = add[grid](x, y, out, n, BLOCK_SIZE=block)
+
+    assert "tt.func public @add" in compiled.raw_ttir
+    for op in ("tt.get_program_id x", "tt.make_range", "tt.load", "arith.addf", "tt.store"):
+        assert op in compiled.ttir
+    assert isinstance(compiled, mt.CompiledNPUKernel)
+    assert compiled is add.compile(x, y, out, n, BLOCK_SIZE=block, target="npu")
+    assert compiled.last_sim_stats.dma_bytes_written == n * 4
+    torch.testing.assert_close(out, x + y, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("affine", [False, True])
 def test_vector_paths(affine):
     class Vector(torch.nn.Module):

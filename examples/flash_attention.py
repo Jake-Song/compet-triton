@@ -1,6 +1,11 @@
-"""Single-head, non-causal FP32 attention using online softmax over K/V tiles."""
+"""Compile single-head FP32 attention, save its binary and replay it on MiniNPU."""
+
+from pathlib import Path
+
+import numpy as np
 
 import minitriton as mt
+from mininpu import NPUSimulator, Program, assemble
 
 
 @mt.jit
@@ -27,3 +32,36 @@ def flash_attention_tiled(Q, K, V, Out, M, N, D, BM: mt.constexpr, BN: mt.conste
         acc = acc * alpha + mt.dot(p, v)
         m_i = m_new
     mt.store_tile(Out, (pid_m * BM, 0), acc / l_i)
+
+
+def main():
+    directory = Path("build/npu/replay")
+    directory.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(7)
+    m, n, d = 17, 49, 32
+    q, k, v = (rng.standard_normal((rows, d), dtype=np.float32) for rows in (m, n, n))
+    out = np.empty_like(q)
+    kernel = flash_attention_tiled.compile(q, k, v, out, m, n, d, BM=16, BN=16, SCALE=d**-0.5)
+    kernel.binary.save(directory / "attention.npubin")
+    (directory / "attention.npuasm").write_text(kernel.npuasm)
+    np.savez(directory / "inputs.npz", Q=q, K=k, V=v)
+    assert assemble(kernel.npuasm) == kernel.binary
+    sim = NPUSimulator().load_binary(directory / "attention.npubin")
+    stats = sim.bind_inputs(Q=q, K=k, V=v).run(grid=2, trace=True)
+    logits = (q @ k.T) * d**-0.5
+    weights = np.exp(logits - logits.max(axis=1, keepdims=True))
+    expected = (weights / weights.sum(axis=1, keepdims=True)) @ v
+    np.testing.assert_allclose(sim.read_output(), expected, atol=1e-4, rtol=1e-4)
+    print(
+        directory,
+        len(Program.decode(kernel.binary).code),
+        "instructions",
+        len(sim.history),
+        "executed",
+        stats.total_cycles,
+        "virtual cycles",
+    )
+
+
+if __name__ == "__main__":
+    main()
