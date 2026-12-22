@@ -2,20 +2,16 @@
 
 MiniTriton은 PyTorch 모델과 자체 Python DSL 커널을 NPU용 MLIR로 변환하고 C++ 시뮬레이터로 CPU에서 실행하는 학습용 컴파일러입니다.
 PyTorch가 모델 그래프를 담당하고 MiniTriton DSL은 개별 커널을 표현합니다. 두 경로는 행렬곱과 벡터의 네이티브 최적화 패스를 공유합니다.
-모든 MiniTriton 커널은 공통 ISA 바이너리로 변환됩니다. [독립 실행과 명령어 명세](docs/NPU_ISA.md)에서 컴파일러 없이 바이너리를 재실행하거나 수정하는 방법을 확인할 수 있습니다.
+모든 MiniTriton 커널은 컴파일러 없이도 실행할 수 있는 공통 ISA 바이너리로 변환됩니다.
 
-> 개념 정리 및 실습 가이드는 [docs/MINITRITON_STUDY_GUIDE.md](docs/MINITRITON_STUDY_GUIDE.md)를 참고하세요.
->
-> [NPU 컴파일러의 계층별 성능 최적화](docs/NPU_OPTIMIZATION_LAYERS.md)에서는 프런트엔드부터 런타임까지 12개 계층의 최적화 기법과 성능 지표를 정리합니다.
->
-> [NPU 시뮬레이터 사양별 영향](docs/NPU_SIMULATOR_SPECS.md)에서는 연산 폭, 메모리 용량, 대역폭, 코어 수를 바꿀 때 타일 선택과 실행 사이클이 어떻게 달라지는지 비교합니다.
+[계층 분류](docs/NPU_OPTIMIZATION_LAYERS.md) · [구현 현황](docs/NPU_IMPLEMENTATION_STATUS.md) · [구현 로드맵](docs/NPU_IMPLEMENTATION_ROADMAP.md)
 
 ---
 
 ## 설치와 검증
 
 Linux에서 Python 3.11 또는 3.12, C++17 컴파일러, Make, curl과 tar가 필요합니다.
-[LLVM/MLIR 빌드](docs/NPU_MLIR.md#빌드와-확인)는 20.1.2 소스 트리를 공유하며 같은 버전의 개발 패키지도 사용할 수 있습니다.
+LLVM/MLIR 빌드는 20.1.2 소스 트리를 공유하며 같은 버전의 개발 패키지도 사용할 수 있습니다.
 저장소 루트에서 PyTorch 패키지 구성을 하나 선택하세요. 기본 설치는 CPU용 PyTorch를 사용합니다.
 
 ```bash
@@ -43,7 +39,7 @@ make -C minitriton/npu/mlir
 |---|---|---|
 | 여러 연산이 연결된 모델 | `mt.compile_torch`, `mt.npu_backend` | PyTorch의 FX 그래프 → Torch-MLIR → Linalg → 모델 단위 MLIR 변환 → 커널별 스케줄 |
 | 단일 GEMM, 벡터, 행 단위 축약 | `@mt.jit` | Python AST → TTIR → 네이티브 NPU 패스 |
-| 임베딩, 축별 연산, FP16·BF16, 배치 행렬곱, 원자 연산 | [DSL P0~P6](docs/DSL_OPERATIONS.md) | 주소와 자료형을 검사하고 타일별 MLIR을 공통 ISA로 변환 |
+| 임베딩, 축별 연산, FP16·BF16, 배치 행렬곱, 원자 연산 | `@mt.jit` | 주소와 자료형을 검사하고 타일별 MLIR을 공통 ISA로 변환 |
 | 여러 타일에 걸친 직접 구현 | `@mt.jit`과 `load_tile`, `store_tile` | 표준 GEMM은 행렬곱 패스를 거치고, 복합 타일은 MLIR의 SCF 영역과 VMEM 할당을 거쳐 공통 ISA로 변환 |
 
 모델을 작성할 때는 PyTorch 연산으로 연결하세요. 이미 내보낸 `ExportedProgram`이 있으면 그 그래프를 그대로 가져옵니다.
@@ -76,7 +72,7 @@ print(program.npuir)   # 한 함수에 연결된 두 npu.matmul
 ### 단일 커널의 스케줄 확인
 
 [두 프런트엔드 예제](examples/npu_frontends.py)는 같은 벡터 덧셈의 출력과 메모리 계획을 비교합니다.
-[지원 범위](docs/NPU_MLIR.md#inputs)와 [패스별 검증 테스트](tests/test_minitriton_frontends.py)도 참고하세요.
+[지원 범위](docs/NPU_IMPLEMENTATION_STATUS.md#l2)와 [패스별 검증 테스트](tests/test_minitriton_frontends.py)도 참고하세요.
 
 ```python
 import torch
@@ -112,6 +108,8 @@ print(kernel.npuasm)
 print(kernel.last_sim_stats)
 ```
 
+실행할 때 `check_bits=True`를 추가하면 중간 결과와 최종 출력을 [비트 단위로 검증](docs/NPU_IMPLEMENTATION_STATUS.md#validation)합니다.
+
 ### L3 타일링과 병렬화
 
 [실행 예제](examples/npu_tiling.py)는 같은 입력으로 경계 타일 처리, 공유 SRAM, 코어별 부하 균형, Split-K와 자동 튜닝을 비교합니다.
@@ -135,7 +133,7 @@ print(trial.candidate.split_k, trial.candidate.num_stages, trial.stats.total_cyc
 기본값은 한 코어와 경계 패딩입니다. 두 탐색 모드는 [C++ 시뮬레이터](mininpu/native/MatrixEngine.h)의 시간 계산을 공유합니다.
 `cost_model=True`는 입력 데이터 없이 후보별 완료 시간을 비교합니다.
 `autotune=True`는 모든 후보의 ISA 명령을 실행하고 FP32 출력을 NumPy와 비교합니다.
-[옵션과 비용 계산](docs/NPU_MLIR.md#l3) 및 [검증 결과](docs/NPU_IMPLEMENTATION_STATUS.md#l3-results)를 참고하세요.
+[타일링 옵션](docs/NPU_IMPLEMENTATION_STATUS.md#l3)과 [검증 결과](docs/NPU_IMPLEMENTATION_STATUS.md#l3-results)를 참고하세요.
 
 ### L4 메모리 계층과 버퍼 수명
 
@@ -151,7 +149,7 @@ make -C minitriton/npu/mlir
 
 벡터는 `NPUTargetConfig(allow_spill=True)`로 용량 초과 시 재배치와 스필을 허용합니다.
 행렬곱은 `shared_sram_bytes`로 용량을 설정하고 `memory_policy="auto"`로 입력 배치를 탐색합니다.
-[설정과 통계](docs/NPU_MLIR.md#l4) 및 [시뮬레이터 결과](docs/NPU_IMPLEMENTATION_STATUS.md#l4-results)를 참고하세요.
+[메모리 설정](docs/NPU_IMPLEMENTATION_STATUS.md#l4)과 [시뮬레이터 결과](docs/NPU_IMPLEMENTATION_STATUS.md#l4-results)를 참고하세요.
 
 ### L5~L8 레이아웃, 데이터 이동, 스케줄과 코어 배치
 
@@ -170,7 +168,7 @@ make -C minitriton/npu/mlir
 
 직접 실행한 커널은 `trace=True`로 기록한 뒤 `mt.profile_npu(stats)`로 집계하고
 `mt.write_npu_timeline(kernel, "build/npu/run.html")`로 저장할 수 있습니다.
-[P1~P6에서 달라진 점](docs/NPU_IMPLEMENTATION_STATUS.md#phases), [MLIR 설정](docs/NPU_MLIR.md#l5-l8), [카운터 해석](docs/NPU_SIMULATOR_SPECS.md#profile)을 참고하세요.
+[P1~P6에서 달라진 점](docs/NPU_IMPLEMENTATION_STATUS.md#phases)과 [정책별 비교](docs/NPU_IMPLEMENTATION_STATUS.md#policy-results)를 참고하세요.
 
 ### MXU의 PE 배열 실행
 
@@ -185,7 +183,7 @@ make -C minitriton/npu/mlir
 [예제](examples/npu_pe_array.py)는 2×2 배열의 누산 과정을 출력하고
 `build/npu/pe_output_stationary.html`과 `build/npu/pe_weight_stationary.html`을 생성합니다.
 보고서의 **PE 배열** 탭에서 MXU 명령과 사이클을 고르고 PE를 누르면 해당 연산의 A·B·C 좌표가 표시됩니다.
-[사이클 계산과 값 추적](docs/NPU_SIMULATOR_SPECS.md#pe-array)에서 자세한 사용법을 확인하세요.
+[PE 배열 검증 결과](docs/NPU_IMPLEMENTATION_STATUS.md#pe-results)에서 데이터플로별 사이클을 비교할 수 있습니다.
 
 ## 추가 실행 예제
 
@@ -199,7 +197,6 @@ make -C minitriton/npu/mlir
 ### Pallas로 NPU 최적화 재현하기
 
 [Pallas 커널](examples/pallas_npu.py)은 MiniTriton 패스를 호출하지 않고 같은 연산과 스케줄을 직접 표현합니다.
-기존 패스에서 MLIR이 제공하는 변환과 NPU별로 구현할 기능은 [NPU용 MLIR 최적화의 구현 범위](docs/NPU_MLIR.md)에 정리했습니다.
 CPU에서도 [TPU 해석 모드](https://docs.jax.dev/en/latest/pallas/tpu/pipelining.html)로 DMA와 세마포어 동작을 확인할 수 있습니다.
 
 ```bash

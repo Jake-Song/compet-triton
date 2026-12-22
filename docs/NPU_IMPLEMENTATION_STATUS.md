@@ -1,6 +1,6 @@
 # MiniTriton NPU 구현 현황 · L0~L11
 
-2026-12-22 · `95a8048` 이후 [DSL P0~P6](DSL_OPERATIONS.md) 포함 · [계층 정의](NPU_OPTIMIZATION_LAYERS.md) · [구현 로드맵](NPU_IMPLEMENTATION_ROADMAP.md) · [검증 방법과 결과](#validation)
+2026-12-22 · [계층 분류](NPU_OPTIMIZATION_LAYERS.md) · [구현 로드맵](NPU_IMPLEMENTATION_ROADMAP.md) · [검증 방법과 결과](#validation)
 
 **PyTorch 모델과 MiniTriton DSL 커널을 MiniNPU v1 바이너리로 컴파일하고 CPU에서 실행할 수 있다.**
 두 프런트엔드는 표준 행렬곱과 벡터의 네이티브 MLIR 패스를 공유한다. 모델은 여러 커널을 연결하고,
@@ -55,7 +55,7 @@ DSL은 한 커널 안에서 타일과 누산기를 직접 제어할 수도 있�
 | [`load_tile`과 `store_tile`](../minitriton/conversion/tile_program.py) | 일반 GEMM으로 인식되지 않는 명시적 타일 프로그램은 MLIR의 `scf.for`·`scf.if`와 [타일 할당 패스](../minitriton/npu/mlir/TileLowering.cpp)를 거친다. 여러 누산기와 출력을 지원한다. |
 | [`mt.compile_npu_matmul`](../minitriton/npu/matmul_npu.py) | 프런트엔드 없이 `npu.matmul`에서 시작한다. 모델·DSL의 표준 행렬곱과 같은 타일 선택, 배치, DMA 파이프라인을 실행한다. |
 
-[빌드](NPU_MLIR.md#빌드와-확인)는 LLVM/MLIR 20.1.2에 Torch-MLIR과 NPU 패스를 맞춘다.
+[빌드](../README.md#설치와-검증)는 LLVM/MLIR 20.1.2에 Torch-MLIR과 NPU 패스를 맞춘다.
 [Python 바인딩](../minitriton/npu/mlir/Bindings.cpp)은 검증된 Linalg 모듈을 같은 컨텍스트에서 복제해 C++ 패스에 넘긴다.
 [`npu-opt`와 Python 검증기](../tests/test_npu_dialect.py)는 같은 dialect를 사용한다.
 [프런트엔드 테스트](../tests/test_minitriton_frontends.py)는 모듈 전달과 두 입력 경로의 스케줄 일치를 확인한다.
@@ -100,7 +100,7 @@ np.testing.assert_array_equal(out, x[::2])
 ### L2. 텐서와 연산자
 
 - **모델**은 FP32 행렬곱, 열·행 브로드캐스트, 원소별 산술과 활성화, 마지막 축 합·평균, 2D 전치를 지원한다. 2D 입력의 열별 합계처럼 지원하지 않는 축약은 오류로 처리한다.
-- **DSL**은 [TTIR 상수 접기·FMA 융합·CSE·DCE](../minitriton/passes/ttir.py), [행 단위 축약과 softmax](../tests/test_dsl_pipeline.py), 비교·선택 및 초월함수를 지원한다. 단일 출력의 연속 FP32 벡터는 VLIW 경로를 사용한다. [DSL 타일 경로](DSL_OPERATIONS.md)는 다중 출력, 축별 축약, top-k, 스캔, 배치 행렬곱, 임베딩과 원자 연산도 실행한다.
+- **DSL**은 [TTIR 상수 접기·FMA 융합·CSE·DCE](../minitriton/passes/ttir.py), [행 단위 축약과 softmax](../tests/test_dsl_pipeline.py), 비교·선택 및 초월함수를 지원한다. 단일 출력의 연속 FP32 벡터는 VLIW 경로를 사용한다. [DSL 타일 경로](../minitriton/conversion/tile_program.py)는 다중 출력, 축별 축약, top-k, 스캔, 배치 행렬곱, 임베딩과 원자 연산도 실행한다.
 - **명시적 타일**로 [FlashAttention](../examples/flash_attention.py), [SwiGLU·RMSNorm·LayerNorm과 다중 출력](../tests/test_dsl_extensions_and_l5_l8.py)을 검증했다. 타일 경계 처리와 연산 순서는 커널 작성자가 결정한다.
 
 <a id="phases"></a>
@@ -110,15 +110,15 @@ P1~P6는 `a8779c9` 이후 `63f251d`까지 진행한 개발 단계다. 이후에 
 
 | 단계와 관련 계층 | 컴파일러와 튜너가 결정하는 내용 | 시뮬레이터와 프로파일러가 확인하는 내용 | 회귀 테스트 |
 |---|---|---|---|
-| [P1 이벤트 엔진](NPU_SIMULATOR_SPECS.md#timeline) · 공통 | 기존 행렬곱·벡터 실행 경로에 공통 이벤트 기록을 연결한다. | 발행, 자원 점유, 결과 준비 시점을 구분하고 기존 L3·L4 설정의 사이클을 비교한다. | [이벤트](../tests/test_npu_events.py) |
-| [P2 SRAM 뱅크와 포트](NPU_SIMULATOR_SPECS.md#banks) · L5 | VMEM 한도 내에서 행렬 B의 시작 주소와 벡터 슬롯 간격을 고른다. | 뱅크별 읽기·쓰기 포트 수에 따른 지연과 패딩 효과를 계산한다. | [SRAM](../tests/test_npu_sram.py) |
-| [P3 입력 DMA와 재사용](NPU_SIMULATOR_SPECS.md#dma) · L4·L6·L8 | VMEM에 유지할 입력과 타일 순회 순서를 정하고 K축 슬롯을 확보한다. | 먼저 비는 채널에 요청을 배정한다. 큐가 가득 찬 시간과 재사용으로 생략한 전송량을 집계한다. | [DMA](../tests/test_npu_dma.py) |
-| [P4 출력 파이프라인](NPU_SIMULATOR_SPECS.md#outputs) · L4·L7 | 출력 슬롯 수를 정하고 비동기 저장을 생성한다. 저장 완료 전 누산기 재사용을 검사한다. | 서로 다른 타일의 행렬곱, 후처리, 저장이 겹치는 구간과 슬롯 대기를 계산한다. | [출력](../tests/test_npu_output_pipeline.py) |
-| [P5 물리 코어와 메시](NPU_SIMULATOR_SPECS.md#fabric) · L8 | 번호순, 메모리 인접순, 홀수 행 역순 배치의 비용을 비교한다. | 공유 HBM 포트와 방향별 메시 링크를 요청 도착 순으로 배정하고 경합 시간을 집계한다. | [패브릭](../tests/test_npu_fabric.py) |
-| [P6 프로파일링과 자동 튜닝](NPU_SIMULATOR_SPECS.md#profile) · 공통·L3 | MLIR 비용 순위 상위 N개를 실행하고 NumPy로 출력을 검증한 뒤 실행 사이클로 다시 순위를 매긴다. | 자원별 점유율, 대기, 연산과 전송의 중첩 시간, 예측 오차를 HTML 보고서에 표시한다. | [프로파일러](../tests/test_npu_profile.py) |
+| P1 이벤트 엔진 · 공통 | 기존 행렬곱·벡터 실행 경로에 공통 이벤트 기록을 연결한다. | 발행, 자원 점유, 결과 준비 시점을 구분하고 기존 L3·L4 설정의 사이클을 비교한다. | [이벤트](../tests/test_npu_events.py) |
+| P2 SRAM 뱅크와 포트 · L5 | VMEM 한도 내에서 행렬 B의 시작 주소와 벡터 슬롯 간격을 고른다. | 뱅크별 읽기·쓰기 포트 수에 따른 지연과 패딩 효과를 계산한다. | [SRAM](../tests/test_npu_sram.py) |
+| P3 입력 DMA와 재사용 · L4·L6·L8 | VMEM에 유지할 입력과 타일 순회 순서를 정하고 K축 슬롯을 확보한다. | 먼저 비는 채널에 요청을 배정한다. 큐가 가득 찬 시간과 재사용으로 생략한 전송량을 집계한다. | [DMA](../tests/test_npu_dma.py) |
+| P4 출력 파이프라인 · L4·L7 | 출력 슬롯 수를 정하고 비동기 저장을 생성한다. 저장 완료 전 누산기 재사용을 검사한다. | 서로 다른 타일의 행렬곱, 후처리, 저장이 겹치는 구간과 슬롯 대기를 계산한다. | [출력](../tests/test_npu_output_pipeline.py) |
+| P5 물리 코어와 메시 · L8 | 번호순, 메모리 인접순, 홀수 행 역순 배치의 비용을 비교한다. | 공유 HBM 포트와 방향별 메시 링크를 요청 도착 순으로 배정하고 경합 시간을 집계한다. | [패브릭](../tests/test_npu_fabric.py) |
+| P6 프로파일링과 자동 튜닝 · 공통·L3 | MLIR 비용 순위 상위 N개를 실행하고 NumPy로 출력을 검증한 뒤 실행 사이클로 다시 순위를 매긴다. | 자원별 점유율, 대기, 연산과 전송의 중첩 시간, 예측 오차를 HTML 보고서에 표시한다. | [프로파일러](../tests/test_npu_profile.py) |
 
 **P6 이후**에는 모델·DSL의 표준 연산을 공통 패스에 연결하고, 벡터·행렬곱·복합 타일·모델의 실행 형식을
-[MiniNPU v1](NPU_ISA.md)으로 통합했다. 행렬곱 후보 평가와 바이너리 실행은 이제 같은
+[MiniNPU v1](../mininpu/isa.py)으로 통합했다. 행렬곱 후보 평가와 바이너리 실행은 이제 같은
 [C++ 시간 모델](../mininpu/native/MatrixEngine.h)을 사용한다. 후보 평가는 데이터 없이 명령의 비용을 계산하고,
 실행은 바이너리를 디코딩해 FP32 데이터를 실제로 읽고 쓴다.
 
@@ -240,7 +240,7 @@ P1~P6는 `a8779c9` 이후 `63f251d`까지 진행한 개발 단계다. 이후에 
 | 물리 뱅크 매핑 | 부분 구현 | FP32 주소를 뱅크 수로 나눈 나머지와 XOR 변환을 쓴다. 버퍼별 뱅크와 포트를 독립적으로 배정하지 않는다. |
 | 코어 배치 | 구현 | 논리 코어를 메시의 물리 ID에 대응시킨다. 번호순, 메모리에서 가까운 순, 홀수 행 역순을 비교한다. |
 | 연산 요소(PE) 매핑 | 구현 | [D×D 배열](../mininpu/native/PEArray.h)의 각 PE가 매 사이클 이웃에서 입력이나 부분합을 받아 FP32 MAC을 수행한다. 마지막 조각에서 비는 PE와 전달 지연을 집계한다. |
-| 데이터플로 선택 | 부분 구현 | `pe_dataflow`로 출력 고정 또는 가중치 고정을 지정하면 [MLIR 비용 모델](NPU_MLIR.md#mxu-데이터플로와-후보-비용)이 그 방식에 맞춰 타일을 평가한다. 데이터플로 자체를 자동 선택하지 않는다. |
+| 데이터플로 선택 | 부분 구현 | `pe_dataflow`로 출력 고정 또는 가중치 고정을 지정하면 [MLIR 비용 모델](../minitriton/npu/mlir/MatmulCost.h)이 그 방식에 맞춰 타일을 평가한다. 데이터플로 자체를 자동 선택하지 않는다. |
 | 칩 내부 네트워크(NoC) 라우팅 | 부분 구현 | `fabric`에서 `noc_routing="auto"`는 XY·YX·적응형을 비교한다. 적응형은 패킷 진입 시 XY와 YX 중 하나를 고른다. 단일 HBM 포트와 방향별 링크를 모델링한다. |
 | DMA 채널 배정 | 부분 구현 | 코어별 복수 입력 채널 중 먼저 비는 채널에 요청을 배정한다. 채널별 고정 배치 탐색은 없다. |
 | 하드웨어 동기화 자원 배정 | 부분 구현 | 입력 DMA와 대기에 `sync_id = K 타일 번호 % 입력 슬롯 수`를 부여하고 중복·불일치를 거부한다. 장치 전체에서 유한한 이벤트 ID를 배분하지 않는다. |
@@ -290,14 +290,20 @@ XOR, 단일 코어, 후처리 없음이다. 명령 수는 `len(mininpu.Program.d
 [런타임](../mininpu/machine.py)은 각 단계를 순서대로 실행하고 마지막 사용이 끝난 중간 배열을 해제한다.
 서로 다른 단계의 VMEM을 공유하거나 요청을 비동기로 배치하지 않는다.
 
-[`mininpu` 명령행 도구](NPU_ISA.md#재현)는 컴파일러 없이 바이너리를 디스어셈블·재조립·실행할 수 있다.
+[`mininpu` 명령행 도구](../mininpu/__main__.py)는 컴파일러 없이 바이너리를 디스어셈블·재조립·실행할 수 있다.
 같은 바이너리의 하드웨어 설정을 바꿔 실행하면 [C++ 인터프리터](../mininpu/native/Machine.cpp)가 명령에 따라 시간을 다시 계산한다.
 
 <a id="validation"></a>
 ## 검증 방법과 결과
 
+`check_bits=True`를 지정하면 [정수 기반 참조 실행기](../mininpu/_replay.py)가 같은 명령 순서와 반올림 규칙으로 중간 결과와 최종 출력의 비트를 검증한다.
+PE는 기본적으로 곱셈과 덧셈을 따로 반올림하고 `pe_mac="fma"`에서는 한 번 반올림한다. `exp`, `log` 등 참조 규칙이 없는 명령은 검증을 중단한다.
+[수치 회귀 테스트](../tests/test_bit_exact.py)는
+PE의 반올림 위치와 K 누산 순서, FP16·BF16 변환, 중간 결과 및 출력의 1비트 오류 검출을 확인한다.
+
 저장소 루트에서 [설치와 빌드](../README.md#설치와-검증)를 마친 뒤 실행한다. Python 3.11.13으로
-전체 테스트 **370개가 통과**했다. PyTorch의 NVML 초기화 경고가 1건 있었다. 아래 예제는 별도 실행했다.
+전체 테스트 **405개가 통과**했다. 비트 단위 검증을 다루는 테스트 35개를 포함한다.
+PyTorch의 NVML 초기화 경고가 1건 있었다. 아래 예제는 별도 실행했다.
 
 ```bash
 .venv/bin/python -m pytest -q --tb=short
@@ -312,7 +318,7 @@ XOR, 단일 코어, 후처리 없음이다. 명령 수는 `len(mininpu.Program.d
 
 - [DSL 통합 예제](../examples/dsl_ops.py)는 FP16 테이블에서 10개 토큰을 조회해 배치 행렬곱과 GELU, top-k, 원자 갱신을 수행한다. VMEM은 3,648 B, HBM 읽기는 952 B, MAC은 1,280회다. 세 출력을 NumPy와 비교하고 바이너리 재실행으로 확인했다.
 - [프로파일링](../examples/npu_profile.py)에서 `(M,N,K)=(65,96,83)`, 열 bias와 ReLU, 4코어로 9,576개 후보 중 정적 상위 12개를 실행했다. 12개 모두 예상·실행 사이클이 일치했다. 정적 1위가 2,385사이클로 이 중 가장 빨랐다. 나머지 후보는 수치 실행하지 않았다. 벡터는 345사이클 중 DMA와 VPU가 206사이클 겹쳤다.
-- [FlashAttention 독립 실행](../examples/isa_replay.py)에서 Q는 17×32, K와 V는 49×32, BM=BN=16이다. 정적 명령 63개를 두 프로그램에서 총 322회 실행했다. 기존 v1 바이너리는 4,830사이클, 새 바이너리는 4,846사이클이다. [축약 입력 폭을 반영한 비용](NPU_ISA.md#collective-cycles) 때문에 16사이클이 늘었다. 두 출력이 원소별로 같고 NumPy 허용 오차를 만족하며 재조립한 바이트열도 각각 원본과 일치했다.
+- [FlashAttention 독립 실행](../examples/isa_replay.py)에서 Q는 17×32, K와 V는 49×32, BM=BN=16이다. 정적 명령 63개를 두 프로그램에서 총 322회 실행했다. 기존 v1 바이너리는 4,830사이클, 새 바이너리는 4,846사이클이다. [축약 입력 폭을 반영한 비용](../mininpu/native/Units.h) 때문에 16사이클이 늘었다. 두 출력이 원소별로 같고 NumPy 허용 오차를 만족하며 재조립한 바이트열도 각각 원본과 일치했다.
 
 <a id="pe-results"></a>
 ## L8 PE 배열 검증 결과
@@ -331,7 +337,7 @@ HBM에서 15,092 B를 읽고 2,940 B를 쓴다. 가중치 적재와 채움·비�
 출력 고정은 4조각에 88사이클, 가중치 고정은 1조각에 54사이클을 쓴다. `(8,8,32)`에서는
 출력 고정이 1조각에 46사이클, 가중치 고정이 4조각에 120사이클이다. 이 비교는 뱅크 지연을 제외한 MXU 시간이다.
 
-[PE 테스트](../tests/test_npu_pe_array.py)는 [2×2 배열의 직접 계산](NPU_SIMULATOR_SPECS.md#pe-array),
+[PE 테스트](../tests/test_npu_pe_array.py)는 2×2 배열의 직접 계산,
 Split-K, 비정방 경계, 패킹, 명시적 타일과 모델 연결을 검증한다. 4×4 배열과 `(17,14,19)`에서 두 방식별로
 108개씩 총 216개 후보를 실행했고, 예상 MXU 시간과 전체 사이클이 모두 실행 결과와 일치했다.
 
@@ -340,7 +346,7 @@ Split-K, 비정방 경계, 패킹, 명시적 타일과 모델 연결을 검증�
 
 [후보별 검증 테스트](../tests/test_npu_cost_model.py)는 기본 하드웨어 설정에서 각 입력마다 108개 후보를 개별 컴파일하고 시뮬레이션한다.
 각 후보의 출력을 NumPy 기준값과 대조한 뒤 예상 사이클과 시뮬레이터의 총 사이클, 비용 항목, VMEM 사용량을 비교한다.
-아래 기준 설정은 두 경우 모두 `32×32×16`, 3슬롯, XOR이다. [비용 모델 사용법](NPU_MLIR.md#비용-모델로-행렬곱-타일-선택하기)에서 탐색 범위를 확인할 수 있다.
+아래 기준 설정은 두 경우 모두 `32×32×16`, 3슬롯, XOR이다.
 
 | 입력 (M, N, K) | 후처리 | 선택 타일 / 슬롯 / 배치 | 기준 → 선택 사이클 | 기준 → 선택 VMEM | 후보 최저 사이클 |
 |---|---|---|---:|---:|---:|
@@ -463,7 +469,7 @@ K 구간별로 패널을 교체하면서 여러 출력의 부분합을 유지하
 
 ## 현재 확인할 수 있는 성능 지표
 
-각 실행 경로는 `resource_stats`로 자원별 점유 시간을 제공한다. 실행할 때 `trace=True`를 지정하면 [자원별 타임라인](NPU_SIMULATOR_SPECS.md#timeline)을 확인할 수 있다.
+각 실행 경로는 `resource_stats`로 자원별 점유 시간을 제공한다. 실행할 때 `trace=True`를 지정하면 [자원별 타임라인](../examples/npu_profile.py)을 확인할 수 있다.
 
 | 경로 | 실행 후 통계 | 해석 시 주의할 점 |
 |---|---|---|
