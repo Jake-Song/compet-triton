@@ -7,11 +7,11 @@ import inspect
 from typing import Any, Callable, overload
 
 from minitriton.frontend.ast_to_ttir import ParamSpec
-from minitriton.ir.types import F32, F64, I32, I64, PointerType, ScalarType, TensorType
+from minitriton.ir.types import BUFFER_TYPES, F32, I1, I32, PointerType, ScalarType, TensorType
 from minitriton.language import constexpr
 from minitriton.npu.compiler import DSLKernel, DSLTarget, compile_npu_kernel
 from minitriton.npu.ir import NPUTargetConfig
-from minitriton.conversion.ttir_to_matmul import MatrixOptions, validate_matrix_buffer
+from minitriton.conversion.ttir_to_matmul import MatrixOptions
 
 
 def _divisibility_of(n: int) -> int | None:
@@ -23,22 +23,29 @@ def _divisibility_of(n: int) -> int | None:
     return None
 
 
+def _dtype(arg: Any) -> ScalarType:
+    name = str(arg.dtype).removeprefix("torch.")
+    if name not in BUFFER_TYPES:
+        raise TypeError(f"Unsupported DSL buffer dtype {name}. Use FP32, FP16, BF16, int32, int64 or bool")
+    return BUFFER_TYPES[name]
+
+
 def _infer_param_spec(name: str, arg: Any) -> ParamSpec:
     if hasattr(arg, "data_ptr") and hasattr(arg, "dtype"):
-        dtype_name = str(arg.dtype).split(".")[-1]
-        elem_ty: ScalarType = {"float32": F32, "float64": F64, "int32": I32, "int64": I64}[dtype_name]
+        elem_ty = _dtype(arg)
         # Pointer divisibility in elements (e.g. 16-byte aligned f32 ptr -> divisible by 4 elements)
         ptr_addr = int(arg.data_ptr())
         elem_bytes = elem_ty.bytewidth
         div = _divisibility_of(ptr_addr // elem_bytes) if ptr_addr % elem_bytes == 0 else None
         return ParamSpec(name=name, ty=PointerType(elem_ty), divisibility=div)
     if hasattr(arg, "__array_interface__") and hasattr(arg, "dtype"):
-        dtype_name = str(arg.dtype)
-        elem_ty = {"float32": F32, "float64": F64, "int32": I32, "int64": I64}[dtype_name]
+        elem_ty = _dtype(arg)
         ptr_addr = int(arg.__array_interface__["data"][0])
         elem_bytes = elem_ty.bytewidth
         div = _divisibility_of(ptr_addr // elem_bytes) if ptr_addr % elem_bytes == 0 else None
         return ParamSpec(name=name, ty=PointerType(elem_ty), divisibility=div)
+    if isinstance(arg, bool):
+        return ParamSpec(name=name, ty=I1)
     if isinstance(arg, int):
         return ParamSpec(name=name, ty=I32, divisibility=_divisibility_of(arg))
     if isinstance(arg, float):
@@ -112,15 +119,26 @@ class JITFunction:
         # Vector kernels retain scalar pointers and a runtime length.
         names = set(self.fn.__code__.co_names) | set(self.fn.__code__.co_freevars)
         tiled = "load_tile" in names or "store_tile" in names
-        matrix = any(getattr(x, "ndim", 0) >= 2 for x in bound.arguments.values())
+        # Axis indexing needs a source extent even for a 1D buffer.
+        static_shapes = (
+            tiled or bool(names.intersection({"gather", "scatter", "index_select", "embedding"}))
+            or any(getattr(x, "ndim", 0) >= 2 for x in bound.arguments.values())
+            or not names.intersection({"program_id", "arange"})
+        )
         for name, param in self.sig.parameters.items():
             val = bound.arguments[name]
             if _is_constexpr_param(param) or isinstance(val, constexpr):
                 constexprs[name] = val.value if isinstance(val, constexpr) else val
             else:
-                if matrix and hasattr(val, "shape"):
-                    validate_matrix_buffer(val)
-                    spec = ParamSpec(name, TensorType(tuple(val.shape), PointerType(F32)))
+                if static_shapes and hasattr(val, "shape"):
+                    # The matrix scheduler binds physically contiguous panels.
+                    # Other kernels accept strided host views through host staging.
+                    contiguous = val.is_contiguous() if hasattr(val, "is_contiguous") else val.flags.c_contiguous
+                    if not contiguous and not tiled and names.intersection({"dot", "bmm", "matmul"}):
+                        raise ValueError("Matrix products require contiguous buffers")
+                    if not val.shape or min(val.shape) <= 0:
+                        raise ValueError("Expected a non-empty DSL buffer with positive dimensions")
+                    spec = ParamSpec(name, TensorType(tuple(val.shape), PointerType(_dtype(val))))
                 elif tiled and type(val) is int:
                     spec = ParamSpec(name, I32, static_value=val)
                 else:

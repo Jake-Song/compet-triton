@@ -12,19 +12,31 @@ import ast
 import inspect
 import textwrap
 from dataclasses import dataclass
+from math import isfinite
 from typing import Any, Callable
 
-from minitriton.ir.elementwise import CMPF, REDUCTIONS, UNARY
+from minitriton import language as tl
+from minitriton.conversion.tensor import tile_store_value
+from minitriton.frontend.block_pointer import BlockPointer
+from minitriton.frontend.reductions import COMBINERS
+from minitriton.frontend.shape_ops import SHAPE, axis_of, broadcast_shape, broadcast_to, subscript, tensor
+from minitriton.frontend.tensor_ops import EXTENSIONS, cast, dtype_of, extension, memory_access, promote
+from minitriton.ir.elementwise import CMPF, UNARY
 from minitriton.ir.ops import Function, Module, Value
 from minitriton.ir.types import (
+    BF16,
+    BUFFER_TYPES,
+    F16,
     F32,
     I1,
     I32,
+    I64,
     IRType,
     PointerType,
     ScalarType,
     TensorType,
     dot_type,
+    element,
 )
 
 
@@ -63,6 +75,9 @@ _CMPF_MAP: dict[type[ast.cmpop], str] = {
 }
 
 _INT_BINOP_MAP: dict[type[ast.operator], str] = {
+    ast.BitAnd: "arith.andi",
+    ast.BitOr: "arith.ori",
+    ast.BitXor: "arith.xori",
     ast.Add: "arith.addi",
     ast.Sub: "arith.subi",
     ast.Mult: "arith.muli",
@@ -171,9 +186,18 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
 
     def visit_BoolOp(self, node: ast.BoolOp):
         vals = [self.visit(v) for v in node.values]
-        if not all(isinstance(v, (bool, int)) for v in vals):
-            raise NotImplementedError("Boolean operators require compile-time scalar conditions")
-        return all(vals) if isinstance(node.op, ast.And) else any(vals)
+        return self._logical(vals, isinstance(node.op, ast.And))
+
+    def _logical(self, vals, conjunction):
+        if all(isinstance(v, (bool, int)) for v in vals):
+            return all(vals) if conjunction else any(vals)
+        if not all(isinstance(v, Value) and element(v.ty) == I1 for v in vals):
+            raise TypeError("Boolean expressions require predicates")
+        value = vals[0]
+        for other in vals[1:]:
+            value, other = self._broadcast_pair(value, other)
+            value = self.fn.add_op("arith.andi" if conjunction else "arith.ori", [value, other], value.ty).result
+        return value
 
     def visit_For(self, node: ast.For) -> None:
         if (not isinstance(node.target, ast.Name) or node.orelse or not isinstance(node.iter, ast.Call)
@@ -200,11 +224,50 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
         return tuple(self.visit(item) for item in node.elts)
 
     def visit_Assign(self, node: ast.Assign) -> None:
-        if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
-            raise NotImplementedError("Only simple single-target assignments are supported")
-        target_name = node.targets[0].id
+        if len(node.targets) != 1:
+            raise NotImplementedError("Expected one assignment target")
+        target = node.targets[0]
         val = self.visit(node.value)
-        self.env[target_name] = val
+        if isinstance(target, ast.Name):
+            self.env[target.id] = val
+        elif isinstance(target, (ast.Tuple, ast.List)) and all(isinstance(t, ast.Name) for t in target.elts):
+            if not isinstance(val, tuple) or len(val) != len(target.elts):
+                raise ValueError("Mismatched tuple assignment")
+            for t, part in zip(target.elts, val):
+                self.env[t.id] = part
+        else:
+            raise NotImplementedError("Expected names on the left of an assignment")
+
+    def visit_List(self, node):
+        return tuple(self.visit(x) for x in node.elts)
+
+    def visit_Slice(self, node):
+        return slice(*(self.visit(v) if v is not None else None for v in (node.lower, node.upper, node.step)))
+
+    def visit_Subscript(self, node):
+        x, key = self.visit(node.value), self.visit(node.slice)
+        if isinstance(x, tuple):
+            return x[key]
+        return subscript(self, x, key)
+
+    def visit_Attribute(self, node):
+        if isinstance(node.value, ast.Name) and node.value.id not in self.env:
+            if node.attr in (*BUFFER_TYPES, "bool_"):
+                return BUFFER_TYPES["bool" if node.attr == "bool_" else node.attr]
+            if node.attr in COMBINERS:
+                return COMBINERS[node.attr]
+        x = self.visit(node.value)
+        if node.attr == "T":
+            ty = tensor(x)
+            if len(ty.shape) != 2:
+                raise ValueError(".T expects a matrix")
+            return self.fn.add_op("tt.trans", [x], TensorType(ty.shape[::-1], ty.elem_type)).result
+        if node.attr == "shape":
+            return x.ty.shape
+        if node.attr == "dtype":
+            ty = element(x.ty)
+            return ty.elem_type if isinstance(ty, PointerType) else ty
+        raise NotImplementedError(f"Unsupported tensor attribute {node.attr}")
 
     def visit_Expr(self, node: ast.Expr) -> None:
         self.visit(node.value)
@@ -222,6 +285,10 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
         return self.env[node.id]
 
     def visit_Constant(self, node: ast.Constant) -> int | float | bool:
+        if isinstance(node.value, str):
+            return node.value
+        if node.value is None or node.value is Ellipsis:
+            return node.value
         if isinstance(node.value, (bool, int, float)):
             return node.value
         raise NotImplementedError(f"Unsupported constant: {node.value!r}")
@@ -229,25 +296,54 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
     def visit_UnaryOp(self, node: ast.UnaryOp):
         x = self.visit(node.operand)
         if isinstance(node.op, ast.USub):
+            if isinstance(x, Value) and element(x.ty) in (I32, I64):
+                zero, x = self._broadcast_pair(self._materialize(0), x)
+                return self.fn.add_op("arith.subi", [zero, x], x.ty).result
             return -x if isinstance(x, (float, int)) else self._elementwise("neg", x)
+        if isinstance(node.op, ast.Not) and isinstance(x, Value) and element(x.ty) == I1:
+            return self._compare(x, False, ast.Eq)
+        if isinstance(node.op, ast.Invert) and isinstance(x, Value) and element(x.ty) in (I1, I32, I64):
+            flip = self._materialize(1 if element(x.ty) == I1 else -1)
+            x, flip = self._broadcast_pair(x, flip)
+            return self.fn.add_op("arith.xori", [x, flip], x.ty).result
         if isinstance(node.op, ast.UAdd):
             return +x if isinstance(x, (float, int)) else x
         if isinstance(node.op, ast.Not) and isinstance(x, (bool, int)):
             return not x
         raise NotImplementedError(f"Unsupported unary operator: {type(node.op).__name__}")
 
-    def _elementwise(self, name: str, x: Value, axis: int = -1, eps: float = 1e-5, keepdims: bool = False) -> Value:
+    def _elementwise(
+        self, name: str, x: Value, axis: int = -1, eps: float = 1e-5, keepdims: bool = False,
+        *, beta: float = 1.0, threshold: float = 20.0,
+    ) -> Value:
+        if isinstance(x, Value) and element(x.ty) in (F16, BF16):
+            x = cast(self, x, F32)
         if not isinstance(x, Value) or not isinstance(x.ty, TensorType) or x.ty.elem_type != F32:
             raise TypeError(f"{name} expects a loaded FP32 tensor")
         ty = x.ty
+        axis = axis_of(axis, len(ty.shape))
 
         def emit(opcode, *args, result_ty=ty):
             operands = [v if isinstance(v, Value) else self._splat(self._materialize(v, F32), ty.shape)
                         for v in args]
-            return self.fn.add_op(opcode, operands, result_ty=result_ty).result
+            attrs = {"axis": axis} if opcode.startswith("tt.reduce_") and axis != len(ty.shape)-1 else {}
+            return self.fn.add_op(opcode, operands, result_ty=result_ty, attrs=attrs).result
 
         if name in UNARY:
-            return emit(UNARY[name], x)
+            result = TensorType(ty.shape, I1) if name in ("isinf", "isnan") else ty
+            return emit(UNARY[name], x, result_ty=result)
+        if name == "softplus":
+            if not all(type(c) in (int, float) and isfinite(c) for c in (beta, threshold)) or beta <= 0:
+                raise ValueError("softplus requires finite constants and positive beta")
+            # log(1 + exp(t)) = max(t, 0) + log1p(exp(-abs(t))).
+            t = emit("arith.mulf", x, float(beta))
+            correction = emit("math.log1p", emit("math.exp", emit("arith.negf", emit("math.absf", t))))
+            raw = emit("arith.addf", emit("arith.maximumf", t, 0.0), correction)
+            linear = emit(CMPF["gt"], t, float(threshold), result_ty=TensorType(ty.shape, I1))
+            return emit("arith.select", linear, x, emit("arith.divf", raw, float(beta)))
+        if name == "gelu_exact":
+            scaled = emit("arith.mulf", x, 0.7071067811865476)
+            return emit("arith.mulf", emit("arith.mulf", x, 0.5), emit("arith.addf", 1.0, emit("math.erf", scaled)))
         if name == "relu":
             return emit("arith.maximumf", x, 0.0)
         if name == "silu":
@@ -258,11 +354,13 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
             z = emit("arith.addf", x, emit("arith.mulf", 0.044715, cube))
             z = emit("math.tanh", emit("arith.mulf", 0.7978845608, z))
             return emit("arith.mulf", emit("arith.mulf", 0.5, x), emit("arith.addf", 1.0, z))
-        if type(axis) is not int or axis not in (-1, len(ty.shape) - 1):
-            raise ValueError("Only last-axis reductions are supported")
-        if name == "softmax":
-            weight = emit("math.exp", emit("arith.subf", x, emit("tt.reduce_max", x)))
-            return emit("arith.divf", weight, emit("tt.reduce_sum", weight))
+        if name in ("softmax", "log_softmax"):
+            shifted = emit("arith.subf", x, emit("tt.reduce_max", x))
+            weight = emit("math.exp", shifted)
+            total = emit("tt.reduce_sum", weight)
+            if name == "log_softmax":
+                return emit("arith.subf", shifted, emit("math.log", total))
+            return emit("arith.divf", weight, total)
         if name == "rmsnorm":
             sq_mean = emit("tt.reduce_mean", emit("arith.mulf", x, x))
             return emit("arith.mulf", x, emit("math.rsqrt", emit("arith.addf", sq_mean, float(eps))))
@@ -270,12 +368,18 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
             centered = emit("arith.subf", x, emit("tt.reduce_mean", x))
             var = emit("tt.reduce_mean", emit("arith.mulf", centered, centered))
             return emit("arith.mulf", centered, emit("math.rsqrt", emit("arith.addf", var, float(eps))))
-        res_ty = TensorType((*ty.shape[:-1], 1), F32) if keepdims else ty
+        # Existing last-axis reductions repeat the result for in-row expressions.
+        # Other axes can return compact outputs directly through the tile ISA.
+        out = ty.shape[:axis] + ((1,) if keepdims else ()) + ty.shape[axis+1:]
+        res_ty = TensorType(out or (1,), F32) if keepdims or axis != len(ty.shape)-1 else ty
         return emit(f"tt.reduce_{name}", x, result_ty=res_ty)
 
     def visit_BinOp(self, node: ast.BinOp) -> Value | int | float:
         lhs = self.visit(node.left)
         rhs = self.visit(node.right)
+
+        if isinstance(node.op, ast.MatMult):
+            return self._dot(lhs, rhs)
 
         # Pure compile-time constant folding
         if isinstance(lhs, (int, float)) and isinstance(rhs, (int, float)):
@@ -304,9 +408,18 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
             return self._emit_addptr(rhs_v, lhs_v)
 
         lhs_v, rhs_v = self._broadcast_pair(lhs_v, rhs_v)
-        elem_ty = lhs_v.ty.elem_type if isinstance(lhs_v.ty, TensorType) else lhs_v.ty
-        assert isinstance(elem_ty, ScalarType)
+        lhs_v, rhs_v = promote(self, lhs_v, rhs_v, floating=isinstance(node.op, (ast.Div, ast.Pow)))
+        elem_ty = element(lhs_v.ty)
 
+        if elem_ty.is_float and isinstance(node.op, (ast.FloorDiv, ast.Mod)):
+            # Floor division and remainder share the quotient rounded toward
+            # minus infinity. fmod separately exposes truncating remainder.
+            quotient = self.fn.add_op("arith.divf", [lhs_v, rhs_v], lhs_v.ty).result
+            floor = self.fn.add_op("math.floor", [quotient], lhs_v.ty).result
+            if isinstance(node.op, ast.FloorDiv):
+                return floor
+            multiple = self.fn.add_op("arith.mulf", [floor, rhs_v], lhs_v.ty).result
+            return self.fn.add_op("arith.subf", [lhs_v, multiple], lhs_v.ty).result
         op_table = _FLOAT_BINOP_MAP if elem_ty.is_float else _INT_BINOP_MAP
         op_cls = type(node.op)
         if op_cls not in op_table:
@@ -317,11 +430,15 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
         return op.result
 
     def visit_Compare(self, node: ast.Compare) -> Value | bool:
-        if len(node.ops) != 1 or len(node.comparators) != 1:
-            raise NotImplementedError("Chained comparisons are not supported")
         lhs = self.visit(node.left)
-        rhs = self.visit(node.comparators[0])
-        cmp_cls = type(node.ops[0])
+        comparisons = []
+        for predicate, right in zip(node.ops, node.comparators, strict=True):
+            rhs = self.visit(right)
+            comparisons.append(self._compare(lhs, rhs, type(predicate)))
+            lhs = rhs
+        return comparisons[0] if len(comparisons) == 1 else self._logical(comparisons, True)
+
+    def _compare(self, lhs, rhs, cmp_cls):
         if cmp_cls not in _CMP_MAP:
             raise NotImplementedError(f"Unsupported comparison: {cmp_cls.__name__}")
 
@@ -337,14 +454,14 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
 
         lhs_v = self._materialize(lhs, hint_ty=rhs.ty if isinstance(rhs, Value) else None)
         rhs_v = self._materialize(rhs, hint_ty=lhs_v.ty)
-        lhs_v, rhs_v = self._broadcast_pair(lhs_v, rhs_v)
+        lhs_v, rhs_v = promote(self, *self._broadcast_pair(lhs_v, rhs_v))
 
-        elem_ty = lhs_v.ty.elem_type if isinstance(lhs_v.ty, TensorType) else lhs_v.ty
+        elem_ty = element(lhs_v.ty)
         if isinstance(elem_ty, ScalarType) and elem_ty.is_float:
             op = self.fn.add_op(
                 CMPF[_CMPF_MAP[cmp_cls]],
                 [lhs_v, rhs_v],
-                result_ty=lhs_v.ty,
+                result_ty=TensorType(lhs_v.ty.shape, I1) if isinstance(lhs_v.ty, TensorType) else I1,
                 name_hint="cmp",
             )
             assert op.result is not None
@@ -366,79 +483,94 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
         pos_args = [self.visit(a) for a in node.args]
         kw_args = {kw.arg: self.visit(kw.value) for kw in node.keywords if kw.arg is not None}
 
-        if callee in ("zeros", "full", "load_tile", "store_tile"):
-            if callee == "full":
-                if len(pos_args) + len(kw_args) != 2:
-                    raise TypeError("full expects (shape, value)")
-                shape = pos_args[0] if len(pos_args) >= 1 else kw_args["shape"]
-                fill_val = pos_args[1] if len(pos_args) >= 2 else kw_args["value"]
-                if (not isinstance(shape, tuple) or len(shape) not in (1, 2)
-                        or any(type(d) is not int or d <= 0 for d in shape)):
-                    raise ValueError("Expected a positive static tile shape")
-                if not isinstance(fill_val, (int, float)):
-                    raise TypeError("full value must be a numeric constant")
-                ty = TensorType(shape, F32)
-                return self.fn.add_op("tt.full", result_ty=ty, attrs={"value": float(fill_val)}, name_hint="full").result
-            if callee == "load_tile":
-                other = kw_args.pop("other", 0.0)
-                if len(pos_args) == 4:
-                    other = pos_args[3]
-                    pos_args = pos_args[:3]
-                if not isinstance(other, (int, float)):
-                    raise TypeError("load_tile other must be a numeric constant")
-            else:
-                other = 0.0
-            fields = {"zeros": ("shape",), "load_tile": ("pointer", "offsets", "shape"),
-                      "store_tile": ("pointer", "offsets", "value")}[callee]
-            if (len(pos_args) + len(kw_args) != len(fields) or
-                    set(kw_args) != set(fields[len(pos_args):])):
-                raise TypeError(f"{callee} expects {fields}")
-            args = dict(zip(fields, pos_args)) | kw_args
+        if any(kw.arg is None for kw in node.keywords):
+            raise TypeError("Dynamic keyword expansion is unsupported")
+        if isinstance(node.func, ast.Attribute) and callee in SHAPE | {"to"} and (
+                not isinstance(node.func.value, ast.Name) or node.func.value.id in self.env):
+            pos_args.insert(0, self.visit(node.func.value))
+            if callee in ("reshape", "view", "permute") and len(pos_args) > 2:
+                pos_args = [pos_args[0], tuple(pos_args[1:])]
+            if callee == "to":
+                callee = "cast"
+        # Bind once against the public signature, including keyword-only parameters.
+        if callee not in tl.__all__ or not inspect.isfunction(getattr(tl, callee)):
+            raise NotImplementedError(f"Unsupported DSL call: {callee}")
+        bound = inspect.signature(getattr(tl, callee)).bind(*pos_args, **kw_args)
+        bound.apply_defaults()
+        args = bound.arguments
+
+        if callee in ("make_block_ptr", "advance"):
+            if callee == "advance":
+                if not isinstance(args["pointer"], BlockPointer):
+                    raise TypeError("advance expects a block pointer")
+                return args["pointer"].advance(self, args["offsets"])
+            if not isinstance(args["base"], Value) or not self._is_ptr_like(args["base"].ty):
+                raise TypeError("make_block_ptr requires a buffer")
+            return BlockPointer(**args)
+        if callee in ("load", "store"):
+            if isinstance(args["pointer"], BlockPointer):
+                return args["pointer"].access(self, callee, args)
+            if args["boundary_check"] or args.get("padding_option"):
+                raise ValueError("boundary_check requires a block pointer")
+            return memory_access(self, callee, args)
+        if callee in EXTENSIONS:
+            return extension(self, callee, args)
+
+        if callee in ("zeros", "full"):
+            shape = args["shape"]
+            if not isinstance(shape, tuple) or not shape or any(type(d) is not int or d <= 0 for d in shape):
+                raise ValueError("Expected a positive static tile shape")
+            ty = TensorType(shape, dtype_of(args["dtype"]))
+            if callee == "zeros":
+                return self.fn.add_op("tt.zeros", result_ty=ty, name_hint="acc").result
+            value = args["value"]
+            if not isinstance(value, (int, float)):
+                raise TypeError("full value must be a numeric constant")
+            return self.fn.add_op("tt.full", result_ty=ty, attrs={"value": value}, name_hint="full").result
+
+        if callee in ("load_tile", "store_tile"):
+            other = args.get("other", 0.0)
+            if not isinstance(other, (int, float)):
+                raise TypeError("load_tile other must be a numeric constant")
             if "shape" in args:
                 shape = args["shape"]
-                if (not isinstance(shape, tuple) or len(shape) not in (1, 2)
+                if (not isinstance(shape, tuple) or not shape
                         or any(type(d) is not int or d <= 0 for d in shape)):
                     raise ValueError("Expected a positive static tile shape")
-                ty = TensorType(shape, F32)
-                if callee == "zeros":
-                    return self.fn.add_op("tt.zeros", result_ty=ty, name_hint="acc").result
             ptr, offsets = args["pointer"], args["offsets"]
             if (not isinstance(ptr, Value) or not isinstance(ptr.ty, TensorType)
-                    or ptr.ty.elem_type != PointerType(F32) or not isinstance(offsets, tuple)
+                    or not isinstance(ptr.ty.elem_type, PointerType) or not isinstance(offsets, tuple)
                     or len(offsets) != len(ptr.ty.shape)):
-                raise ValueError("Tile offsets must match the FP32 buffer rank")
+                raise ValueError("Tile offsets must match the buffer rank")
             indices = [self._materialize(i) for i in offsets]
             if any(v.ty != I32 for v in indices):
                 raise TypeError("Expected integer tile offsets")
             if callee == "load_tile":
-                if len(ty.shape) != len(indices):
+                if len(shape) != len(indices):
                     raise ValueError("Tile shape must match the buffer rank")
-                attrs = {"other": float(other)} if other != 0.0 else {}
+                ty = TensorType(shape, ptr.ty.elem_type.elem_type)
+                attrs = {"other": other} if other != 0.0 else {}
                 return self.fn.add_op("tt.load_tile", [ptr, *indices], result_ty=ty, attrs=attrs, name_hint="tile").result
-            self.fn.add_op("tt.store_tile", [ptr, *indices, args["value"]])
+            value = tile_store_value(self.fn, args["value"], len(indices))
+            value = cast(self, value, ptr.ty.elem_type.elem_type)
+            self.fn.add_op("tt.store_tile", [ptr, *indices, value])
             return None
 
         if callee in ("trans", "transpose"):
-            if len(pos_args) + len(kw_args) != 1:
-                raise TypeError(f"{callee} expects a single 2D matrix operand")
-            x = pos_args[0] if pos_args else kw_args["x"]
+            x = args["x"]
             if not isinstance(x, Value):
                 raise TypeError(f"{callee} expects a 2D tensor")
             x = self._matrix_operand(x)
-            if not isinstance(x.ty, TensorType) or len(x.ty.shape) != 2 or x.ty.elem_type != F32:
-                raise TypeError(f"{callee} expects a 2D FP32 tensor")
+            if not isinstance(x.ty, TensorType) or len(x.ty.shape) != 2:
+                raise TypeError(f"{callee} expects a 2D tensor")
             m, n = x.ty.shape
-            return self.fn.add_op("tt.trans", [x], result_ty=TensorType((n, m), F32), name_hint="trans").result
+            return self.fn.add_op("tt.trans", [x], result_ty=TensorType((n, m), x.ty.elem_type), name_hint="trans").result
 
         if callee == "where":
-            if len(pos_args) + len(kw_args) != 3:
-                raise TypeError("where expects (condition, x, y)")
-            cond = pos_args[0] if len(pos_args) >= 1 else kw_args["condition"]
-            lhs = pos_args[1] if len(pos_args) >= 2 else kw_args["x"]
-            rhs = pos_args[2] if len(pos_args) >= 3 else kw_args["y"]
-            if not isinstance(cond, Value) or not isinstance(cond.ty, TensorType):
-                raise TypeError("where condition must be a tensor")
-            hint = TensorType(cond.ty.shape, F32)
+            cond, lhs, rhs = args["condition"], args["x"], args["y"]
+            if not isinstance(cond, Value) or not isinstance(cond.ty, TensorType) or element(cond.ty) != I1:
+                raise TypeError("where condition must be a boolean tensor")
+            hint = rhs.ty if isinstance(rhs, Value) else TensorType(cond.ty.shape, F32)
             lhs_v = self._materialize(lhs, hint_ty=hint)
             rhs_v = self._materialize(rhs, hint_ty=lhs_v.ty)
             lhs_v, rhs_v = self._broadcast_pair(lhs_v, rhs_v)
@@ -448,14 +580,11 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
             elif cond.ty.shape != lhs_v.ty.shape:
                 cond, lhs_v = self._broadcast_pair(cond, lhs_v)
                 lhs_v, rhs_v = self._broadcast_pair(lhs_v, rhs_v)
+            lhs_v, rhs_v = promote(self, lhs_v, rhs_v)
             return self.fn.add_op("arith.select", [cond, lhs_v, rhs_v], result_ty=lhs_v.ty, name_hint="sel").result
 
         if callee == "clamp":
-            if len(pos_args) + len(kw_args) != 3:
-                raise TypeError("clamp expects (x, min_val, max_val)")
-            x = pos_args[0] if len(pos_args) >= 1 else kw_args["x"]
-            lo = pos_args[1] if len(pos_args) >= 2 else kw_args["min_val"]
-            hi = pos_args[2] if len(pos_args) >= 3 else kw_args["max_val"]
+            x, lo, hi = args["x"], args["min_val"], args["max_val"]
             x_v = self._materialize(x)
             lo_v = self._materialize(lo, hint_ty=x_v.ty)
             x_v, lo_v = self._broadcast_pair(x_v, lo_v)
@@ -465,11 +594,7 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
             return self.fn.add_op("arith.minimumf", [clamped_lo, hi_v], result_ty=clamped_lo.ty, name_hint="min").result
 
         if callee == "fma":
-            if len(pos_args) + len(kw_args) != 3:
-                raise TypeError("fma expects (a, b, c)")
-            a = pos_args[0] if len(pos_args) >= 1 else kw_args["a"]
-            b = pos_args[1] if len(pos_args) >= 2 else kw_args["b"]
-            c = pos_args[2] if len(pos_args) >= 3 else kw_args["c"]
+            a, b, c = args["a"], args["b"], args["c"]
             hint = next((v.ty for v in (a, b, c) if isinstance(v, Value)), F32)
             a_v = self._materialize(a, hint_ty=hint)
             b_v = self._materialize(b, hint_ty=a_v.ty)
@@ -480,57 +605,42 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
             return self.fn.add_op("arith.fma", [a_v, b_v, c_v], result_ty=a_v.ty, name_hint="fma").result
 
         if callee in ("rmsnorm", "layernorm"):
-            if len(pos_args) > 3 or set(kw_args) - {"x", "eps", "axis"}:
-                raise TypeError(f"Invalid {callee} operands")
-            x = pos_args[0] if len(pos_args) >= 1 else kw_args["x"]
-            eps = pos_args[1] if len(pos_args) >= 2 else kw_args.get("eps", 1e-5)
-            axis = pos_args[2] if len(pos_args) >= 3 else kw_args.get("axis", -1)
-            return self._elementwise(callee, x, axis=axis, eps=eps)
+            value = self._elementwise(callee, args["x"], axis=args["axis"], eps=args["eps"])
+            for key, opcode in (("weight", "arith.mulf"), ("bias", "arith.addf")):
+                if args.get(key) is not None:
+                    factor = self._matrix_operand(args[key])
+                    if tensor(factor).elem_type in (F16, BF16):
+                        factor = cast(self, factor, F32)
+                    data, factor = self._broadcast_pair(value, factor)
+                    if data.ty != value.ty or factor.ty.elem_type != F32:
+                        raise ValueError(f"Incompatible {callee} {key}")
+                    value = self.fn.add_op(opcode, [data, factor], value.ty).result
+            return value
 
-        if callee in UNARY or callee in ("silu", "relu", "gelu", "softmax", *REDUCTIONS):
-            is_reduce = callee in REDUCTIONS
-            reduction = is_reduce or callee == "softmax"
-            allowed = {"x", "axis", "keepdims"} if is_reduce else ({"x", "axis"} if reduction else {"x"})
-            max_pos = 3 if is_reduce else (2 if reduction else 1)
-            if (len(pos_args) > max_pos or set(kw_args) - allowed or
-                    (pos_args and "x" in kw_args) or (len(pos_args) >= 2 and "axis" in kw_args) or
-                    (len(pos_args) >= 3 and "keepdims" in kw_args)):
-                raise TypeError(f"Invalid {callee} operands")
-            x = pos_args[0] if pos_args else kw_args.get("x")
-            axis = pos_args[1] if len(pos_args) >= 2 else kw_args.get("axis", -1)
-            keepdims = bool(pos_args[2] if len(pos_args) >= 3 else kw_args.get("keepdims", False))
-            return self._elementwise(callee, x, axis, keepdims=keepdims)
+        if callee == "softplus":
+            return self._elementwise(callee, **args)
 
-        if callee == "dot":
-            if len(pos_args) + len(kw_args) != 2 or any(kw.arg is None for kw in node.keywords):
-                raise TypeError("dot expects exactly two operands (a, b)")
-            a = pos_args[0] if pos_args else kw_args.get("a")
-            b = pos_args[1] if len(pos_args) == 2 else kw_args.get("b")
-            if not isinstance(a, Value) or not isinstance(b, Value):
-                raise TypeError("dot expects two matrix operands (a, b)")
-            lhs, rhs = self._matrix_operand(a), self._matrix_operand(b)
-            ty = dot_type(lhs.ty, rhs.ty)
-            return self.fn.add_op("tt.dot", [lhs, rhs], result_ty=ty, name_hint="dot").result
+        if callee in UNARY or callee in ("silu", "relu", "gelu", "softmax"):
+            if callee == "gelu":
+                if args["approximate"] not in ("none", "tanh"):
+                    raise ValueError('Expected approximate="none" or "tanh"')
+                if args["approximate"] == "none":
+                    callee = "gelu_exact"
+            return self._elementwise(callee, args["x"], args.get("axis", -1))
 
-        if callee == "program_id":
-            axis_val = pos_args[0] if pos_args else kw_args.get("axis", 0)
-            if not isinstance(axis_val, int) or axis_val not in (0, 1, 2):
-                raise ValueError(f"program_id axis must be 0, 1, or 2, got {axis_val!r}")
-            axis_name = ("x", "y", "z")[axis_val]
-            op = self.fn.add_op(
-                "tt.get_program_id",
-                [],
-                result_ty=I32,
-                attrs={"axis": axis_name},
-                name_hint="pid",
-            )
-            assert op.result is not None
-            return op.result
+        if callee in ("dot", "matmul", "bmm"):
+            return self._dot(args["a"], args["b"], strict_batch=callee == "bmm")
+
+        if callee in ("program_id", "num_programs"):
+            axis = args["axis"]
+            if type(axis) is not int or axis not in (0, 1, 2):
+                raise ValueError(f"{callee} axis must be 0, 1, or 2, got {axis!r}")
+            opcode = "tt.get_program_id" if callee == "program_id" else "tt.num_programs"
+            return self.fn.add_op(opcode, result_ty=I32, attrs={"axis": "xyz"[axis]}, name_hint="pid").result
 
         if callee == "arange":
-            start = pos_args[0] if len(pos_args) >= 1 else kw_args["start"]
-            end = pos_args[1] if len(pos_args) >= 2 else kw_args["end"]
-            if not isinstance(start, int) or not isinstance(end, int):
+            start, end = args["start"], args["end"]
+            if type(start) is not int or type(end) is not int:
                 raise ValueError("arange(start, end) requires compile-time integer bounds")
             size = end - start
             if size <= 0 or (size & (size - 1)) != 0:
@@ -545,50 +655,14 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
             assert op.result is not None
             return op.result
 
-        if callee == "load":
-            ptr = pos_args[0] if len(pos_args) >= 1 else kw_args["pointer"]
-            mask = pos_args[1] if len(pos_args) >= 2 else kw_args.get("mask")
-            other = pos_args[2] if len(pos_args) >= 3 else kw_args.get("other")
-            assert isinstance(ptr, Value)
-            res_ty = self._deref_type(ptr.ty)
-            operands = [ptr]
-            if mask is not None:
-                assert isinstance(mask, Value)
-                operands.append(mask)
-                if other is not None:
-                    other_v = self._materialize(other, hint_ty=res_ty)
-                    if isinstance(res_ty, TensorType) and not isinstance(other_v.ty, TensorType):
-                        other_v = self._splat(other_v, res_ty.shape)
-                    operands.append(other_v)
-            op = self.fn.add_op("tt.load", operands, result_ty=res_ty, name_hint="load")
-            assert op.result is not None
-            return op.result
-
-        if callee == "store":
-            ptr = pos_args[0] if len(pos_args) >= 1 else kw_args["pointer"]
-            val = pos_args[1] if len(pos_args) >= 2 else kw_args["value"]
-            mask = pos_args[2] if len(pos_args) >= 3 else kw_args.get("mask")
-            assert isinstance(ptr, Value)
-            expected_ty = self._deref_type(ptr.ty)
-            val_v = self._materialize(val, hint_ty=expected_ty)
-            if isinstance(expected_ty, TensorType) and not isinstance(val_v.ty, TensorType):
-                val_v = self._splat(val_v, expected_ty.shape)
-            operands = [ptr, val_v]
-            if mask is not None:
-                assert isinstance(mask, Value)
-                operands.append(mask)
-            self.fn.add_op("tt.store", operands, result_ty=None)
-            return None
-
-        if callee in ("maximum", "minimum", "pow"):
-            if len(pos_args) + len(kw_args) != 2:
-                raise TypeError(f"{callee} expects two operands")
-            lhs = pos_args[0] if len(pos_args) >= 1 else kw_args["a"]
-            rhs = pos_args[1] if len(pos_args) >= 2 else kw_args["b"]
+        if callee in ("maximum", "minimum", "pow", "atan2", "fmod"):
+            lhs, rhs = args["a"], args["b"]
             lhs_v = self._materialize(lhs, hint_ty=rhs.ty if isinstance(rhs, Value) else None)
             rhs_v = self._materialize(rhs, hint_ty=lhs_v.ty)
-            lhs_v, rhs_v = self._broadcast_pair(lhs_v, rhs_v)
-            opcode = {"maximum": "arith.maximumf", "minimum": "arith.minimumf", "pow": "math.powf"}[callee]
+            lhs_v, rhs_v = promote(self, *self._broadcast_pair(lhs_v, rhs_v),
+                                    floating=callee not in ("maximum", "minimum"))
+            opcode = {"maximum": "arith.maximumf", "minimum": "arith.minimumf", "pow": "math.powf",
+                      "atan2": "math.atan2", "fmod": "arith.remf"}[callee]
             op = self.fn.add_op(opcode, [lhs_v, rhs_v], result_ty=lhs_v.ty, name_hint=callee[:3])
             assert op.result is not None
             return op.result
@@ -599,6 +673,30 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
         raise NotImplementedError(f"Unsupported Python AST node: {type(node).__name__}")
 
     # --- Helpers ---
+
+    def _dot(self, lhs, rhs, strict_batch=False):
+        if not isinstance(lhs, Value) or not isinstance(rhs, Value):
+            raise TypeError("dot expects two matrices")
+        lhs, rhs = self._matrix_operand(lhs), self._matrix_operand(rhs)
+        if any(v.defining_op and v.defining_op.opcode == "tt.load" and
+               v.defining_op.operands[0].defining_op and not isinstance(v.ty, TensorType)
+               for v in (lhs, rhs)):
+            raise ValueError("Expected whole matrix operands without offsets")
+        a, b = tensor(lhs), tensor(rhs)
+        if a.elem_type == b.elem_type and a.elem_type in (F16, BF16):
+            lhs, rhs = cast(self, lhs, F32), cast(self, rhs, F32)
+        elif a.elem_type != F32 or b.elem_type != F32:
+            raise TypeError("dot expects two FP32, FP16 or BF16 matrices of matching dtype")
+        if strict_batch and (len(a.shape) != 3 or len(b.shape) != 3 or a.shape[0] != b.shape[0]):
+            raise ValueError("bmm expects [B,M,K] and [B,K,N] with equal batch sizes")
+        if len(a.shape) <= 2 and len(b.shape) <= 2:
+            ty = dot_type(lhs.ty, rhs.ty)
+            return self.fn.add_op("tt.dot", [lhs, rhs], result_ty=ty, name_hint="dot").result
+        if min(len(a.shape), len(b.shape)) < 2 or a.shape[-1] != b.shape[-2]:
+            raise ValueError("Batched matmul requires matrix operands with matching K")
+        batch = broadcast_shape(a.shape[:-2], b.shape[:-2])
+        ty = TensorType(batch + (a.shape[-2], b.shape[-1]), F32)
+        return self.fn.add_op("tt.bmm", [lhs, rhs], result_ty=ty, name_hint="bmm").result
 
     def _matrix_operand(self, value: Value) -> Value:
         # Whole matrix arguments are shorthand for explicit unmasked loads.
@@ -635,13 +733,19 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
     def _materialize(self, val: Value | int | float, hint_ty: IRType | None = None) -> Value:
         if isinstance(val, Value):
             return val
-        scalar_ty: ScalarType
-        if isinstance(val, float):
+        if not isinstance(val, (bool, int, float)):
+            raise TypeError("Expected a numeric value")
+        hint = element(hint_ty) if hint_ty is not None else None
+        if isinstance(val, bool):
+            scalar_ty = I1
+        elif isinstance(val, float):
             scalar_ty = F32
-        elif isinstance(hint_ty, ScalarType) and hint_ty.is_float:
-            scalar_ty = hint_ty
-        elif isinstance(hint_ty, TensorType) and isinstance(hint_ty.elem_type, ScalarType) and hint_ty.elem_type.is_float:
-            scalar_ty = hint_ty.elem_type
+        elif isinstance(hint, ScalarType) and hint.is_float:
+            scalar_ty = hint
+        elif hint == I64 or not -(2**31) <= val < 2**31:
+            if not -(2**63) <= val < 2**63:
+                raise ValueError("Integer constant outside int64 range")
+            scalar_ty = I64
         else:
             scalar_ty = I32
         op = self.fn.add_op(
@@ -671,31 +775,27 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
         elif isinstance(rhs.ty, TensorType) and not isinstance(lhs.ty, TensorType):
             lhs = self._splat(lhs, rhs.ty.shape)
         elif isinstance(lhs.ty, TensorType) and isinstance(rhs.ty, TensorType) and lhs.ty.shape != rhs.ty.shape:
-            if len(lhs.ty.shape) == 2 and rhs.ty.shape == lhs.ty.shape[1:]:
-                broadcast = self.fn.add_op("tt.broadcast", [rhs], result_ty=TensorType(lhs.ty.shape, rhs.ty.elem_type))
-                assert broadcast.result is not None
-                rhs = broadcast.result
-            elif len(rhs.ty.shape) == 2 and lhs.ty.shape == rhs.ty.shape[1:]:
-                rhs, lhs = self._broadcast_pair(rhs, lhs)
-            elif len(lhs.ty.shape) == 2 and len(rhs.ty.shape) == 2:
-                out_shape = (max(lhs.ty.shape[0], rhs.ty.shape[0]), max(lhs.ty.shape[1], rhs.ty.shape[1]))
-                for d in (0, 1):
-                    if lhs.ty.shape[d] not in (1, out_shape[d]) or rhs.ty.shape[d] not in (1, out_shape[d]):
-                        raise ValueError(f"Incompatible tensor shapes {lhs.ty.shape} and {rhs.ty.shape}")
-                if lhs.ty.shape != out_shape:
-                    lhs = self.fn.add_op("tt.broadcast", [lhs], result_ty=TensorType(out_shape, lhs.ty.elem_type)).result
-                if rhs.ty.shape != out_shape:
-                    rhs = self.fn.add_op("tt.broadcast", [rhs], result_ty=TensorType(out_shape, rhs.ty.elem_type)).result
-            else:
-                raise ValueError(f"Incompatible tensor shapes {lhs.ty.shape} and {rhs.ty.shape}")
+            shape = broadcast_shape(lhs.ty.shape, rhs.ty.shape)
+            lhs = broadcast_to(self, lhs, shape)
+            rhs = broadcast_to(self, rhs, shape)
         return lhs, rhs
 
     def _emit_addptr(self, ptr: Value, offset: Value) -> Value:
+        if (offset.ty.elem_type if isinstance(offset.ty, TensorType) else offset.ty) not in (I32, I64):
+            raise TypeError("Pointer offsets must be integer indices")
+        ty = ptr.ty
         if isinstance(offset.ty, TensorType) and isinstance(ptr.ty, PointerType):
             ptr = self._splat(ptr, offset.ty.shape)
+            ty = ptr.ty
+        elif isinstance(ptr.ty, TensorType) and isinstance(offset.ty, TensorType):
+            shape = broadcast_shape(ptr.ty.shape, offset.ty.shape) if ptr.defining_op else offset.ty.shape
+            ty = TensorType(shape, ptr.ty.elem_type)
         elif isinstance(ptr.ty, TensorType) and not isinstance(offset.ty, TensorType):
-            offset = self._splat(offset, ptr.ty.shape)
-        op = self.fn.add_op("tt.addptr", [ptr, offset], result_ty=ptr.ty, name_hint="ptr")
+            if not ptr.defining_op:
+                ty = ptr.ty.elem_type
+            else:
+                offset = self._splat(offset, ptr.ty.shape)
+        op = self.fn.add_op("tt.addptr", [ptr, offset], result_ty=ty, name_hint="ptr")
         assert op.result is not None
         return op.result
 

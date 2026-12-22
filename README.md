@@ -33,6 +33,7 @@ Linux에서 CUDA용 PyTorch가 Triton 패키지를 간접 설치할 수 있습�
 ```bash
 make -C minitriton/npu/mlir
 .venv/bin/python -m examples.npu_frontends
+.venv/bin/python -m examples.dsl_ops
 .venv/bin/python -m pytest
 ```
 
@@ -42,6 +43,7 @@ make -C minitriton/npu/mlir
 |---|---|---|
 | 여러 연산이 연결된 모델 | `mt.compile_torch`, `mt.npu_backend` | PyTorch의 FX 그래프 → Torch-MLIR → Linalg → 모델 단위 MLIR 변환 → 커널별 스케줄 |
 | 단일 GEMM, 벡터, 행 단위 축약 | `@mt.jit` | Python AST → TTIR → 네이티브 NPU 패스 |
+| 임베딩, 축별 연산, FP16·BF16, 배치 행렬곱, 원자 연산 | [DSL P0~P6](docs/DSL_OPERATIONS.md) | 주소와 자료형을 검사하고 타일별 MLIR을 공통 ISA로 변환 |
 | 여러 타일에 걸친 직접 구현 | `@mt.jit`과 `load_tile`, `store_tile` | 표준 GEMM은 행렬곱 패스를 거치고, 복합 타일은 MLIR의 SCF 영역과 VMEM 할당을 거쳐 공통 ISA로 변환 |
 
 모델을 작성할 때는 PyTorch 연산으로 연결하세요. 이미 내보낸 `ExportedProgram`이 있으면 그 그래프를 그대로 가져옵니다.
@@ -67,6 +69,9 @@ print(program.npuir)   # 한 함수에 연결된 두 npu.matmul
 기존 DSL에서 여러 전체 행렬곱을 연결한 코드는 위처럼 모델로 옮기세요. 타일을 직접 공유하거나 누산 상태를 제어하려면
 [FlashAttention 커널](examples/flash_attention.py)처럼 한 타일 프로그램 안에 여러 연산을 작성할 수 있습니다.
 이 커널은 마지막 K/V 타일의 유효하지 않은 열을 최댓값과 정규화 계산 전에 제외합니다.
+
+[DSL 통합 예제](examples/dsl_ops.py)는 FP16 테이블에서 토큰을 조회하고, RMSNorm과 배치 행렬곱을 거쳐 토큰별 상위 두 전문가를 선택합니다.
+`atomic_add`로 선택 횟수를 집계하고 NumPy 기준값과 바이너리 재실행 결과를 대조합니다.
 
 ### 단일 커널의 스케줄 확인
 

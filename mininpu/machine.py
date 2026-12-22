@@ -45,7 +45,11 @@ class NPUSimulator:
         return self
 
     def read_output(self, name=None):
-        return self.mem[self.h["outputs"][0] if name is None else name]
+        name = self.h["outputs"][0] if name is None else name
+        data = self.mem[name]
+        if self.h.get("dtypes", {}).get(name) == "f16":
+            return data.astype(np.float16, copy=False)
+        return data
 
     def _run_entries(self, trace, max_steps, on_pe_update):
         # Linked entry points have local PCs. Launch fences make intermediate
@@ -105,31 +109,45 @@ class NPUSimulator:
         if config.get("fabric"):
             NPUFabricConfig(**config["fabric"])
         self.mem = {}
+        types = {"i1": np.bool_, "i32": np.int32, "i64": np.int64,
+                 "f16": np.float16, "bf16": "bfloat16", "f32": np.float32}
         for name in h["args"]:
             val = self.bindings.get(name, h.get("scalars", {}).get(name))
             shape = h.get("shapes", {}).get(name)
+            dtype = h.get("dtypes", {}).get(name)
             if name in h["outputs"] and val is None and not shape and h.get("length") in self.bindings:
                 scalar = any(
-                    inst.desc.get("scalar") and inst.desc.get("hbm_param") == name for inst in self.program.code
+                    inst.desc.get("scalar") and inst.desc.get("hbm_param", inst.desc.get("binding")) == name
+                    for inst in self.program.code
                 )
                 size = int(self.bindings[h["length"]])
                 if scalar:
                     size = (size + h["block"] - 1) // h["block"]
                 shape = [size]
             if name in h["outputs"] and val is None and shape:
-                val = np.zeros(shape, np.float32)
+                # BF16 values are already rounded by the DMA instruction.
+                val = np.zeros(shape, np.float32 if dtype == "bf16" else types.get(dtype, np.float32))
+            elif dtype and hasattr(val, "dtype"):
+                expected = "bfloat16" if dtype == "bf16" else np.dtype(types[dtype]).name
+                actual = str(getattr(val, "dtype", "")).removeprefix("torch.")
+                if actual != expected:
+                    raise TypeError(f"Expected {expected} for {name}, got {actual}")
             if val is None:
                 raise ValueError(f"Missing binding {name}")
             if hasattr(val, "detach"):
-                val = val.detach().cpu().numpy()
+                val = val.detach().cpu()
+                val = (val.float() if dtype == "bf16" else val).numpy()
             if shape and tuple(np.shape(val)) != tuple(shape):
                 raise ValueError(
                     "Expected bias shape" if name == "bias" else f"Expected static shapes for {name}"
                 )
             if name in h.get("scalars", {}) and val != h["scalars"][name]:
                 raise ValueError(f"Static argument {name} changed")
-            self.mem[name] = np.array(val, dtype=np.float32, copy=True, order="C") if np.ndim(val) else val
+            internal = types[dtype] if dtype in ("i32", "i64", "i1") else np.float32
+            self.mem[name] = np.array(val, dtype=internal, copy=True, order="C") if np.ndim(val) else val
         self.length = self.mem.get(h.get("length"))
+        if self.length is not None and (not isinstance(self.length, (int, np.integer)) or self.length < 0):
+            raise ValueError("Vector length must be a nonnegative integer")
         self.packed = {}
         # Packing is a host binding convention, outside simulated DMA time.
         for name, (rows, cols) in h.get("packing", {}).items():
@@ -165,6 +183,8 @@ class NPUSimulator:
         if not 1 <= len(g) <= 3 or any(int(n) <= 0 for n in g):
             raise ValueError("Invalid grid")
         self.grid = g + (1,) * (3 - len(g))
+        if self.h["counters"] == "vector" and self.grid[1:] != (1, 1):
+            raise ValueError("Contiguous vector kernels require a 1D grid")
         try:
             result = _native.run(
                 self.h, self.program.code, config, self.mem, self.packed,

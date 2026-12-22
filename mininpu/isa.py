@@ -18,7 +18,57 @@ VECTOR = """ADD SUB MUL DIV MAX MIN POW FMA CMPLT CMPLE CMPGT CMPGE CMPEQ CMPNE
 SELECT ABS NEG EXP LOG SQRT RSQRT TANH SIGMOID REDUCE_SUM REDUCE_MEAN REDUCE_MAX
 REDUCE_MIN MAXNUM""".split()
 OPS += [f"VPU.V{x}.F32" for x in VECTOR]
+OPS += """DMA.GATHER DMA.SCATTER RESHAPE FIRST GATHER SCATTER MXU.BATCH
+ATOMIC.ADD ATOMIC.MAX ATOMIC.MIN ATOMIC.XCHG ATOMIC.CAS ATOMIC.AND ATOMIC.OR ATOMIC.XOR""".split()
+OPS += "AND OR XOR REINDEX CAT".split()
+OPS += "CAST BITCAST".split()
+OPS += "GET_GRID DMA.LD.BLOCK DMA.ST.BLOCK".split()
+OPS += """REDUCE_ARGMAX REDUCE_ARGMIN REDUCE_PROD REDUCE_ANY REDUCE_ALL
+REDUCE_STD REDUCE_VAR REDUCE_LOGSUMEXP SCAN SORT ARGSORT TOPK""".split()
+MATH = """SIN COS TAN ASIN ACOS ATAN SINH COSH ERF ERFC EXP2 LOG2 EXPM1 LOG1P
+RECIPROCAL FLOOR CEIL ROUND TRUNC SIGN ISINF ISNAN ATAN2 FMOD""".split()
+OPS += [f"VPU.V{x}.F32" for x in MATH]
 CODES = {name: i for i, name in enumerate(OPS) if i}
+LANE_TYPES = frozenset({"i1", "i32", "i64", "f16", "bf16", "f32"})
+
+
+def _verify_tile_operands(i, pc, dtypes):
+    d = i.desc
+    if d.get("dtype", "f32") not in LANE_TYPES:
+        raise ValueError(f"Invalid lane type at PC {pc}")
+    atomic = i.op.startswith("ATOMIC.")
+    indexed = atomic or i.op in ("DMA.GATHER", "DMA.SCATTER")
+    if indexed or i.op in ("DMA.LD.BLOCK", "DMA.ST.BLOCK"):
+        binding = d.get("binding")
+        if binding not in dtypes or dtypes[binding] != d.get("dtype"):
+            raise ValueError(f"Invalid typed HBM binding at PC {pc}")
+    types = d.get("input_types", ())
+    if any(t not in LANE_TYPES for t in types):
+        raise ValueError(f"Invalid operand type at PC {pc}")
+    if "inputs" in d:
+        shapes = d["inputs"]
+        registers = d.get("registers", {})
+        # Original FP32 v1 images carry shapes and arity without a type table.
+        if len(shapes) != d.get("arity", len(shapes)) or (
+            (dtypes or indexed or "input_types" in d) and len(shapes) != len(types)
+        ):
+            raise ValueError(f"Inconsistent operand descriptors at PC {pc}")
+        for j, shape in enumerate(shapes):
+            if (str(j) in registers) != (shape is None) or (
+                shape is not None and (not shape or any(type(n) is not int or n < 1 for n in shape))
+            ):
+                raise ValueError(f"Invalid operand shape at PC {pc}")
+    if indexed:
+        address = int(bool(d.get("indexed")))
+        mask = address + (i.op != "DMA.GATHER") + (i.op == "ATOMIC.CAS")
+        expected = mask + bool(d.get("masked"))
+        fill = i.op == "DMA.GATHER" and d.get("masked") and len(types) == expected + 1
+        if len(types) != expected and not fill:
+            raise ValueError(f"Invalid indexed operand count at PC {pc}")
+        if address and types[0] not in ("i32", "i64"):
+            raise ValueError(f"Invalid memory index at PC {pc}")
+        if d.get("masked") and types[mask] != "i1":
+            raise ValueError(f"Invalid memory mask at PC {pc}")
 
 
 def dump(obj):
@@ -74,6 +124,9 @@ class Program:
             raise ValueError("Missing launch attributes")
         if not set(self.header["outputs"]).issubset(self.header["args"]):
             raise ValueError("Unknown output binding")
+        dtypes = self.header.get("dtypes", {})
+        if any(key not in self.header["args"] or value not in LANE_TYPES for key, value in dtypes.items()):
+            raise ValueError("Invalid buffer type or binding")
         depth = 0
         levels = []
         for pc, i in enumerate(self.code):
@@ -82,12 +135,14 @@ class Program:
             levels.append(depth)
             if i.op == "HALT" and pc != len(self.code) - 1:
                 raise ValueError("Unexpected HALT")
-            if i.op == "GET_PID" and i.imm not in (0, 1, 2):
+            if i.op in ("GET_PID", "GET_GRID") and i.imm not in (0, 1, 2):
                 raise ValueError("Invalid PID axis")
             if i.op == "BR" and i.flags not in (0, 1, 2):
                 raise ValueError("Unknown branch condition")
             if i.op.startswith("DMA.") and "binding" in i.desc and i.desc["binding"] not in self.header["args"]:
                 raise ValueError(f"Unknown DMA binding at PC {pc}")
+            if self.header["counters"] == "tile":
+                _verify_tile_operands(i, pc, dtypes)
             if "shape" in i.desc and (
                 not i.desc["shape"] or any(type(n) is not int or n < 1 for n in i.desc["shape"])
             ):

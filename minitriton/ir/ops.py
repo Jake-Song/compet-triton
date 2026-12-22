@@ -123,7 +123,7 @@ class Op:
 
 
 def _fmt_scalar_lit(val: Any, ty_name: str) -> str:
-    if ty_name in ("f16", "f32", "f64"):
+    if ty_name in ("f16", "bf16", "f32", "f64"):
         return f"{float(val):.6e}"
     if ty_name == "i1":
         return "true" if val else "false"

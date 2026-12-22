@@ -16,7 +16,7 @@ class IRType:
 
 @dataclass(frozen=True)
 class ScalarType(IRType):
-    name: Literal["i1", "i32", "i64", "f16", "f32", "f64", "void"]
+    name: Literal["i1", "i32", "i64", "f16", "bf16", "f32", "f64", "void"]
 
     @property
     def bitwidth(self) -> int:
@@ -24,6 +24,7 @@ class ScalarType(IRType):
             "void": 0,
             "i1": 1,
             "f16": 16,
+            "bf16": 16,
             "i32": 32,
             "f32": 32,
             "i64": 64,
@@ -36,7 +37,7 @@ class ScalarType(IRType):
 
     @property
     def is_float(self) -> bool:
-        return self.name in ("f16", "f32", "f64")
+        return self.name in ("f16", "bf16", "f32", "f64")
 
     @property
     def is_int(self) -> bool:
@@ -51,8 +52,15 @@ I1 = ScalarType("i1")
 I32 = ScalarType("i32")
 I64 = ScalarType("i64")
 F16 = ScalarType("f16")
+BF16 = ScalarType("bf16")
 F32 = ScalarType("f32")
 F64 = ScalarType("f64")
+
+BUFFER_TYPES = {"float32": F32, "float16": F16, "bfloat16": BF16, "int32": I32, "int64": I64, "bool": I1}
+
+
+def element(ty: IRType) -> IRType:
+    return ty.elem_type if isinstance(ty, TensorType) else ty
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,5 @@
 // MiniNPU v1 interpreter. Python supplies decoded ISA words and contiguous
-// FP32 bindings. Timings are derived from issued instructions, never reports.
+// typed bindings. Timings are derived from issued instructions, never reports.
 #pragma once
 #include "MatrixEngine.h"
 #include <cmath>
@@ -68,7 +68,7 @@ struct Pending {
 };
 struct Core {
   std::vector<float> vmem;
-  std::map<Int, double> regs;
+  std::map<Int, long double> regs;
   std::map<Int, Pending> inputs, outputs;
   std::map<Int, Int> resident;
   std::vector<Access> bundle;
@@ -218,6 +218,7 @@ inline Hardware hardware(const py::dict &cfg) {
   return hw;
 }
 
+struct Operand;
 class Machine {
   py::dict h, mem, packed;
   Hardware hw;
@@ -233,7 +234,7 @@ class Machine {
   std::map<std::tuple<string, Int, Int>, std::vector<float>> broadcasts;
   Int pc = 0, idx = 0, cid = 0, slot = 0, rank = 0, wave = -1, steps = 0;
   Int length, block, vpuLatency, sharedCapacity;
-  Shape ids, slots, tile, extent, origin, pid;
+  Shape ids, slots, tile, extent, origin, pid, gridSize;
   py::dict job;
   py::list accesses;
   Core &core() { return cores.at(cid); }
@@ -301,6 +302,9 @@ class Machine {
   void stage(const Instruction &i);
   void pair(const Instruction &i);
   void dma(const Instruction &i);
+  void indexed(const Instruction &i);
+  void blocked(const Instruction &i);
+  std::vector<Operand> operands(const Instruction &i, const Shape &shape, Int arity, Shape &sources);
   void mxu(const Instruction &i);
   void network(const Instruction &i);
   void vector(const Instruction &i);

@@ -76,10 +76,14 @@ void Machine::dispatch(Int limit) {
       if (!i.flags || bool(r.at(i.a)) == (i.flags == 1)) next = i.imm;
     } else if (op == "GET_PID") {
       r[i.dst] = pid.at(i.imm);
+    } else if (op == "GET_GRID") {
+      r[i.dst] = gridSize.at(i.imm);
     } else if (op == "MOV") {
-      r[i.dst] = i.flags ? r.at(i.a) : d.contains("value") ? d["value"].cast<double>() : i.imm;
+      r[i.dst] = i.flags ? r.at(i.a) : d.contains("param") ? literal(mem[d["param"]])
+                     : d.contains("value") ? literal(d["value"]) : i.imm;
     } else if (!d.contains("shape") && (op == "ADD" || op == "SUB" || op == "MUL" || op == "DIV" ||
-                                        op == "REM" || op == "SHL" || op == "CMP")) {
+                                        op == "REM" || op == "SHL" || op == "CMP" ||
+                                        op == "AND" || op == "OR" || op == "XOR")) {
       r[i.dst] = scalar(op == "CMP" ? strval(d, "predicate", "cmplt") : op, r.at(i.a), r.at(i.b));
     } else if (op == "WAIT_OUTPUT" || op == "WAIT") {
       bool input = op == "WAIT";
@@ -109,6 +113,10 @@ void Machine::dispatch(Int limit) {
           }
         }
       }
+    } else if (op == "DMA.GATHER" || op == "DMA.SCATTER" || op.find("ATOMIC.") == 0) {
+      indexed(i);
+    } else if (op == "DMA.LD.BLOCK" || op == "DMA.ST.BLOCK") {
+      blocked(i);
     } else if (op.find("DMA.") == 0) {
       dma(i);
     } else if (op.find("MXU.") == 0) {
@@ -126,6 +134,7 @@ void Machine::dispatch(Int limit) {
 }
 
 py::dict Machine::run(Shape grid, Int limit) {
+  gridSize = grid;
   if (h.contains("jobs")) {
     for (auto item : h["jobs"].cast<py::list>()) {
       job = item.cast<py::dict>();

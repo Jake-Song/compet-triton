@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from minitriton.conversion.addressing import linear_length
 from minitriton.ir.elementwise import VPU_OPS
 from minitriton.ir.ops import Module, Value
 from minitriton.ir.types import PointerType, TensorType
@@ -28,18 +29,6 @@ def _trace_root_param_name(v: Value) -> str:
         else:
             break
     return cur.name.lstrip("%")
-
-
-def _find_length_param(module: Module) -> str | None:
-    """Find the scalar length bound parameter from `arith.cmpi slt, offsets, splat(n)`."""
-    for op in module.function.body.ops:
-        if op.opcode == "arith.cmpi":
-            rhs = op.operands[1]
-            if rhs.defining_op is not None and rhs.defining_op.opcode == "tt.splat":
-                rhs = rhs.defining_op.operands[0]
-            if rhs.defining_op is None:
-                return rhs.name.lstrip("%")
-    return None
 
 
 def _const_float(v: Value) -> float | None:
@@ -119,6 +108,7 @@ def run_npu_pipeline(
     cfg = target or NPUTargetConfig()
     fn = ttir.function
     rows = any(isinstance(p.ty, TensorType) for p in fn.params)
+    length = None if rows else linear_length(ttir)
     params = [p.name.lstrip("%") for p in fn.params if isinstance(p.ty, (PointerType, TensorType))]
     if rows:
         shapes = {op.result.ty.shape for op in fn.body.ops if op.opcode == "tt.load"
@@ -183,7 +173,7 @@ def run_npu_pipeline(
     if output is None:
         raise ValueError("Expected a vector store")
     mod, trace = lower_vector_ir(
-        builder.finish(*output, scalar=scalar), cfg, block, fn.name, params, _find_length_param(ttir),
+        builder.finish(*output, scalar=scalar), cfg, block, fn.name, params, length,
         reuse_intermediate_buffers, "ttir.lower_to_npuir",
     )
     verify_vliw_hazards(mod)

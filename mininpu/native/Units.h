@@ -1,11 +1,46 @@
 #pragma once
 #include "Memory.h"
+#include "Collectives.h"
 
 namespace npu {
+// Project the output batch coordinate into each operand's leading axes.
+inline Int batchIndex(Int index, const Shape &batch, const Shape &source) {
+  if (batch.size() < source.size()) throw std::invalid_argument("Invalid batch rank");
+  Int offset = 0, stride = 1;
+  for (size_t i = 0; i < source.size(); ++i) {
+    Int size = source[source.size()-1-i], extent = batch[batch.size()-1-i];
+    if (size != 1 && size != extent) throw std::invalid_argument("Invalid batch broadcast");
+    if (size != 1) offset += stride * (index % extent);
+    stride *= size;
+    index /= extent;
+  }
+  return offset;
+}
+
 void Machine::mxu(const Instruction &i) {
   auto &d = i.d;
   bool matrix = d.contains("stride");
   auto shape = matrix ? extent : d["shape"].cast<Shape>();
+  if (i.op == "MXU.BATCH") {
+    if (matrix || shape.size() < 3) throw std::invalid_argument("Invalid batch product");
+    elements(shape);
+    Shape batch(shape.begin(), shape.end()-2);
+    auto left = d["batch_a"].cast<Shape>(), right = d["batch_b"].cast<Shape>();
+    Int m = shape[shape.size()-2], n = shape.back(), k = num(d, "width");
+    Int ab = elements({m, k}), bb = elements({k, n}), cb = elements({m, n});
+    if (elements(left)*ab > INT32_MAX || elements(right)*bb > INT32_MAX)
+      throw std::invalid_argument("Batch product too large");
+    auto part = i;
+    part.op = "MXU.MATMUL";
+    part.d = py::dict("shape"_a = Shape{m, n}, "width"_a = k);
+    for (Int j = 0; j < elements(batch); ++j) {
+      part.a = i.a + 4 * ab * batchIndex(j, batch, left);
+      part.b = i.b + 4 * bb * batchIndex(j, batch, right);
+      part.dst = i.dst + 4 * cb * j;
+      mxu(part);
+    }
+    return;
+  }
   Int m = shape.at(0), n = shape.at(1), pitch = matrix ? num(d, "pitch") : n;
   auto dst = matrix ? acc(i.dst, d, rank, true) : view(cid, i.dst, elements({m, n}), true);
   if (i.op == "MXU.ZERO") {
@@ -93,10 +128,13 @@ void Machine::network(const Instruction &i) {
   }
 }
 
-inline double scalar(const string &op, double x, double y) {
+inline Number scalar(const string &op, Number x, Number y) {
   if (op == "ADD") return x + y;
   if (op == "SUB") return x - y;
   if (op == "MUL") return x * y;
+  if (op == "AND") return integer(x) & integer(y);
+  if (op == "OR") return integer(x) | integer(y);
+  if (op == "XOR") return integer(x) ^ integer(y);
   if (op == "SHL") return y >= 0 && y < 32 ? std::ldexp(x, int(y)) : 0;
   if (op == "DIV" || op == "REM") {
     if (!y) throw std::invalid_argument("Division by zero");
@@ -128,6 +166,30 @@ inline float evaluate(const string &name, float x, float y, float z) {
   if (name == "rsqrt") return 1.f / std::sqrt(x);
   if (name == "exp") return std::exp(x);
   if (name == "log") return std::log(x);
+  if (name == "sin") return std::sin(x);
+  if (name == "cos") return std::cos(x);
+  if (name == "tan") return std::tan(x);
+  if (name == "asin") return std::asin(x);
+  if (name == "acos") return std::acos(x);
+  if (name == "atan") return std::atan(x);
+  if (name == "sinh") return std::sinh(x);
+  if (name == "cosh") return std::cosh(x);
+  if (name == "erf") return std::erf(x);
+  if (name == "erfc") return std::erfc(x);
+  if (name == "exp2") return std::exp2(x);
+  if (name == "log2") return std::log2(x);
+  if (name == "expm1") return std::expm1(x);
+  if (name == "log1p") return std::log1p(x);
+  if (name == "reciprocal") return 1.f / x;
+  if (name == "floor") return std::floor(x);
+  if (name == "ceil") return std::ceil(x);
+  if (name == "round") return std::nearbyint(x);
+  if (name == "trunc") return std::trunc(x);
+  if (name == "sign") return std::isnan(x) ? x : float((x > 0) - (x < 0));
+  if (name == "isinf") return std::isinf(x);
+  if (name == "isnan") return std::isnan(x);
+  if (name == "atan2") return std::atan2(x, y);
+  if (name == "fmod") return std::fmod(x, y);
   if (name == "tanh") return std::tanh(x);
   if (name == "sigmoid") {
     float mag = std::exp(-std::abs(x));
@@ -137,30 +199,29 @@ inline float evaluate(const string &name, float x, float y, float z) {
   return scalar(name, x, y);
 }
 
-struct Operand {
-  float constant = 0;
-  const float *data = nullptr;
-  Shape shape;
-  float get(Int index, const Shape &out) const {
-    if (!data) return constant;
-    if (shape == out) return data[index];
-    Int offset = 0, stride = 1;
-    for (size_t j = 0; j < shape.size(); ++j) {
-      Int n = shape[shape.size() - 1 - j], size = out.at(out.size() - 1 - j);
-      if (n != size && n != 1) throw std::invalid_argument("Incompatible broadcast");
-      if (n > 1) offset += index % size * stride;
-      index /= size;
-      stride *= n;
-    }
-    return data[offset];
-  }
-};
-
 void Machine::vector(const Instruction &i) {
   auto &d = i.d;
   string name = i.op;
   if (name.find("VPU.V") == 0) name = name.substr(5, name.size() - 9);
   std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+  if (num(d, "scalar_result")) {
+    auto &regs = core().regs;
+    Int arity = num(d, "arity");
+    if (arity < 1 || arity > 3) throw std::invalid_argument("Invalid scalar operation");
+    Type type = laneType(strval(d, "dtype", "f32"));
+    float lane[2];
+    if (i.op == "BITCAST") {
+      if (type != Type::F32 && type != Type::I32) throw std::invalid_argument("Invalid scalar bitcast");
+      writeLane(lane, 0, type == Type::I32 ? Type::F32 : Type::I32, regs.at(i.a));
+    } else {
+      Number value = regs.at(i.a);
+      if (i.op != "CAST")
+        value = evaluate(name, value, arity >= 2 ? regs.at(i.b) : 0, arity >= 3 ? regs.at(i.c) : 0);
+      writeLane(lane, 0, type, value);
+    }
+    regs[i.dst] = readLane(lane, 0, type);
+    return;
+  }
   if (d.contains("stride")) {
     auto dst = acc(i.dst, d, rank, true), src = acc(i.a, d, 0);
     bool bias = d.contains("rhs_stride"), column = num(d, "column");
@@ -176,64 +237,108 @@ void Machine::vector(const Instruction &i) {
   }
   auto shape = d["shape"].cast<Shape>();
   Int n = elements(shape);
-  auto dst = view(cid, i.dst, n, true);
-  Shape sources, addrs{i.a, i.b, i.c};
-  Operand args[3];
-  auto constants = d.contains("constants") ? d["constants"].cast<py::dict>() : py::dict();
-  auto regs = d.contains("registers") ? d["registers"].cast<py::dict>() : py::dict();
-  for (Int j = 0; j < num(d, "arity"); ++j) {
-    Int addr = addrs.at(j);
-    auto key = py::str(std::to_string(j));
-    if (constants.contains(key))
-      args[j].constant = constants[key].cast<float>();
-    else if (regs.contains(key))
-      args[j].constant = core().regs.at(addr);
-    else {
-      sources.push_back(addr);
-      auto &s = args[j].shape;
-      s = d.contains("inputs") ? d["inputs"][py::int_(j)].cast<Shape>() : shape;
-      args[j].data = view(cid, addr, elements(s));
-    }
-  }
+  auto type = laneType(strval(d, "dtype", "f32"));
+  auto dst = view(cid, i.dst, n * words(type), true);
+  Shape sources;
+  auto args = operands(i, shape, num(d, "arity"), sources);
   auto &x = args[0];
   Int count = hw.vector(n);
-  std::vector<float> result(n);
-  if (name.find("reduce_") == 0) {
-    if (!x.data || x.shape.empty()) throw std::invalid_argument("Invalid reduction shape");
-    Int width = x.shape.back(), active = length < 0 ? width : std::clamp(length - idx * block, Int(0), width);
-    // A vector bundle can consume the row result in every lane, while a
-    // tensor reduction can have a single destination element per row.
-    Int rows = elements(x.shape) / width;
-    if (n % rows) throw std::invalid_argument("Invalid reduction destination");
-    for (Int r = 0; r < rows && active; ++r) {
-      auto row = x.data + r * width;
-      float value = row[0];
-      for (Int j = 1; j < active; ++j)
-        value = name == "reduce_max"   ? evaluate("max", value, row[j], 0)
-                : name == "reduce_min" ? evaluate("min", value, row[j], 0)
-                                       : value + row[j];
-      std::fill_n(result.begin() + r * (n / rows), n / rows, name == "reduce_mean" ? value / active : value);
-    }
-    for (Int t = std::min(width, hw.vpu) - 1; t; t >>= 1)
+  std::vector<Number> result(n);
+  if (name.find("reduce_") == 0 || i.op == "SCAN" || i.op == "SORT" ||
+      i.op == "TOPK" || i.op == "ARGSORT") {
+    Int valid = length < 0 ? -1 : std::max<Int>(0, length - idx * block);
+    Lines lines(x, d, valid);
+    collective(name, d, x, result, lines);
+    // Typed collectives issue one vector per input group before the tree.
+    // Legacy v1 reductions were billed by destination width.
+    if (d.contains("input_types")) count = hw.vector(elements(x.shape));
+    for (Int t = std::min(lines.width, hw.vpu)-1; t; t >>= 1)
       ++count;
+  } else if (i.op == "GATHER" || i.op == "SCATTER") {
+    auto indexShape = d["index_shape"].cast<Shape>();
+    Int size = elements(x.shape), updates = elements(indexShape);
+    bool scatter = i.op == "SCATTER";
+    if (!x.data || n != (scatter ? size : updates))
+      throw std::invalid_argument("Invalid gather/scatter shape");
+    IndexMap locate(d, indexShape, size, args[1]);
+    if (scatter)
+      for (Int j = 0; j < size; ++j) result[j] = x.at(j);
+    for (Int j = 0; j < updates; ++j) {
+      Int pos = locate(args[1], j, indexShape);
+      if (pos < 0 || pos >= size) throw std::out_of_range("Index outside tensor");
+      if (scatter) result[pos] = args[2].get(j, indexShape);
+      else result[j] = x.at(pos);
+    }
+  } else if (i.op == "REINDEX") {
+    auto strides = d["strides"].cast<Shape>();
+    auto period = d.contains("period") ? d["period"].cast<Shape>() : shape;
+    Int start = num(d, "start"), size = elements(x.shape);
+    if (!x.data || strides.size() != shape.size() || period.size() != shape.size())
+      throw std::invalid_argument("Invalid reindex descriptor");
+    elements(period);
+    for (Int j = 0; j < n; ++j) {
+      Int offset = start, rest = j;
+      for (Int k = shape.size()-1; k >= 0; --k) {
+        if (strides[k] < INT32_MIN || strides[k] > INT32_MAX)
+          throw std::invalid_argument("Invalid reindex stride");
+        offset += (rest % shape[k]) % period[k] * strides[k];
+        rest /= shape[k];
+      }
+      if (offset < 0 || offset >= size) throw std::out_of_range("Slice outside tensor");
+      result[j] = x.at(offset);
+    }
+  } else if (i.op == "CAT") {
+    Int axis = num(d, "axis"), left = x.shape.at(axis), right = args[1].shape.at(axis);
+    for (Int k = axis + 1; k < Int(shape.size()); ++k) {
+      left *= shape[k];
+      right *= shape[k];
+    }
+    if (!x.data || !args[1].data || n % (left+right) ||
+        n/(left+right)*left != elements(x.shape) || n/(left+right)*right != elements(args[1].shape))
+      throw std::invalid_argument("Incompatible concatenation");
+    for (Int j = 0; j < n; ++j) {
+      Int outer = j/(left+right), col = j%(left+right);
+      result[j] = col < left ? x.at(outer*left+col) : args[1].at(outer*right+col-left);
+    }
   } else if (i.op == "TRANSPOSE") {
     if (!x.data || x.shape.size() != 2 || shape != Shape{x.shape[1], x.shape[0]})
       throw std::invalid_argument("Invalid transpose");
     for (Int j = 0; j < n; ++j)
-      result[j] = x.data[(j % shape[1]) * shape[0] + j / shape[1]];
+      result[j] = x.at((j % shape[1]) * shape[0] + j / shape[1]);
   } else if (i.op == "VFILL") {
-    std::fill(result.begin(), result.end(), d["value"].cast<float>());
+    std::fill(result.begin(), result.end(), literal(d["value"]));
   } else if (i.op == "VRANGE") {
-    std::iota(result.begin(), result.end(), i.imm);
+    std::iota(result.begin(), result.end(), num(d, "start", i.imm));
+  } else if (i.op == "RESHAPE" || i.op == "FIRST") {
+    Int size = elements(x.shape);
+    if (!x.data || (i.op == "RESHAPE" ? size != n : size % n != 0))
+      throw std::invalid_argument("Invalid reshape or reduction result");
+    for (Int j = 0; j < n; ++j) result[j] = x.at(j * (size / n));
   } else {
     bool integer =
-        i.op == "ADD" || i.op == "SUB" || i.op == "MUL" || i.op == "DIV" || i.op == "REM" || i.op == "SHL";
+        i.op == "ADD" || i.op == "SUB" || i.op == "MUL" || i.op == "DIV" || i.op == "REM" ||
+        i.op == "SHL" || i.op == "AND" || i.op == "OR" || i.op == "XOR";
     for (Int j = 0; j < n; ++j) {
       auto a = x.get(j, shape), b = args[1].get(j, shape);
-      result[j] = integer ? scalar(i.op, a, b) : evaluate(name, a, b, args[2].get(j, shape));
+      if (integer || name.find("cmp") == 0)
+        result[j] = scalar(integer ? i.op : name, a, b);
+      else if (name == "copy" || name == "vbroadcast" || i.op == "CAST" || i.op == "BITCAST")
+        result[j] = a;
+      else if (name == "select")
+        result[j] = a != 0 ? b : args[2].get(j, shape);
+      else if (name == "min" || name == "max")
+        result[j] = combine(name, a, b, type);
+      else
+        result[j] = evaluate(name, a, b, args[2].get(j, shape));
     }
   }
-  std::copy_n(result.data(), n, dst);
+  if (i.op == "BITCAST") {
+    if (!x.data || x.shape != shape || words(type) != 1 || words(x.type) != 1)
+      throw std::invalid_argument("Invalid bitcast");
+    std::memmove(dst, x.data, n * sizeof(float));
+  } else {
+    for (Int j = 0; j < n; ++j) writeLane(dst, j, type, result[j]);
+  }
   auto read = hw.bankPenalty * contiguous(hw.layout, sources, n, false, hw.vpu);
   auto write = hw.bankPenalty * contiguous(hw.layout, {i.dst}, n, true, hw.vpu);
   auto cycles = vpuLatency + count + read + write;

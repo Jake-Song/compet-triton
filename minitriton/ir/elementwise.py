@@ -1,6 +1,11 @@
 """Operand conventions shared by TTIR selection, VLIW printing and execution."""
 
+MATH_UNARY = (
+    "sin cos tan asin acos atan sinh cosh erf erfc exp2 log2 expm1 log1p "
+    "reciprocal floor ceil round trunc sign isinf isnan"
+).split()
 UNARY = {
+    **{name: f"math.{name}" for name in MATH_UNARY},
     "neg": "arith.negf", "abs": "math.absf", "exp": "math.exp", "log": "math.log",
     "sqrt": "math.sqrt", "rsqrt": "math.rsqrt", "tanh": "math.tanh", "sigmoid": "tt.sigmoid",
 }
@@ -13,6 +18,7 @@ VPU_OPS = {
     "arith.addf": "npu.vpu_add", "arith.subf": "npu.vpu_sub",
     "arith.mulf": "npu.vpu_mul", "arith.divf": "npu.vpu_div",
     "arith.maximumf": "npu.vpu_max", "arith.minimumf": "npu.vpu_min",
+    "math.atan2": "npu.vpu_atan2", "arith.remf": "npu.vpu_fmod",
     "math.powf": "npu.vpu_pow", "arith.fma": "npu.vpu_fma",
     "arith.select": "npu.vpu_select",
     **{op: f"npu.vpu_cmp{pred}" for pred, op in CMPF.items()},

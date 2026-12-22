@@ -131,6 +131,30 @@ def SqrtOp : UnaryOp<"vpu_sqrt">;
 def RsqrtOp : UnaryOp<"vpu_rsqrt">;
 def TanhOp : UnaryOp<"vpu_tanh">;
 def SigmoidOp : UnaryOp<"vpu_sigmoid">;
+def SinOp : UnaryOp<"vpu_sin">;
+def CosOp : UnaryOp<"vpu_cos">;
+def TanOp : UnaryOp<"vpu_tan">;
+def AsinOp : UnaryOp<"vpu_asin">;
+def AcosOp : UnaryOp<"vpu_acos">;
+def AtanOp : UnaryOp<"vpu_atan">;
+def SinhOp : UnaryOp<"vpu_sinh">;
+def CoshOp : UnaryOp<"vpu_cosh">;
+def ErfOp : UnaryOp<"vpu_erf">;
+def ErfcOp : UnaryOp<"vpu_erfc">;
+def Exp2Op : UnaryOp<"vpu_exp2">;
+def Log2Op : UnaryOp<"vpu_log2">;
+def Expm1Op : UnaryOp<"vpu_expm1">;
+def Log1pOp : UnaryOp<"vpu_log1p">;
+def ReciprocalOp : UnaryOp<"vpu_reciprocal">;
+def FloorOp : UnaryOp<"vpu_floor">;
+def CeilOp : UnaryOp<"vpu_ceil">;
+def RoundOp : UnaryOp<"vpu_round">;
+def TruncOp : UnaryOp<"vpu_trunc">;
+def SignOp : UnaryOp<"vpu_sign">;
+def IsinfOp : UnaryOp<"vpu_isinf">;
+def IsnanOp : UnaryOp<"vpu_isnan">;
+def Atan2Op : BinaryOp<"vpu_atan2">;
+def FmodOp : BinaryOp<"vpu_fmod">;
 // Each block reduction broadcasts its result to all lanes. Keep the row intact.
 def ReduceSumOp : UnaryOp<"vpu_reduce_sum">;
 def ReduceMaxOp : UnaryOp<"vpu_reduce_max">;
@@ -167,3 +191,11 @@ def TileProductOp : NPU_Op<"mxu_tile_matmul"> {
 def TileStoreOp : NPU_Op<"dma_store_tile"> {
   let arguments = (ins Variadic<AnyType>:$inputs, StrAttr:$kind);
 }
+// Indexed accesses carry an HBM binding and SSA operands for the offset,
+// predicate and value. Atomic instructions also return the previous value.
+def GatherOp : TileCompute<"dma_gather">;
+def ScatterOp : NPU_Op<"dma_scatter"> {
+  let arguments = (ins Variadic<AnyType>:$inputs, StrAttr:$kind);
+}
+def AtomicOp : TileCompute<"atomic">;
+def BatchProductOp : TileCompute<"mxu_batch_matmul">;

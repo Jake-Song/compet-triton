@@ -42,7 +42,9 @@ struct Allocator {
       if (!outer) return def->emitError("unscoped tile use");
       until = std::max(until, position[outer]);
     }
-    int64_t size = type.getNumElements() * 4, offset = 0;
+    // Narrow floats are unpacked to FP32 in VMEM. A 64-bit index consumes
+    // two words so distinct large indices never alias through FP32 rounding.
+    int64_t size = type.getNumElements() * (type.getElementType().isInteger(64) ? 8 : 4), offset = 0;
     llvm::sort(live, [](Span a, Span b) { return a.offset < b.offset; });
     for (Span s : live) {
       if (offset + size <= s.offset) break;
@@ -91,6 +93,9 @@ struct Allocator {
         if (isa<TileLoadOp>(op)) opcode = "DMA.LD.2D";
         if (isa<TileStoreOp>(op)) opcode = "DMA.ST.2D";
         if (isa<TileTransposeOp>(op)) opcode = "TRANSPOSE";
+        if (isa<GatherOp>(op)) opcode = "DMA.GATHER";
+        if (isa<ScatterOp>(op)) opcode = "DMA.SCATTER";
+        if (isa<BatchProductOp>(op)) opcode = "MXU.BATCH";
         if (op.getNumResults())
           set(&op, "npu.location", loc[op.getResult(0)]);
         plan.push_back(llvm::json::Object{{"id", number(&op, "npu.id")},

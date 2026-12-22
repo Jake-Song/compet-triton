@@ -1,12 +1,12 @@
 # MiniTriton NPU 구현 현황 · L0~L11
 
-2026-12-22 · `0758bee` 기준, PE 배열 변경 포함 · [계층 정의](NPU_OPTIMIZATION_LAYERS.md) · [구현 로드맵](NPU_IMPLEMENTATION_ROADMAP.md) · [검증 방법과 결과](#validation)
+2026-12-22 · `95a8048` 이후 [DSL P0~P6](DSL_OPERATIONS.md) 포함 · [계층 정의](NPU_OPTIMIZATION_LAYERS.md) · [구현 로드맵](NPU_IMPLEMENTATION_ROADMAP.md) · [검증 방법과 결과](#validation)
 
 **PyTorch 모델과 MiniTriton DSL 커널을 MiniNPU v1 바이너리로 컴파일하고 CPU에서 실행할 수 있다.**
 두 프런트엔드는 표준 행렬곱과 벡터의 네이티브 MLIR 패스를 공유한다. 모델은 여러 커널을 연결하고,
 DSL은 한 커널 안에서 타일과 누산기를 직접 제어할 수도 있다.
 
-현재 검증 범위는 FP32 추론이다. 아래 사이클은 C++ 시뮬레이터가 계산한 가상 NPU 시간이다.
+모델 경로의 검증 범위는 FP32 추론이다. DSL은 FP16·BF16 입력과 FP32 누산, 정수·불리언 버퍼도 지원한다. 아래 사이클은 C++ 시뮬레이터가 계산한 가상 NPU 시간이다.
 호스트의 컴파일·입력 복사·가중치 패킹 시간은 포함하지 않는다. 실물 NPU에서 성능을 검증한 결과는 없다.
 
 [PE 배열 비교](#pe-results) · [타일 선택](#cost-model) · [공유 SRAM 용량 경계](#panel-limit) · [패킹·멀티캐스트·스케줄 비교](#policy-results) · [모델 단계별 비용](#graph-results)
@@ -15,13 +15,13 @@ DSL은 한 커널 안에서 타일과 누산기를 직접 제어할 수도 있�
 
 | 계층 | 현재 할 수 있는 일 | 남은 제약과 다음 작업 |
 |---|---|---|
-| [L0 프런트엔드](#l0) | PyTorch 모델 가져오기, DSL 커널과 명시적 타일 작성 | 일반 벡터 변환에서 [원소 간격이 무시되는 경우](#stride)가 있다. |
+| [L0 프런트엔드](#l0) | PyTorch 모델 가져오기, DSL 커널과 명시적 타일 작성 | [주소식과 마스크](#stride)를 검사한다. DSL 버퍼는 FP64를 거부한다. |
 | [L1 그래프](#l1) | 분기·합류·다중 출력 보존, 조건부 bias·ReLU 융합 | 모델 단계가 직렬로 실행되고 중간 텐서가 HBM을 거친다. |
-| [L2 텐서와 연산자](#l2) | 행렬곱, 원소별 연산, 행 축약, 전치, 직접 작성한 복합 타일 커널 | 축약 축과 지원 패턴이 제한된다. 복합 커널을 자동으로 선택하지 않는다. |
+| [L2 텐서와 연산자](#l2) | 배치 행렬곱, 원소별 연산, 축별 축약·정렬·스캔, 형태 변환 | PyTorch 경로는 축약 축과 지원 패턴이 제한된다. 복합 커널은 직접 작성한다. |
 | [L3 타일링과 병렬화](#l3) | 타일·Split-K·코어 배정과 자동 튜닝 | 전체 K축 패널이 들어가지 않을 때 쓸 분할 단위가 필요하다. |
 | [L4 메모리 계층](#l4) | VMEM 수명과 스필, 공유 SRAM 승격, 출력 슬롯 관리 | 여러 K 구간에 걸쳐 유지할 출력 타일 수와 용량을 함께 결정해야 한다. |
 | [L5 데이터 레이아웃](#l5) | XOR, 뱅크별 패딩, B 타일 패킹, 모델 전치 | 요청 간 패킹 재사용과 전치 제거가 남아 있다. |
-| [L6 데이터 이동](#l6) | 비동기 DMA, 입력 재사용, 패널 멀티캐스트, 디스크립터 중복 제거 | 임의 간격의 전송, 요청 병합과 버스트 선택이 필요하다. |
+| [L6 데이터 이동](#l6) | 비동기 DMA, 입력 재사용, 패널 멀티캐스트, 디스크립터 중복 제거 | 인덱스와 블록 포인터 기반 전송은 유효 바이트를 센다. 요청 병합과 버스트 선택이 남아 있다. |
 | [L7 실행 스케줄링](#l7) | 프리페치 거리 탐색, VPU 재배치, 출력 중첩 | 여러 유닛에 걸친 명령 재배치와 불필요한 동기화 제거가 남아 있다. |
 | [L8 하드웨어 매핑](#l8) | 출력·가중치 고정 PE 배열, 물리 코어 배치, 라우팅, DMA 동기화 ID | 데이터플로 자동 선택, 다중 HBM 포트와 유한한 동기화 자원 배정이 남아 있다. |
 | [L9 명령어 선택](#l9) | 공통 ISA의 DMA·MXU·VPU·제어 명령 생성 | 표준 행렬곱의 명령 수가 K 타일 수에 비례한다. |
@@ -61,12 +61,12 @@ DSL은 한 커널 안에서 타일과 누산기를 직접 제어할 수도 있�
 [프런트엔드 테스트](../tests/test_minitriton_frontends.py)는 모듈 전달과 두 입력 경로의 스케줄 일치를 확인한다.
 
 <a id="stride"></a>
-**확인된 제약** — [일반 벡터 변환](../minitriton/npu/passes.py)은 기본 포인터와 길이를 추출해 연속 DMA를 만든다.
-아래 접근에서 `2*i`의 간격이 사라져 `[0, 1, …, 7]`을 반환한다. 기대값은 `[0, 2, …, 14]`다.
-임의 주소식과 마스크에 대한 검증은 [로드맵 R1](NPU_IMPLEMENTATION_ROADMAP.md#r1)에 정리했다.
+**주소식과 마스크**를 [TTIR에서 검사](../minitriton/conversion/addressing.py)한다. 연속 블록과 공통 길이 조건을 만족하면 기존 벡터 DMA를 사용한다.
+간격 2, 역순, 간접 인덱스, 서로 다른 읽기·쓰기 마스크는 [인덱스별 접근](../mininpu/native/Indexed.h)으로 실행한다.
+[회귀 테스트](../tests/test_dsl_memory.py)는 아래 사례가 `[0, 2, 4, 6, 8, 10, 12, 14]`를 반환하는지 바이너리 재실행까지 확인한다.
 
 <details>
-<summary>일반 벡터에서 원소 간격이 무시되는 사례 재현</summary>
+<summary>원소 간격 2로 읽고 연속 위치에 저장하는 예제</summary>
 
 DSL이 함수 소스를 읽을 수 있도록 아래 코드를 Python 파일에 저장해 실행한다.
 
@@ -83,7 +83,7 @@ def stride_kernel(x, out, n, BLOCK: mt.constexpr):
 x = np.arange(16, dtype=np.float32)
 out = np.full(8, np.nan, dtype=np.float32)
 stride_kernel[1](x, out, 8, BLOCK=8)
-print(out, x[::2])
+np.testing.assert_array_equal(out, x[::2])
 ```
 
 </details>
@@ -100,11 +100,11 @@ print(out, x[::2])
 ### L2. 텐서와 연산자
 
 - **모델**은 FP32 행렬곱, 열·행 브로드캐스트, 원소별 산술과 활성화, 마지막 축 합·평균, 2D 전치를 지원한다. 2D 입력의 열별 합계처럼 지원하지 않는 축약은 오류로 처리한다.
-- **DSL**은 [TTIR 상수 접기·FMA 융합·CSE·DCE](../minitriton/passes/ttir.py), [행 단위 축약과 softmax](../tests/test_dsl_pipeline.py), 비교·선택 및 초월함수를 지원한다. 일반 벡터 커널의 출력 저장은 한 번이다.
+- **DSL**은 [TTIR 상수 접기·FMA 융합·CSE·DCE](../minitriton/passes/ttir.py), [행 단위 축약과 softmax](../tests/test_dsl_pipeline.py), 비교·선택 및 초월함수를 지원한다. 단일 출력의 연속 FP32 벡터는 VLIW 경로를 사용한다. [DSL 타일 경로](DSL_OPERATIONS.md)는 다중 출력, 축별 축약, top-k, 스캔, 배치 행렬곱, 임베딩과 원자 연산도 실행한다.
 - **명시적 타일**로 [FlashAttention](../examples/flash_attention.py), [SwiGLU·RMSNorm·LayerNorm과 다중 출력](../tests/test_dsl_extensions_and_l5_l8.py)을 검증했다. 타일 경계 처리와 연산 순서는 커널 작성자가 결정한다.
 
 <a id="phases"></a>
-## P1~P6에서 달라진 점과 이후의 통합
+## NPU 최적화 P1~P6에서 달라진 점과 이후의 통합
 
 P1~P6는 `a8779c9` 이후 `63f251d`까지 진행한 개발 단계다. 이후에 추가한 정책과 공통 ISA의 현재 동작은 아래 계층별 상세표에서 다룬다.
 
@@ -196,7 +196,7 @@ P1~P6는 `a8779c9` 이후 `63f251d`까지 진행한 개발 단계다. 이후에 
 | 비동기 입력 DMA | 구현 | 행렬 A/B 타일 쌍의 전송을 발행하고 `!npu.token`을 반환한다. |
 | DMA 대기 | 구현 | `npu.wait`가 토큰을 받아 MXU가 사용할 두 타일을 반환한다. |
 | 프리페치 | 구현 | `prefetch_distance`로 K 타일을 얼마나 앞서 요청할지 정한다. 입력 슬롯 S개에서 기본값과 상한은 S−1이다. |
-| 2D DMA | 부분 구현 | 행렬 타일과 축소된 경계, 명시적 타일의 좌표와 유효 영역을 처리한다. 임의의 간격·반복 횟수를 받는 범용 DMA는 없다. |
+| 2D DMA | 부분 구현 | 블록 포인터의 다차원 간격·경계와 타일별 유효 영역을 처리한다. 반복 패턴을 합쳐 DMA 요청 수를 줄이는 최적화가 남아 있다. |
 | 데이터 재사용 | 부분 구현 | GEMM에서는 C 누산기를 유지하고 bias와 ReLU를 적용한 뒤 결과만 저장한다. 모델의 다음 커널로 타일을 직접 넘기지는 않는다. |
 | DMA 요청 병합 | 미구현 | 인접한 작은 전송을 분석해 하나의 큰 요청으로 묶어야 한다. |
 | 버스트 최적화 | 미구현 | 시작 비용, 정렬, 대역폭을 고려해 전송 크기를 선택해야 한다. |
@@ -297,10 +297,11 @@ XOR, 단일 코어, 후처리 없음이다. 명령 수는 `len(mininpu.Program.d
 ## 검증 방법과 결과
 
 저장소 루트에서 [설치와 빌드](../README.md#설치와-검증)를 마친 뒤 실행한다. Python 3.11.13으로
-전체 테스트 **225개가 통과**했다. PyTorch의 NVML 초기화 경고가 1건 있었다. 아래 예제는 별도 실행했다.
+전체 테스트 **370개가 통과**했다. PyTorch의 NVML 초기화 경고가 1건 있었다. 아래 예제는 별도 실행했다.
 
 ```bash
 .venv/bin/python -m pytest -q --tb=short
+.venv/bin/python -m examples.dsl_ops
 .venv/bin/python -m examples.npu_frontends
 .venv/bin/python -m examples.npu_tiling
 .venv/bin/python -m examples.npu_memory
@@ -309,8 +310,9 @@ XOR, 단일 코어, 후처리 없음이다. 명령 수는 `len(mininpu.Program.d
 .venv/bin/python -m examples.isa_replay
 ```
 
+- [DSL 통합 예제](../examples/dsl_ops.py)는 FP16 테이블에서 10개 토큰을 조회해 배치 행렬곱과 GELU, top-k, 원자 갱신을 수행한다. VMEM은 3,648 B, HBM 읽기는 952 B, MAC은 1,280회다. 세 출력을 NumPy와 비교하고 바이너리 재실행으로 확인했다.
 - [프로파일링](../examples/npu_profile.py)에서 `(M,N,K)=(65,96,83)`, 열 bias와 ReLU, 4코어로 9,576개 후보 중 정적 상위 12개를 실행했다. 12개 모두 예상·실행 사이클이 일치했다. 정적 1위가 2,385사이클로 이 중 가장 빨랐다. 나머지 후보는 수치 실행하지 않았다. 벡터는 345사이클 중 DMA와 VPU가 206사이클 겹쳤다.
-- [FlashAttention 독립 실행](../examples/isa_replay.py)에서 Q는 17×32, K와 V는 49×32, BM=BN=16이다. 정적 명령 63개를 두 프로그램에서 총 322회 실행해 4,830사이클이 걸렸다. NumPy 출력, 재조립한 바이트열의 동일성, 별도 프로세스의 실행 사이클을 확인했다.
+- [FlashAttention 독립 실행](../examples/isa_replay.py)에서 Q는 17×32, K와 V는 49×32, BM=BN=16이다. 정적 명령 63개를 두 프로그램에서 총 322회 실행했다. 기존 v1 바이너리는 4,830사이클, 새 바이너리는 4,846사이클이다. [축약 입력 폭을 반영한 비용](NPU_ISA.md#collective-cycles) 때문에 16사이클이 늘었다. 두 출력이 원소별로 같고 NumPy 허용 오차를 만족하며 재조립한 바이트열도 각각 원본과 일치했다.
 
 <a id="pe-results"></a>
 ## L8 PE 배열 검증 결과

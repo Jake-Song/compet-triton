@@ -388,6 +388,10 @@ static bool isVPU(Operation *op) {
   return isa<AddOp, SubOp, MulOp, DivOp, MaxOp, MinOp, PowOp, FmaOp, SelectOp,
              CmpLtOp, CmpLeOp, CmpGtOp, CmpGeOp, CmpEqOp, CmpNeOp,
              NegOp, AbsOp, ExpOp, LogOp, SqrtOp, RsqrtOp, TanhOp, SigmoidOp,
+             SinOp, CosOp, TanOp, AsinOp, AcosOp, AtanOp,
+             SinhOp, CoshOp, ErfOp, ErfcOp, Exp2Op, Log2Op,
+             Expm1Op, Log1pOp, ReciprocalOp, FloorOp, CeilOp, RoundOp,
+             TruncOp, SignOp, IsinfOp, IsnanOp, Atan2Op, FmodOp,
              ReduceSumOp, ReduceMaxOp, ReduceMinOp, ReduceMeanOp>(op);
 }
 

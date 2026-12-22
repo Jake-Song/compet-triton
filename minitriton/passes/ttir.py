@@ -18,7 +18,7 @@ from minitriton.ir.ops import Module, Op, Value
 from minitriton.ir.types import I32, PointerType, ScalarType, TensorType
 from minitriton.passes.pass_manager import Pass, PassManager
 
-_SIDE_EFFECT_OPS = frozenset({"tt.store", "tt.store_tile", "tt.return"})
+_SIDE_EFFECT_OPS = frozenset({"tt.store", "tt.store_tile", "tt.index_store", "tt.block_store", "tt.atomic", "tt.return"})
 
 _COMMUTATIVE_OPS = frozenset(
     {

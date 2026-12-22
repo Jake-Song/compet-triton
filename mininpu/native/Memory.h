@@ -1,5 +1,5 @@
 #pragma once
-#include "Machine.h"
+#include "Indexed.h"
 
 namespace npu {
 inline Int contiguous(const BankLayout &hw, const Shape &offsets, Int count, bool write, Int width = 256) {
@@ -53,6 +53,8 @@ void Machine::linear(const Instruction &i) {
       valid = 1;
     }
     if (start < 0) throw std::invalid_argument("Negative linear offset");
+    if (h.contains("dtypes") && valid && start + valid > buf.size())
+      throw std::out_of_range("Active vector DMA exceeds HBM buffer " + strval(d, "hbm_param"));
     valid = std::min(valid, std::max<Int>(0, buf.size() - start));
     external = valid ? buf.mutable_data() + start : nullptr;
   }
@@ -197,7 +199,9 @@ void Machine::dma(const Instruction &i) {
   if (d.contains("bundle")) return linear(i);
   if (i.op == "DMA.STAGE") return stage(i);
   if (d.contains("sources")) return pair(i);
-  auto buf = mem[d["binding"]].cast<Array>();
+  Type type = laneType(strval(d, "dtype", "f32"));
+  Buffer buffer(mem[d["binding"]], type);
+  auto &buf = buffer.array;
   bool load = i.op.find("DMA.LD") == 0, explicitTile = d.contains("shape");
   Shape shape = extent, coords = origin;
   if (explicitTile) {
@@ -222,10 +226,10 @@ void Machine::dma(const Instruction &i) {
     throw std::invalid_argument("Invalid DMA shape");
   Int count = elements(shape), pitch = !explicitTile && !load ? num(d, "pitch") : shape.back();
   Int addr = i.dst + (explicitTile ? 0 : slot * num(d, "stride"));
-  auto local = !explicitTile && !load ? acc(i.dst, d, 0) : view(cid, addr, count, load);
-  std::vector<std::pair<Int, float>> stores;
+  auto local = !explicitTile && !load ? acc(i.dst, d, 0) : view(cid, addr, count * words(type), load);
+  std::vector<std::pair<Int, Number>> stores;
   Int live = 0;
-  auto other = d.contains("other") ? d["other"].cast<float>() : 0.f;
+  auto other = d.contains("other") ? literal(d["other"]) : 0;
   for (Int idx = 0; idx < count; ++idx) {
     Int rem = idx, offset = 0, stride = 1;
     bool valid = true;
@@ -241,11 +245,11 @@ void Machine::dma(const Instruction &i) {
     }
     live += valid;
     if (load)
-      local[idx] = valid ? buf.data()[offset] : other;
+      writeLane(local, idx, type, valid ? buffer.read(offset) : other);
     else if (valid)
-      stores.emplace_back(offset, local[idx / shape.back() * pitch + idx % shape.back()]);
+      stores.emplace_back(offset, readLane(local, idx / shape.back() * pitch + idx % shape.back(), type));
   }
-  Int bytes = 4 * (explicitTile ? live : count), cycles = hw.dma(bytes);
+  Int bytes = byteWidth(type) * (explicitTile ? live : count), cycles = hw.dma(bytes);
   if (load) {
     mark(explicitTile ? "npu.dma_load_tile" : "npu.dma_load_bias");
     if (explicitTile) {
@@ -259,10 +263,9 @@ void Machine::dma(const Instruction &i) {
     mark("npu.dma_store_2d");
     bool async = i.op == "DMA.ST.2D.ASYNC";
     auto done = clock.store(cid, bytes, async, core().chain);
-    auto commit = [buf, stores = std::move(stores)]() mutable {
-      auto dst = buf.mutable_data();
+    auto commit = [buffer, stores = std::move(stores)]() mutable {
       for (auto [off, value] : stores)
-        dst[off] = value;
+        buffer.write(off, value);
     };
     if (async)
       core().outputs[slot] = {done, {{addr, addr + num(d, "stride")}}, std::move(commit)};

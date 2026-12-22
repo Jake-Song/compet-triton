@@ -163,19 +163,15 @@ bias와 ReLU는 별도 벡터 커널에서 처리한다. 모델의 `program.npui
 
 ### DSL 커널의 입력 계약
 
-`@mt.jit`은 한 커널을 컴파일한다. 일반 벡터와 행 단위 VPU 커널은 한 번의 출력 저장을 지원하며
-축약은 마지막 축에 적용한다. 여러 전체 텐서 연산을 별도 커널로 분할하려면 PyTorch 모델로 작성한다.
-여러 누산기나 출력을 한 커널에서 관리하려면 `load_tile`과 `store_tile`을 사용한다.
-[FlashAttention](../examples/flash_attention.py)처럼 일반 GEMM으로 변환할 수 없는 타일 커널은
-[타일 변환기](../minitriton/conversion/tile_program.py)가 MLIR을 생성하고 [네이티브 타일 패스](../minitriton/npu/mlir/TileLowering.cpp)가 SCF 루프와 분기 안의 VMEM 위치를 할당한다. 인코더가 이를 공통 ISA로 변환한다.
+`@mt.jit`은 한 커널을 컴파일한다. [DSL 연산과 제약](DSL_OPERATIONS.md)에 지원 자료형, 축약 결과의 형태, 외부 버퍼 접근 방식과 예제를 정리했다.
 
-[벡터 예제](../examples/vector_add.py)처럼 `program_id(0) * BLOCK_SIZE + arange(0, BLOCK_SIZE)`와
-`offsets < n`을 사용한다. 현재 변환은 기본 포인터와 길이를 추출해 연속 DMA로 바꾼다.
-임의의 stride, 인덱스, 마스크, 경계 대체값은 파싱에 성공해도 원래 의미가 보존되지 않을 수 있다.
+- [벡터 예제](../examples/vector_add.py)의 연속 주소와 공통 경계 마스크는 [주소식 검사](../minitriton/conversion/addressing.py)를 거쳐 벡터 DMA로 변환한다. 단일 출력 FP32 벡터와 행 단위 연산에 VLIW 패스를 적용한다.
+- 간격이 있는 접근, 간접 인덱스, 서로 다른 마스크는 [타일 변환기](../minitriton/conversion/tile_program.py)가 `npu.dma_gather`·`npu.dma_scatter`의 피연산자로 보존한다. 원자 갱신에는 `npu.atomic`을 사용한다.
+- 축별 축약, 다중 출력, 배치 행렬곱과 [FlashAttention](../examples/flash_attention.py) 같은 복합 타일은 [네이티브 타일 패스](../minitriton/npu/mlir/TileLowering.cpp)가 VMEM과 레지스터를 할당한다. 명시적 타일 프로그램의 SCF 루프와 분기도 이 경로를 거친다.
 
 [DSL 행렬곱 변환](../minitriton/conversion/ttir_to_matmul.py)은 `tl.dot`을 `tt.dot`으로 표현하고 `npu.matmul`에 연결한다.
 연속된 FP32 행렬 A[M,K], B[K,N]과 출력 C[M,N]을 사용한다. bias[N] 또는 bias[M,N]과 ReLU를 선택적으로 융합한다.
-한 프로그램이 전체 행렬곱을 표현하며 타일과 코어 배치는 NPU 패스가 결정한다. 오프셋과 마스크를 사용한 부분 행렬은 지원하지 않는다.
+한 프로그램이 전체 행렬곱을 표현하며 타일과 코어 배치는 NPU 패스가 결정한다. 부분 행렬에는 `load_tile` 또는 블록 포인터를 사용한다. [배치·저정밀도 행렬곱](../minitriton/conversion/batch.py)은 단독 곱셈의 작업 공간이 VMEM을 초과하면 K축 반복문과 타일별 경계 검사를 생성한다.
 
 ### 하드웨어 정책
 
@@ -412,7 +408,7 @@ K 타일의 A와 B는 하나의 입력 DMA 요청을 구성한다. 두 입력의
 HBM 직접 전송이 있을 때만 해당 DMA의 시작 지연을 더한다. 실행 뒤 `kernel.last_stats`에서
 `shared_sram_used_bytes`, `shared_bytes_read`, `hbm_bytes_read`로 용량과 전송량을 구분해 볼 수 있다.
 
-현재 벡터 경로는 단일 출력과 고정 폭의 FP32 연산 그래프를 대상으로 한다. 동적 제어 흐름과
+벡터 VLIW 경로는 단일 출력과 고정 폭의 FP32 연산 그래프를 대상으로 한다. 동적 제어 흐름과
 가변 크기 버퍼의 배치는 지원하지 않는다. 행렬곱의 입력 링과 누산기는 코어별 VMEM에 유지하며
 행렬 누산기를 HBM으로 스필하지 않는다.
 

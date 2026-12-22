@@ -2,6 +2,7 @@
 
 from minitriton.ir.ops import Block, Function, Module, Op, Value
 from minitriton.ir.types import (
+    BF16,
     F16,
     F32,
     F64,
@@ -16,6 +17,7 @@ from minitriton.ir.types import (
 )
 
 __all__ = [
+    "BF16",
     "Block",
     "F16",
     "F32",
