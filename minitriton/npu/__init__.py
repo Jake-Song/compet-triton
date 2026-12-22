@@ -3,7 +3,7 @@
 from mininpu import NPUSimulator, assemble, disassemble
 from minitriton.npu.codegen import emit_npu_assembly
 from minitriton.npu.compiler import CompiledNPUKernel, compile_npu_kernel, compile_npu_ttir_module
-from minitriton.npu.events import NPUEvent, NPUResourceStats
+from minitriton.npu.events import NPUEvent, NPUResourceStats, PEUpdate
 from minitriton.npu.fabric import NPUFabricConfig
 from minitriton.npu.ir import BufferLifetime, NPUModule, NPUOp, NPUTargetConfig, VectorMemoryPlan, VLIWBundle, VMEMSlot
 from minitriton.npu.passes import run_npu_pipeline, verify_vliw_hazards
@@ -18,6 +18,7 @@ __all__ = [
     "BufferLifetime",
     "CompiledNPUKernel",
     "NPUEvent",
+    "PEUpdate",
     "NPUFabricConfig",
     "NPUModule",
     "NPUOp",

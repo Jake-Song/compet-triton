@@ -6,6 +6,7 @@
 namespace npu {
 struct MatrixMetrics {
   int64_t sharedBytes = 0, hbmRead = 0, mxu = 0, bank = 0, writeStalls = 0;
+  int64_t peTiles = 0, peWavefront = 0, pePreload = 0;
   int64_t epilogue = 0, store = 0, reduction = 0, staging = 0, reused = 0, multicastSaved = 0;
   int64_t makespan = 0, wait = 0, queue = 0, outputWait = 0;
   int64_t hbmService = 0, nocBytes = 0, busiestLink = 0, hbmWait = 0, linkWait = 0;
@@ -13,6 +14,9 @@ struct MatrixMetrics {
   // Independent single-core tiles have no work in flight across a boundary.
   void repeat(const MatrixMetrics &tile, int64_t copies) {
     mxu += tile.mxu * copies;
+    peTiles += tile.peTiles * copies;
+    peWavefront += tile.peWavefront * copies;
+    pePreload += tile.pePreload * copies;
     bank += tile.bank * copies;
     writeStalls += tile.writeStalls * copies;
     hbmRead += tile.hbmRead * copies;
@@ -61,7 +65,10 @@ public:
   }
 
   void compute(int64_t core, const MatrixStep &s) {
-    totals.mxu += s.mxu;
+    totals.mxu += s.pe.cycles;
+    totals.peTiles += s.pe.tiles;
+    totals.peWavefront += s.pe.wavefront;
+    totals.pePreload += s.pe.preload;
     totals.bank += s.bank;
     issue(core, MXU, s.compute());
   }

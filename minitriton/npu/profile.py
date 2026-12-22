@@ -40,6 +40,20 @@ class CoreCounters:
 
 
 @dataclass(frozen=True)
+class PECounters:
+    executed_macs: int
+    idle_slots: int
+    mxu_tiles: int
+    mxu_compute_cycles: int
+    wavefront_cycles: int
+    preload_cycles: int
+
+    @property
+    def utilization(self) -> float:
+        return self.executed_macs / max(1, self.executed_macs + self.idle_slots)
+
+
+@dataclass(frozen=True)
 class NPUProfile:
     total_cycles: int
     hbm_bytes_read: int
@@ -49,6 +63,7 @@ class NPUProfile:
     bank_write_stall_cycles: int
     resources: tuple[ResourceCounters, ...]
     cores: tuple[CoreCounters, ...]
+    pe: PECounters | None = None
 
 
 def _core_counters(core: int, events: list[NPUEvent], total: int) -> CoreCounters:
@@ -112,9 +127,18 @@ def profile_npu(stats: Any) -> NPUProfile:
             sum(e.nbytes for e in events), sum(e.start_cycle - e.issue_cycle for e in events),
             sum(e.bank_stall_cycles for e in events),
         ))
+    stages = [s for s in getattr(stats, "stages", (stats,))
+              if getattr(s, "pe_idle_slots", None) is not None and s.mxu_compute_cycles]
+    pe = None
+    if stages:
+        pe = PECounters(
+            sum(s.executed_macs for s in stages), sum(s.pe_idle_slots for s in stages),
+            sum(s.mxu_tiles for s in stages), sum(s.mxu_compute_cycles for s in stages),
+            sum(s.pe_wavefront_cycles for s in stages), sum(s.pe_preload_cycles for s in stages),
+        )
     return NPUProfile(cycles, reads, writes, stats.dma_queue_stall_cycles, read_stalls,
                       stats.bank_write_stall_cycles, tuple(resources),
-                      tuple(_core_counters(i, cores[i], cycles) for i in range(count)))
+                      tuple(_core_counters(i, cores[i], cycles) for i in range(count)), pe)
 
 
 def write_npu_timeline(source, path: str | Path) -> Path:

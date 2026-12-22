@@ -1,19 +1,20 @@
 // FP32 unit service costs shared by ISA execution and data-free scheduling.
 #pragma once
 #include "BankLayout.h"
+#include "PEArray.h"
 
 namespace npu {
-inline int64_t ceilRatio(int64_t n, int64_t d) { return n ? 1 + (n - 1) / d : 0; }
-
 struct MatrixStep {
-  int64_t direct, shared, multicast, reused, transfer, write, mxu, bank;
+  int64_t direct, shared, multicast, reused, transfer, write, bank;
+  PEWork pe;
   int64_t bytes() const { return direct + shared + multicast; }
-  int64_t compute() const { return mxu + bank; }
+  int64_t compute() const { return pe.cycles + bank; }
 };
 
 struct Hardware {
   int64_t mxu, vpu, startup, bandwidth, bankPenalty, sharedBandwidth, linkStartup, linkBandwidth;
   BankLayout layout;
+  PEDataflow dataflow = PEDataflow::Throughput;
 
   int64_t dma(int64_t bytes) const { return bytes ? startup + ceilRatio(bytes, bandwidth) : 0; }
   int64_t vector(int64_t count) const { return ceilRatio(count, vpu); }
@@ -35,8 +36,8 @@ struct Hardware {
             4 * (m + n) * k - a - b,
             transfer,
             write,
-            ceilRatio(m * n * k, mxu * mxu),
-            stalls.read * bankPenalty};
+            stalls.read * bankPenalty,
+            peWork(dataflow, mxu, m, n, k)};
   }
 };
 } // namespace npu

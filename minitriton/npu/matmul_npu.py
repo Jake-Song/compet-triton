@@ -11,11 +11,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from time import perf_counter_ns
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 
-from mininpu import Binary, NPUSimulator, disassemble
+from mininpu import Binary, NPUSimulator, PEUpdate, disassemble
+from mininpu.events import PE_DATAFLOWS
 from mininpu.stats import NPUMatMulStats
 from minitriton.ir.matmul_ir import MatMulIR
 from minitriton.npu.codegen import matrix_program
@@ -56,6 +57,11 @@ class NPUMatMulHWConfig:
     dma_channels: int = 1
     dma_queue_depth: int = 0
     fabric: NPUFabricConfig | None = None
+    pe_dataflow: Literal["throughput", "output_stationary", "weight_stationary"] = "throughput"
+
+    def __post_init__(self):
+        if self.pe_dataflow not in PE_DATAFLOWS:
+            raise ValueError(f"pe_dataflow must be one of {PE_DATAFLOWS}")
 
 
 def validate_tile(tile):
@@ -264,12 +270,13 @@ class CompiledNPUMatMul:
     def npuasm(self):
         return disassemble(self.binary)
 
-    def run(self, a: Any, b: Any, c: Any, *, bias: Any = None, trace: bool = False) -> NPUMatMulStats:
-        """Execute the grid. Set trace=True to retain per-instruction resource timings."""
+    def run(self, a: Any, b: Any, c: Any, *, bias: Any = None, trace: bool = False,
+            on_pe_update: Callable[[PEUpdate], None] | None = None) -> NPUMatMulStats:
+        """Retain instruction timings with trace=True or stream array values with on_pe_update."""
         sim = NPUSimulator().load_binary(self.binary)
         if ("bias" in sim.h["args"]) != (bias is not None):
             raise ValueError("Expected bias shape matching the compiled program")
-        stats = sim.bind_inputs(A=a, B=b, C=c, bias=bias).run(trace=trace)
+        stats = sim.bind_inputs(A=a, B=b, C=c, bias=bias).run(trace=trace, on_pe_update=on_pe_update)
         self.last_stats = stats
         return stats
 

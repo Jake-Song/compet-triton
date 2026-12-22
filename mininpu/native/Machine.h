@@ -79,7 +79,7 @@ struct Counters {
   Int read = 0, written = 0, bank = 0, writeBank = 0, vectors = 0, vpu = 0;
   Int spillRead = 0, spillWritten = 0, spillCycles = 0, reread = 0;
   Int shared = 0, aLoads = 0, bLoads = 0;
-  Int macs = 0, microtiles = 0, reduceBytes = 0;
+  Int macs = 0, mxuIssued = 0, reduceBytes = 0;
 };
 
 // Trace metadata is indexed by issue order. Resource arbitration can complete
@@ -203,6 +203,13 @@ inline Hardware hardware(const py::dict &cfg) {
   if (cfg.contains("sram") && !cfg["sram"].is_none()) {
     hw.layout = bankLayout(cfg["sram"].cast<py::dict>());
   }
+  auto flow = strval(cfg, "pe_dataflow", "throughput");
+  if (flow == "output_stationary")
+    hw.dataflow = PEDataflow::OutputStationary;
+  else if (flow == "weight_stationary")
+    hw.dataflow = PEDataflow::WeightStationary;
+  else if (flow != "throughput")
+    throw std::invalid_argument("Invalid pe_dataflow");
   if (!hw.layout.valid() ||
       std::min({hw.mxu, hw.vpu, hw.bandwidth, hw.sharedBandwidth, hw.linkBandwidth}) < 1 ||
       std::max({hw.mxu, hw.vpu, hw.startup, hw.linkStartup, hw.bankPenalty}) > INT32_MAX ||
@@ -216,6 +223,7 @@ class Machine {
   Hardware hw;
   MatrixEngine clock;
   Timeline timeline;
+  py::object onPEUpdate;
   Counters stats;
   std::vector<Instruction> code;
   std::vector<Core> cores;
@@ -262,7 +270,8 @@ class Machine {
                 write);
   }
 
-  void mark(const string &op, Int bank = 0, Int shared = 0, Int reuse = 0, Int peer = -1) {
+  void mark(const string &op, Int bank = 0, Int shared = 0, Int reuse = 0, Int peer = -1,
+            std::array<Int, 3> mxuShape = {}) {
     if (!timeline.trace) return;
     auto &i = code.at(pc);
     py::dict meta("opcode"_a = op, "pc"_a = pc, "instruction"_a = i.op,
@@ -278,6 +287,13 @@ class Machine {
       if (core().outputSlot >= 0 && op != "npu.stage") meta["output_slot"] = core().outputSlot;
     }
     if (peer >= 0) meta["peer"] = peer;
+    if (mxuShape[0] && hw.dataflow != PEDataflow::Throughput) {
+      meta["pe_shape"] = py::make_tuple(mxuShape[0], mxuShape[1], mxuShape[2]);
+      meta["pe_dim"] = hw.mxu;
+      meta["pe_index"] = stats.mxuIssued;
+      meta["pe_dataflow"] = hw.dataflow == PEDataflow::OutputStationary ? "output_stationary"
+                                                                      : "weight_stationary";
+    }
     timeline.mark(clock, meta);
   }
 
@@ -293,7 +309,7 @@ class Machine {
 
 public:
   Machine(py::dict header, py::list instructions, py::dict cfg, py::dict mem, py::dict packed, Int length,
-          bool trace);
+          bool trace, py::object onPEUpdate);
   py::dict run(Shape grid, Int limit);
 };
 } // namespace npu

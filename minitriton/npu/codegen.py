@@ -7,8 +7,11 @@ from minitriton.ir.elementwise import operand_roles
 
 
 def machine(name, hw, args, outputs, vmem, counters, **extra):
+    config = asdict(hw)
+    if config.get("pe_dataflow") == "throughput":
+        del config["pe_dataflow"]  # Keep the original v1 default encoding.
     return Program(
-        dict(name=name, hw=asdict(hw), args=args, outputs=outputs, vmem=vmem, counters=counters, **extra)
+        dict(name=name, hw=config, args=args, outputs=outputs, vmem=vmem, counters=counters, **extra)
     )
 
 

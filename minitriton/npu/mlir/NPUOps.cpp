@@ -221,6 +221,8 @@ LogicalResult Store2DOp::verify() {
         if (split > expected || gm < 1 || gn < 1 || gm > ceilRatio(m, bm) ||
             gn > ceilRatio(n, bn) || attr("npu.mxu_dim") < 1)
           return emitOpError("invalid tile grid or Split-K partition count");
+        if (attr("npu.pe_dataflow") < 0 || attr("npu.pe_dataflow") > 2)
+          return emitOpError("invalid PE dataflow");
         int64_t shared = attr("npu.shared_sram_bytes");
         int64_t mode = number(module, "npu.promotion", shared ? 3 : 0);
         __int128 panel = (mode & 1 ? std::min<__int128>(m, __int128(gm) * bm) : 0) +

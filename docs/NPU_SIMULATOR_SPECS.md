@@ -7,6 +7,7 @@ MXU만 16×16에서 64×64로 키울 때는 1.68배, HBM 대역폭도 64에서 2
 
 - [사양과 기본값](#config)에서 벡터와 행렬곱의 설정을 비교한다.
 - [컴파일 시 선택](#compile)에서 타일, 버퍼, 입력 배치, 코어 분할이 바뀌는 조건을 확인한다.
+- [PE 배열](#pe-array)에서 출력 고정과 가중치 고정의 입력 전달, 누산 순서와 가동률을 비교한다.
 - [행렬곱 실행 결과](#results)에서 [MXU와 HBM 조합](#mxu-hbm), [코어 수와 VMEM](#cores-vmem), [DMA와 뱅크 충돌](#dma-banks)을 비교한다.
 - [공유 SRAM과 코어 간 통신](#sharing)에서 입력 배치와 Split-K 분할 수를 비교한다.
 - [벡터 실행 결과](#vector-results)에서 연산과 DMA의 중첩, VMEM 부족에 따른 스필 비용을 확인한다.
@@ -22,13 +23,14 @@ MXU만 16×16에서 64×64로 키울 때는 1.68배, HBM 대역폭도 64에서 2
 ## 사양과 기본값
 
 벡터는 [`NPUTargetConfig`](../minitriton/npu/ir.py#L16), 행렬곱은
-[`NPUMatMulHWConfig`](../minitriton/npu/matmul_npu.py#L28)를 사용한다.
+[`NPUMatMulHWConfig`](../minitriton/npu/matmul_npu.py)를 사용한다.
 두 설정은 독립적이다. 표에서 ‘—’는 해당 경로가 받지 않는 옵션이다. B는 바이트, KiB는 1,024바이트다.
 
 | 설정 | 벡터 기본값 | 행렬곱 기본값 | 바꾸면 달라지는 부분 |
 |---|---:|---:|---|
 | `vmem_size_bytes` | 32 KiB | 64 KiB | 코어별 로컬 SRAM 한도. 벡터 슬롯 재사용·직렬화·스필 여부와 행렬곱 타일·버퍼 수를 제한한다. |
-| `mxu_dim` | — | 16 | 행렬 연산기 한 변 D. 코어당 처리량은 D² MAC/사이클이다. 출력 조각 크기와 타일 탐색 범위도 달라진다. |
+| `mxu_dim` | — | 16 | 행렬 연산기 한 변 D. 코어당 최대 D² MAC/사이클이다. 배열 조각 크기와 타일 탐색 범위도 달라진다. |
+| `pe_dataflow` | — | `"throughput"` | `"output_stationary"`와 `"weight_stationary"`는 PE 간 전달과 FP32 누산을 사이클별로 실행한다. |
 | `vpu_width` | 128 | 128 | 한 번에 처리하는 FP32 원소 수. 벡터 명령 수와 행렬곱의 부분합 병합·bias·활성화 비용을 바꾼다. |
 | `vpu_op_latency` | 4사이클 | — | 각 벡터 연산에 한 번 더하는 지연이다. 행렬곱 후처리에는 이 항이 없다. |
 | `tile_elems` | 256 | — | 벡터 하위 타일당 원소 수. DMA 횟수, 슬롯 크기, 번들 수가 바뀐다. |
@@ -62,7 +64,7 @@ MXU만 16×16에서 64×64로 키울 때는 1.68배, HBM 대역폭도 64에서 2
 | L5 레이아웃 | 선형과 XOR 배치를 비교하고, 뱅크와 포트 수에 따라 패딩을 고른다. |
 | L6 데이터 이동 | 공유 SRAM 승격과 코어별 VMEM 입력 상주를 조합해 HBM과 로컬 DMA 전송량을 바꾼다. |
 | L7 실행 순서 | 입력과 출력 슬롯을 독립적으로 정한다. 여러 채널의 DMA와 MXU·VPU를 겹쳐 실행할 수 있다. |
-| L8 하드웨어 매핑 | 물리 코어 배치에 따라 HBM과 코어 사이, 부분합 송수신 코어 사이의 XY 경로가 바뀐다. |
+| L8 하드웨어 매핑 | 물리 코어 배치에 따라 메시 경로가 바뀐다. 지정한 PE 데이터플로에 따라 배열에 대응하는 축과 타일별 비용이 달라진다. |
 
 ### 행렬곱의 타일과 버퍼
 
@@ -104,11 +106,75 @@ VMEM 바이트     = 4 × (BM × BN + max(입력 링 원소 수, bias 원소 수
 
 각 단계의 실행 비용은 [벡터 VMEM 용량별 결과](#vector-vmem)에서 비교한다.
 
+<a id="pe-array"></a>
+## PE 배열의 동작
+
+코어마다 D×D개의 연산 요소(PE)가 있다. [MXU 명령](../mininpu/native/Units.h)은 대기가 끝난 VMEM에서
+실제 피치와 XOR 배치를 따라 A, B를 읽는다. 기본값 `throughput`은 명령당 `ceil(m × n × k / D²)`사이클을 쓴다.
+두 상세 모델은 [PE 레지스터](../mininpu/native/PEArray.h)를 한 사이클에 한 칸씩 갱신한다.
+여기서 m, n, k는 한 명령이 처리하는 크기다. `tail_policy="shrink"`는 유효 크기만, `"pad"`는 0으로 채운 영역까지 처리한다.
+
+| 방식 | 한 조각의 크기 r×c | PE(i,j)의 동작 |
+|---|---|---|
+| 출력 고정 | M축 최대 D행, N축 최대 D열 | A는 왼쪽에서 오른쪽, B는 위에서 아래로 이동한다. 각 PE가 C 원소 하나의 부분합을 유지한다. K축 q번째 MAC은 `t = i + j + q`에 수행한다. |
+| 가중치 고정 | K축 최대 D행, N축 최대 D열 | 처음 r사이클 동안 B를 마지막 행부터 위쪽에 넣고 아래로 밀어 각 PE에 고정한다. 이후 A는 오른쪽, 부분합은 아래로 이동한다. M축 p번째 행의 MAC은 `t = r + i + j + p`에 수행한다. |
+
+시간 t와 PE 좌표는 조각마다 0부터 시작한다. 같은 명령의 조각은 열 방향으로 먼저 순회하며,
+마지막 MAC까지 마친 뒤 다음 조각을 시작한다. 가중치 고정에서 K축이 D보다 길면 앞 조각의 결과를 다음 조각 위쪽으로 넣는다.
+누산 명령은 모든 조각을 마친 뒤 기존 VMEM 누산기에 결과를 한 번 더한다.
+가중치는 MXU 명령 사이에 유지하지 않는다. 인접 조각의 실행 중첩과 사이클별 SRAM 포트 중재는 모델에서 제외한다.
+
+### 2×2 배열에서 값 추적하기
+
+```python
+import numpy as np
+import minitriton as mt
+
+a = np.array([[1, 2], [3, 4]], dtype=np.float32)
+b, out = a + 4, np.empty_like(a)
+hw = mt.NPUMatMulHWConfig(mxu_dim=2, pe_dataflow="output_stationary")
+kernel = mt.compile_npu_matmul(2, 2, 2, hw=hw, block_m=2, block_n=2, block_k=2,
+                               num_stages=1, swizzle=False, cost_model=True)
+updates = []
+stats = kernel.run(a, b, out, trace=True, on_pe_update=updates.append)
+np.testing.assert_array_equal(out, [[19, 22], [43, 50]])
+print([(u.cycle, u.a, u.b, u.partial_in, u.partial_out)
+       for u in updates if not u.preload and u.row == u.col == 0])
+print(stats.mxu_compute_cycles, stats.pe_idle_slots, stats.pe_utilization)
+```
+
+출력 고정에서 PE(0,0)은 t=0에 `0 + 1×5 = 5`, t=1에 `5 + 2×7 = 19`를 계산한다.
+가중치 고정으로 바꾸면 같은 출력의 첫 MAC은 t=2에 PE(0,0)이 수행하고,
+t=3에 PE(1,0)이 위에서 받은 5에 `2×7`을 더한다.
+
+| 방식 | 사이클별 MAC 수 | MXU 사이클 | 유휴 PE 슬롯 | PE 가동률 |
+|---|---|---:|---:|---:|
+| 출력 고정 | 1, 3, 3, 1 | 4 | 8 | 50.0% |
+| 가중치 고정 | 0, 0, 1, 3, 3, 1 | 6 | 16 | 33.3% |
+
+### 배열 통계와 타임라인
+
+- `mxu_tiles`는 실행한 조각 수다. 출력 고정은 M×N, 가중치 고정은 K×N을 나눈다.
+  `pe_wavefront_cycles`는 각 조각의 전달에 추가된 `(r−1)+(c−1)`의 합이다. `pe_preload_cycles`는 B를 채운 사이클의 합이다.
+  두 항 모두 `mxu_compute_cycles`에 이미 포함된다.
+- `pe_utilization = executed_macs / (D² × mxu_compute_cycles)`이다. 분모에서 실행 MAC 수를 빼면
+  `pe_idle_slots`가 된다. 입력 대기와 뱅크 지연을 제외하고, 가중치 적재와 경계의 빈 PE는 포함한다.
+  기본 처리량 모델에서 두 값은 `None`이다. `mxu_utilization`은 전체 코어 시간 중 MXU 연산이 차지하는 비율이고,
+  `useful_mac_ratio`는 패딩을 제외한 MAC 비율이다.
+- `trace=True`는 MXU 명령별로 크기와 데이터플로를 남긴다. [오프라인 보고서](#profile)의 **PE 배열** 탭은
+  이 정보에서 사이클별 활성 위치를 계산한다. 뱅크 지연은 MXU 점유 시간에 따로 합산하며 PE 사이클 슬라이더에는 포함하지 않는다.
+  한 변이 24보다 크면 행·열 입력으로 표시 위치를 바꿀 수 있다.
+- `on_pe_update`는 각 MAC과 가중치 이동의 실제 값을 [콜백](NPU_ISA.md#검증-범위)에 전달한다.
+  가중치 이동은 `u.preload`가 참이며 `u.k, u.n, u.b`로 원본 B를 확인한다. 콜백은 명령 발행 순서로 호출한다.
+  좌표는 명령 내부 기준이다. 큰 입력은 콜백에서 필요한 값만 집계한다. HTML에는 입력값과 부분합을 저장하지 않는다.
+
+[`examples.npu_pe_array`](../examples/npu_pe_array.py)를 실행하면 2×2의 값과 [경계 타일을 포함한 비교 결과](NPU_IMPLEMENTATION_STATUS.md#pe-results)를 재현할 수 있다.
+
 <a id="results"></a>
 ## 행렬곱 실행 결과
 
 커밋 `a3d81b0`에서 각 설정으로 시뮬레이터를 실행하고 출력을 NumPy와 대조했다.
-별도 표시가 없으면 `M=N=64, K=128`, FP32, 후처리 없는 행렬곱이며 표에 표시한 사양만 기본값에서 바꿨다.
+별도 표시가 없으면 `M=N=64, K=128`, FP32, 기본 처리량 모델, 후처리 없는 행렬곱이며 표에 표시한 사양만 기본값에서 바꿨다.
 실행 사이클은 작을수록 빠르다.
 
 - **고정**은 `32×32×16` 타일, 2슬롯, XOR 배치, K축 1분할이다. 기본 사양에서 3,536사이클이 걸린다.
@@ -125,7 +191,7 @@ VMEM 바이트     = 4 × (BM × BN + max(입력 링 원소 수, bias 원소 수
 | 32×32 | 1,024 | 4× | 2,768 | 64×64×32 / 2 | 1,508 | 1.68× |
 | 64×64 | 4,096 | 16× | 2,720 | 64×64×64 / 1 | 1,508 | 1.68× |
 
-**MXU가 빨라지면 DMA 대기가 더 많이 드러난다.** [행렬 시뮬레이터](../mininpu/native/Units.h)는
+**MXU가 빨라지면 DMA 대기가 더 많이 드러난다.** [행렬 시뮬레이터](../mininpu/native/Units.h)의 기본 모델은
 K 타일마다 `ceil(실행 MAC 수 / D²)`로 연산 비용을 계산한다. 타일을 고정하고 D를 16에서 32로 키우면
 연산은 2,048 → 512, 입력 대기는 832 → 1,600, 저장은 656 → 656이다.
 타일을 다시 고르면 출력 타일이 4개에서 1개로 줄고 HBM 읽기도 131,072 B에서 65,536 B로 줄어든다.
@@ -507,7 +573,7 @@ mt.write_npu_timeline(kernel, "build/npu/run.html")
   벡터는 블록을 순차 실행한다.
 - **기본 가정**은 FP32, [32개 뱅크에서 한 열의 최대 16행을 읽는 패턴](../minitriton/ir/matmul_ir.py#L25),
   벡터 VMEM의 64바이트 정렬 등이다. MXU 크기만 바꿔도 뱅크 수와 동시 접근 행 수는 그대로다.
-- **포함하지 않는 비용**은 공유 SRAM 자체의 포트 경합, 실물 칩의 라우터 버퍼, 물리 연산기의 빈 레인,
+- **포함하지 않는 비용**은 공유 SRAM 자체의 포트 경합, 실물 칩의 라우터 버퍼, 기본 처리량 모델의 PE별 전달 지연,
   호스트 호출과 장치 전송 시간 등이다. 가상 사이클을 실제 칩의 지연 시간이나 처리량으로 해석할 수 없다.
 - **출력 검증**은 설정마다 별도로 한다. 타일 크기나 Split-K 분할에 따라 FP32 덧셈 순서가 달라질 수 있다.
   행렬곱은 `kernel.last_stats`, 벡터는 `kernel.last_sim_stats`와 `kernel.memory_plan`을 확인한다.

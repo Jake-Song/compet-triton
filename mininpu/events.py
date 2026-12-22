@@ -3,6 +3,37 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
+
+# Same order as PEDataflow in native/PEArray.h.
+PE_DATAFLOWS = ("throughput", "output_stationary", "weight_stationary")
+
+
+class PEUpdate(NamedTuple):
+    """One register update. Coordinates and cycle are local to the MXU instruction.
+
+    A weight shift has m=-1 and only b, n and k are meaningful payloads.
+    For a MAC, partial_out = partial_in + a*b in FP32. The prior ISA
+    accumulator is added after the array drains, outside these updates.
+    """
+
+    core: int
+    pc: int
+    pe_index: int
+    cycle: int
+    row: int
+    col: int
+    m: int
+    n: int
+    k: int
+    a: float
+    b: float
+    partial_in: float
+    partial_out: float
+
+    @property
+    def preload(self) -> bool:
+        return self.m == -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +62,10 @@ class NPUEvent:
     operands: tuple[int, ...] = ()
     instruction: str | None = None
     accesses: tuple[tuple[str, int, int], ...] = ()
+    pe_dataflow: str | None = None
+    pe_dim: int | None = None
+    pe_shape: tuple[int, int, int] | None = None
+    pe_index: int | None = None
 
     @property
     def duration(self) -> int:

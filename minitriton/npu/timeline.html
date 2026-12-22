@@ -51,6 +51,20 @@ tr.winner{background:#e1f6f1;color:#005f59;font-weight:650}tr:hover{background:#
 #metrics strong{display:block;margin-bottom:6px;font-size:13px;color:var(--accent)}
 #metrics p{margin:3px 0 0;display:flex;justify-content:space-between;gap:12px;font-size:13px}
 #metrics b{font-weight:600;color:var(--ink)}
+#array .tools{padding:0}#peIssue{max-width:100%}
+#peView{display:grid;grid-template-columns:minmax(260px,430px) 1fr;align-items:start;gap:28px;margin:18px 0 0}
+#peGrid{display:grid;aspect-ratio:1;gap:2px;grid-auto-rows:1fr}
+#peGrid button{padding:0;min-width:0;overflow:hidden;border:0;border-radius:3px;color:white;font:bold 14px monospace}
+#peGrid button[aria-pressed=true]{outline:2px solid #d6770b;outline-offset:1px;z-index:1}
+#peGrid button:hover{box-shadow:inset 0 0 0 2px var(--ink)}
+.mac{background:#007c74}.shift{background:#2966b2}.bubble{background:#cddbe7}.outside{background:#f0f4f7}
+#array .legend{padding:10px 0}#peTick{flex:1;min-width:85px;accent-color:var(--accent)}
+#peState{font-weight:600;font-size:17px;margin-top:14px}#peNote{font-size:13px}
+#peInspect{background:#f4f7fa;border-radius:8px;padding:14px;margin:12px 0}
+#peInspect input{width:64px;margin-left:4px;padding:4px;border:1px solid var(--line);border-radius:4px}
+#peCell{display:block;margin-top:10px;font:600 14px/1.7 monospace;overflow-wrap:anywhere}
+#peFlow{color:var(--accent);font-weight:600}#peTotals{margin-bottom:0}
+@media(max-width:760px){#peView{grid-template-columns:1fr;gap:14px}#peGrid{width:min(100%,340px);margin:auto}}
 @media(max-width:760px){:root{--gutter:155px}.cards{grid-template-columns:repeat(2,1fr);gap:8px;margin:12px 0}
  article{padding:10px}article strong{font-size:20px}.tools h2{width:100%}.lane,.axis{padding:0 6px;gap:3px;font-size:11px}
  .lane span{width:25px}.lane em{font-size:10px}.legend{gap:9px}.panel{padding:12px}h1{font-size:21px}button,select{padding:6px 9px}
@@ -64,6 +78,7 @@ tr.winner{background:#e1f6f1;color:#005f59;font-weight:650}tr:hover{background:#
 <div class="cards" id="cards"></div>
 <nav aria-label="성능 분석">
   <button aria-pressed="true" data-panel="trace">타임라인</button>
+  <button aria-pressed="false" data-panel="array" id="peTab" hidden>PE 배열</button>
   <button aria-pressed="false" data-panel="counters">성능 카운터</button>
   <button aria-pressed="false" data-panel="tuning" hidden>자동 튜닝</button>
 </nav>
@@ -78,6 +93,38 @@ tr.winner{background:#e1f6f1;color:#005f59;font-weight:650}tr:hover{background:#
   <div class="legend" id="legend"></div>
   <div id="scroll"><div id="chart"></div></div>
   <div id="info" aria-live="polite"></div>
+</section>
+<section class="panel" id="array" hidden>
+  <div class="tools"><h2>PE 배열 동작</h2><select id="peIssue" aria-label="MXU 명령 선택"></select></div>
+  <p id="peTotals"></p>
+  <div id="peView">
+    <div>
+      <div id="peGrid" role="group" aria-label="PE 위치 선택"></div>
+      <div class="legend">
+        <span><i class="dot mac"></i>MAC 실행</span><span><i class="dot shift"></i>가중치 이동</span>
+        <span><i class="dot bubble"></i>대기</span><span><i class="dot outside"></i>조각 밖</span>
+      </div>
+    </div>
+    <div>
+      <div id="peFlow"></div>
+      <div id="peState" aria-live="polite"></div>
+      <p id="peShape"></p>
+      <div class="tools">
+        <button id="peBack" aria-label="이전 사이클">−1</button>
+        <input id="peTick" type="range" min="0" step="1" value="0" aria-label="명령 내 PE 사이클">
+        <button id="peNext" aria-label="다음 사이클">+1</button>
+      </div>
+      <div id="peInspect">
+        <div class="tools">
+          <strong>선택한 PE</strong>
+          <label>행<input type="number" min="0" value="0" id="peRow"></label>
+          <label>열<input type="number" min="0" value="0" id="peCol"></label>
+        </div>
+        <output id="peCell"></output>
+      </div>
+      <p id="peNote"></p>
+    </div>
+  </div>
 </section>
 <section class="panel" id="counters" hidden>
   <h2>대기 시간과 메모리 사용</h2>
@@ -115,7 +162,8 @@ const colors={MXU:"#007c74",VPU:"#7756ae",DMA_LD:"#2966b2",DMA_ST:"#b15915",
 const kind=unit=>unit.split(".")[0], color=unit=>colors[kind(unit)]||"#546a81";
 const label=core=>core===null?"공유":"C"+core;
 const key=e=>label(e.core)+"/"+e.resource;
-const tag=e=>d.matrix?e.tile?.join(", "):String(e.block);
+const tag=e=>e.tile?e.tile.join(", "):e.block==null?undefined:String(e.block);
+const peIssues=d.events.filter(e=>e.pe_shape);
 const events=new Map();
 for(const e of d.events){
   if(!events.has(key(e)))events.set(key(e),[]);
@@ -124,12 +172,13 @@ for(const e of d.events){
 const order=Object.keys(colors);
 const lanes=p.resources.slice().sort((a,b)=>((a.core??-1)-(b.core??-1))||
   (order.indexOf(kind(a.resource))-order.indexOf(kind(b.resource)))||a.resource.localeCompare(b.resource));
-el("heading").textContent=d.matrix?"행렬곱"+(d.shape?" · "+d.shape.join(" × "):""):"벡터 연산 · "+d.blocks+" 블록";
+el("heading").textContent=d.matrix?"행렬곱"+(d.shape?" · "+d.shape.join(" × "):""):
+  p.pe?"MXU · VPU 실행":"벡터 연산 · "+d.blocks+" 블록";
 el("meta").textContent=d.matrix?[
   d.tile&&"타일 "+d.tile.join(" × "),p.cores.length+"코어","Split-K "+d.split,
   "입력 "+d.stages+"슬롯","출력 "+d.outputs+"슬롯",d.xor?"XOR":"선형",d.mapping,
   "VMEM 상주 "+(d.reuse==="none"?"없음":d.reuse.toUpperCase()),"입력 경로 "+d.policy
-].filter(Boolean).join("    /    "):"VLIW · FP32 · DMA / VPU";
+].filter(Boolean).join("    /    "):p.pe?"FP32 · DMA / MXU / VPU":"VLIW · FP32 · DMA / VPU";
 function card(title,value,note){
   const a=add(el("cards"),"article");
   add(a,"div",title);add(a,"strong",value);add(a,"small",note);
@@ -138,9 +187,11 @@ card("총 실행 시간",fmt(total)+" cycles",fmt(d.events.length)+"개 이벤�
 card("HBM 전송량",fmt(p.hbm_bytes_read+p.hbm_bytes_written)+" B","읽기 "+fmt(p.hbm_bytes_read)+" · 쓰기 "+fmt(p.hbm_bytes_written));
 card("코어당 VMEM",pct(d.vmem/d.capacity),fmt(d.vmem)+" / "+fmt(d.capacity)+" B");
 if(d.matrix)card("MXU 연산 가동률",pct(d.mxu),"전체 코어 · 뱅크 지연 제외");
+else if(p.pe)card("PE 가동률",pct(p.pe.executed_macs/(p.pe.executed_macs+p.pe.idle_slots)),"MXU 연산 사이클 기준");
 else card("VLIW 실행 속도",d.speedup.toFixed(2)+"×","동일 명령의 순차 실행 대비");
 for(const b of document.querySelectorAll("nav button")){
   if(b.dataset.panel==="tuning")b.hidden=!d.tuning;
+  if(b.dataset.panel==="array")b.hidden=!peIssues.length;
   b.onclick=()=>{
     for(const x of document.querySelectorAll("nav button")){
       x.setAttribute("aria-pressed",String(b===x));el(x.dataset.panel).hidden=b!==x;
@@ -176,6 +227,10 @@ if(d.matrix){
   metrics("입력과 연산",[["입력 재전송 (B)",d.reread],["벡터 명령 수",d.vpuOps]]);
   metrics("스필",[["쓰기 (B)",d.spillWritten],["다시 읽기 (B)",d.spillRead],["점유 사이클",d.spill]]);
 }
+if(p.pe){
+  metrics("PE 배열 전체",[["실행 MAC",p.pe.executed_macs],["유휴 PE 슬롯",p.pe.idle_slots],
+    ["배열 조각",p.pe.mxu_tiles],["가중치 적재 사이클",p.pe.preload_cycles],["채움·비움 추가 사이클",p.pe.wavefront_cycles]]);
+}
 function table(id,names,rows,highlight=false){
   const t=add(el(id),"table"),heading=add(t,"tr");
   for(const name of names)add(heading,"th",name);
@@ -198,6 +253,77 @@ if(d.tuning){
 }
 const core=el("core"), work=el("work"), chart=el("chart"), info=el("info"), scroll=el("scroll");
 function option(parent,text,value){add(parent,"option",text).value=value}
+// Invert the row-major microtile schedule at the requested local cycle.
+// No tensor values or per-cycle records are embedded in the report.
+function peFrame(e,tick){
+  const [m,n,k]=e.pe_shape, dim=e.pe_dim, ws=e.pe_dataflow==="weight_stationary";
+  const height=ws?k:m, length=ws?m:k, bands=Math.ceil(n/dim);
+  const rowTicks=bands*(length+dim-2+(ws?dim:0))+n;
+  const y=Math.floor(tick/rowTicks)*dim, rows=Math.min(dim,height-y);
+  const colTicks=length+rows+dim-2+(ws?rows:0);
+  const x=Math.floor(tick%rowTicks/colTicks)*dim, cols=Math.min(dim,n-x);
+  const local=tick%rowTicks%colTicks, t=local-(ws?rows:0);
+  // Count active diagonals without scanning a potentially large array.
+  const tri=s=>s<0?0:(s+1)*(s+2)/2;
+  const prefix=s=>tri(s)-tri(s-rows)-tri(s-cols)+tri(s-rows-cols);
+  const active=prefix(t)-prefix(t-length);
+  function cell(i,j){
+    if(i>=rows||j>=cols)return ["outside","","현재 조각 밖"];
+    const s=t-i-j;
+    if(t<0&&i<=local){
+      const q=y+rows-1-local+i;
+      return ["shift","k"+q,"B["+q+", "+(x+j)+"] ↓ 가중치 적재"];
+    }
+    if(s<0||s>=length)return ["bubble","","대기"];
+    const r=ws?s:y+i, c=x+j, q=ws?y+i:s;
+    return ["mac",ws?"m"+r:"k"+q,"A["+r+", "+q+"] × B["+q+", "+c+"] → C["+r+", "+c+"] 누산"];
+  }
+  return {dim,ws,rows,cols,x,y,t,local,active,cell};
+}
+if(peIssues.length){
+  const issue=el("peIssue"), tick=el("peTick"), grid=el("peGrid"), row=el("peRow"), col=el("peCol");
+  const pe=p.pe, use=pe.executed_macs/(pe.executed_macs+pe.idle_slots);
+  el("peTotals").textContent="전체 PE 가동률 "+pct(use)+" · "+fmt(pe.executed_macs)+" MAC · 유휴 "+
+    fmt(pe.idle_slots)+" 슬롯 · 가중치 적재 "+fmt(pe.preload_cycles)+"사이클 · 채움·비움 추가 "+fmt(pe.wavefront_cycles)+"사이클";
+  peIssues.forEach((e,i)=>option(issue,[
+    label(e.core),"PC "+e.pc,e.tile?"타일 ("+tag(e)+")":"블록 "+e.block,e.k_tile!=null?"K "+e.k_tile:"",
+    e.instruction,"시작 "+fmt(e.start_cycle)
+  ].filter(Boolean).join(" · "),i));
+  function draw(){
+    const e=peIssues[issue.value], cycle=Number(tick.value), f=peFrame(e,cycle);
+    const size=Math.min(24,f.dim), span=v=>Math.max(0,Math.min(f.dim-size,v-Math.floor(size/2)));
+    const pos=input=>Number(input.value=Math.max(0,Math.min(f.dim-1,Math.trunc(Number(input.value)))));
+    const r=pos(row), c=pos(col), top=span(r), left=span(c);
+    grid.replaceChildren();grid.style.gridTemplateColumns="repeat("+size+",1fr)";
+    for(let i=top;i<top+size;i++)for(let j=left;j<left+size;j++){
+      const [state,text,note]=f.cell(i,j);
+      const btn=add(grid,"button",size<=8?text:"",state);
+      btn.title="PE ("+i+", "+j+") · "+note;
+      btn.setAttribute("aria-label",btn.title);btn.setAttribute("aria-pressed",String(i===r&&j===c));
+      btn.onclick=()=>{row.value=i;col.value=j;draw();grid.querySelector('[aria-pressed="true"]').focus()};
+    }
+    el("peFlow").textContent=f.dim+" × "+f.dim+" · "+(f.ws?
+      "가중치 고정　A →　부분합 ↓":"출력 고정　A →　B ↓");
+    const count=f.t<0?"가중치 이동 "+fmt((f.local+1)*f.cols)+"개":"MAC "+fmt(f.active)+"개";
+    el("peState").textContent="사이클 "+fmt(cycle)+" / "+fmt(Number(tick.max))+" · "+count;
+    el("peShape").textContent="M × N × K = "+e.pe_shape.join(" × ")+" · "+(f.ws?"K":"M")+" "+f.y+
+      ", N "+f.x+"에서 시작하는 "+f.rows+" × "+f.cols+" 조각";
+    el("peCell").textContent="PE ("+r+", "+c+") · "+f.cell(r,c)[2];
+    el("peNote").textContent="명령 안의 좌표와 사이클은 0부터 셉니다. 뱅크 지연 "+fmt(e.bank_stall_cycles)+
+      "사이클은 제외했습니다. "+(size<f.dim?"선택한 PE 주변 "+size+" × "+size+" 영역을 표시합니다. ":"")+
+      (f.t<0?"B를 마지막 행부터 위쪽에 주입합니다.":f.ws?"m은 A의 행 번호입니다.":"k는 누산 중인 K축 위치입니다.");
+    el("peBack").disabled=cycle===0;el("peNext").disabled=cycle===Number(tick.max);
+  }
+  issue.onchange=()=>{
+    const e=peIssues[issue.value];
+    tick.max=e.end_cycle-e.start_cycle-e.bank_stall_cycles-1;
+    tick.value=0;row.max=col.max=e.pe_dim-1;draw();
+  };
+  el("peNext").onclick=()=>{tick.stepUp();draw()};
+  el("peBack").onclick=()=>{tick.stepDown();draw()};
+  tick.oninput=row.onchange=col.onchange=draw;
+  issue.onchange();
+}
 option(core,"모든 코어","all");
 if(lanes.some(r=>r.core===null))option(core,"공유 자원","shared");
 for(const c of p.cores)option(core,"코어 "+c.core,String(c.core));
@@ -223,7 +349,7 @@ function detail(e){
     add(info,"div","막대를 클릭하면 발행과 결과 준비 시각, 대기 및 전송량을 확인할 수 있습니다. 소요 시간이 0인 이벤트는 막대에서 생략합니다.");
     return;
   }
-  const context=[key(e),e.opcode,d.matrix?"타일 ("+tag(e)+")":"블록 "+e.block+" · 번들 "+e.bundle];
+  const context=[key(e),e.opcode,e.tile?"타일 ("+tag(e)+")":"블록 "+e.block+" · 번들 "+e.bundle];
   if(e.pc!=null)context.push("PC "+e.pc+" "+e.instruction);
   for(const [mode,lo,hi] of e.accesses||[]) context.push(mode+" VMEM [0x"+lo.toString(16)+", 0x"+hi.toString(16)+")");
   if(e.k_tile!==null)context.push("K "+e.k_tile);
@@ -231,6 +357,9 @@ function detail(e){
   if(e.output_slot!==null)context.push("출력 슬롯 "+e.output_slot);
   if(e.peer!==null)context.push("연결 코어 "+e.peer);
   add(info,"strong",context.join("  /  "));
+  if(e.pe_shape)add(info,"button","PE 배열 보기").onclick=()=>{
+    el("peIssue").value=peIssues.indexOf(e);el("peIssue").onchange();el("peTab").click();
+  };
   const values=add(info,"div");
   for(const [k,v] of [["발행",e.issue_cycle],["시작",e.start_cycle],["종료",e.end_cycle],["결과 준비",e.ready_cycle],
     ["점유",e.end_cycle-e.start_cycle],["대기열",e.start_cycle-e.issue_cycle],["뱅크 지연",e.bank_stall_cycles],

@@ -272,9 +272,26 @@ HBM 입력 전송량이 가장 작은 크기를 고른다. 동점이면 그룹 �
 
 [시뮬레이터](../mininpu/native/Memory.h)는 패널을 공유 메모리에 복사하고, 각 코어가
 `shared_bytes_per_cycle` 속도로 BK 길이만큼 VMEM 링에 옮긴다. 공유 SRAM 읽기의 추가 시작 지연은 0이다.
-MXU는 VMEM의 A와 B를 읽어 최대 `mxu_dim × mxu_dim`인 출력 조각으로 나누어 누산한다.
-비용은 기존 처리량 모델에 따라 K 타일마다 `ceil(실행 MAC 수 / mxu_dim²)`로 계산한다.
-`hw.fabric`을 설정하면 여러 코어가 HBM 포트와 링크를 공유한다. 공유 SRAM 자체의 포트 경합과 물리 PE의 빈 레인은 모델에서 제외한다.
+MXU는 VMEM의 A와 B를 읽는다. `hw.fabric`을 설정하면 여러 코어가 HBM 포트와 링크를 공유한다.
+공유 SRAM 자체의 포트 경합은 모델에서 제외한다.
+
+#### MXU 데이터플로와 후보 비용
+
+[`hw.pe_dataflow`](NPU_SIMULATOR_SPECS.md#pe-array)는 하드웨어 설정으로 지정한다. MLIR은 선택된 방식 안에서
+타일·슬롯·Split-K 등을 탐색한다. `npu.pe_dataflow` 모듈 속성이 없거나 0이면 기존 처리량 모델,
+1이면 출력 고정, 2이면 가중치 고정이다. [후보 평가](../minitriton/npu/mlir/MatmulCost.h)는 각 MXU 명령에서 실제 실행할 크기 `m,n,k`에
+다음 비용을 적용한다. D는 `mxu_dim`이고 r, c는 경계까지 고려한 조각의 행·열 수다.
+
+| 설정 | 조각을 나누는 축 | MXU 연산 사이클 |
+|---|---|---|
+| `throughput` | 명령 단위 | `ceil(m × n × k / D²)` |
+| `output_stationary` | M, N | 조각마다 `k + r + c − 2` |
+| `weight_stationary` | K, N | 조각마다 B 적재 `r`과 연산 `m + r + c − 2` |
+
+[공통 헤더](../mininpu/native/PEArray.h)의 `peWork`는 각 조각의 비용을 수식으로 합산한다.
+ISA 실행 시에는 `runPEArray`가 레지스터를 한 사이클씩 갱신한다. 두 경로 모두 [이벤트 엔진](../mininpu/native/MatrixEngine.h)에
+MXU 명령 하나를 발행하며, 읽기 뱅크 지연은 연산 사이클에 별도로 더한다. `kernel.estimated_cost`와
+`kernel.last_stats`의 `mxu_tiles`, `mxu_compute_cycles`, `pe_wavefront_cycles`, `pe_preload_cycles`를 대조할 수 있다.
 
 #### 코어 배정과 Split-K
 
@@ -411,6 +428,7 @@ HBM 직접 전송이 있을 때만 해당 DMA의 시작 지연을 더한다. 실
 | [L6](NPU_SIMULATOR_SPECS.md#dma) | `hw.dma_channels`, `hw.dma_queue_depth`, `input_reuse="auto"` | 입력 채널과 미완료 요청 한도를 반영한다. 상주 입력은 K축 전체에 슬롯을 할당하고 코어별로 이미 보유한 타일의 전송을 생략한다. |
 | [L7](NPU_SIMULATOR_SPECS.md#outputs) | `output_stages=None` | 누산기 1~3개를 비교한다. `npu.output_stages`와 저장 연산의 `release_slots`가 일치해야 한다. 이전 출력이 완료된 슬롯에서 다음 타일을 시작한다. |
 | [L8](NPU_SIMULATOR_SPECS.md#fabric) | `hw.fabric=mt.NPUFabricConfig(...)`, `core_mapping="auto"` | `linear`, `compact`, `snake`의 링크 사용량과 예상 시간을 비교한다. 검증된 `npu.core_order`에 따라 물리 코어에 작업을 보낸다. |
+| [L8](NPU_SIMULATOR_SPECS.md#pe-array) | `hw.pe_dataflow`, `hw.mxu_dim` | 출력 고정은 M×N, 가중치 고정은 K×N을 배열에 배치한다. 조각마다 채움·비움과 가중치 적재 비용을 반영한다. |
 
 위 정책에서 `"auto"` 또는 `None`으로 지정한 축은 단독으로도 비교한다. 타일, K 분할, 입력 슬롯, XOR까지
 함께 탐색하려면 `cost_model=True` 또는 자동 튜닝을 켠다. 지정한 값은 유지한다.

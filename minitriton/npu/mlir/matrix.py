@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+from mininpu.events import PE_DATAFLOWS
 from minitriton.ir.matmul_ir import MatMulIR, SwizzleEncoding, analyze_sram_bank_conflicts
 from minitriton.npu.mlir import compile_module
 
@@ -69,6 +70,9 @@ class MatMulCost:
     prefetch_distance: int = 0
     hbm_wait_cycles: int = 0
     link_wait_cycles: int = 0
+    mxu_tiles: int = 0
+    pe_wavefront_cycles: int = 0
+    pe_preload_cycles: int = 0
 
     @property
     def total_cycles(self) -> int:
@@ -155,6 +159,8 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, hw, epilogue, module, pol
                    shared_sram_bytes=hw.shared_sram_bytes, shared_bytes_per_cycle=hw.shared_bytes_per_cycle,
                    split_k=policy.split_k or (0 if policy.search else 1),
                    shrink=policy.tail_policy == "shrink", load_balance=policy.load_balance)
+    if hw.pe_dataflow != "throughput":
+        options["pe_dataflow"] = PE_DATAFLOWS.index(hw.pe_dataflow)
     if hw.sram is not None:
         options.update(**hw.sram.options(), bank_aware=policy.bank_aware)
     if hw.fabric is not None:

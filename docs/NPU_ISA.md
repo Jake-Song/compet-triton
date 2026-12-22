@@ -50,11 +50,16 @@ cmp "$D/attention.npubin" "$D/rebuilt.npubin"
 - `DMA.LD.2D.ASYNC`의 쌍 전송 디스크립터는 A와 B를 한 요청으로 발행한다. `WAIT`가 해당 토큰의 완료를 확인한 뒤 VMEM에 반영한다. 그 전에 해당 영역을 읽거나 덮어쓰면 오류가 발생한다. 출력 저장은 슬롯별로 보류하며 `WAIT_OUTPUT` 또는 실행 종료에서 완료한다.
 - VLIW 번들 안에서는 같은 유닛의 연산이 순서를 따른다. 다른 유닛의 접근이 충돌하면 오류가 발생한다. `SYNC.BARRIER`가 번들 종료를, 그룹 장벽은 Split-K의 합류를 나타낸다. `FENCE`는 보류 중인 전송도 완료한다.
 - `MXU.MATMUL`은 flags의 하위 비트가 1이면 누산한다. `MXU.MMA`는 항상 누산한다. `REDUCE.ADD.F32`는 다른 코어의 부분합을 읽는다. VPU의 축약은 마지막 축에 적용한다. 타일 외부 로드는 패딩하고 저장은 유효 영역으로 제한한다.
+- 두 MXU 명령은 헤더의 `hw.pe_dataflow`가 `output_stationary` 또는 `weight_stationary`이면 [PE 배열](NPU_SIMULATOR_SPECS.md#pe-array)에서 실행한다. 누산을 지정한 경우 한 명령 안의 K축을 FP32로 합산한 뒤 기존 누산기 값을 한 번 더한다. 필드가 없는 v1 바이너리는 기존 처리량 모델을 사용한다. 명령 형식과 opcode는 그대로다.
 - [타일 변환](../minitriton/npu/mlir/TileLowering.cpp)은 SCF 영역에서 캡처한 값과 루프 누산기의 수명을 보존한다. MLIR이 정한 위치와 명령어를 사용해 [타일 인코더](../minitriton/conversion/tile_program.py)가 분기 대상을 확정한다. FlashAttention이나 SwiGLU 전용 opcode는 없다.
 
 ## 검증 범위
 
 `trace=True`를 지정하면 `sim.history`가 제어 명령을 포함한 발행 순서를 기록한다. `stats.timeline`의 자원 이벤트에서 PC, opcode, 발행·시작·완료 사이클과 VMEM 접근 구간을 확인한다. VMEM 구간은 시작 주소를 포함하고 끝 주소를 제외한다. [회귀 테스트](../tests/test_isa.py)는 바이너리 패치, 누산·마스킹·대기 제거, 주소 오류, 독립 실행, 모델 재실행, 긴 루프와 멀티코어 실행을 다룬다.
+
+PE 모델에서 `sim.run(on_pe_update=callback)`은 레지스터를 갱신할 때마다 [`PEUpdate`](../mininpu/events.py)를 전달한다.
+`trace=True`를 함께 쓰면 `(pc, pe_index)`로 MXU 이벤트와 연결할 수 있다. `pe_index`는 엔트리 안에서
+`MXU.MATMUL`과 `MXU.MMA`를 실행한 순서다. 연결된 그래프에서 PC는 바이너리 전체 기준이고 인덱스는 엔트리마다 0부터 시작한다.
 
 [Python 실행기](../mininpu/machine.py)는 바이너리 디코딩, 배열 바인딩, 가중치 사전 패킹과 그래프의 커널 연결을 담당한다.
 [C++ 인터프리터](../mininpu/native/Machine.cpp)가 PC와 레지스터를 갱신하고, [DMA와 VMEM](../mininpu/native/Memory.h),

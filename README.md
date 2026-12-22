@@ -167,6 +167,21 @@ make -C minitriton/npu/mlir
 `mt.write_npu_timeline(kernel, "build/npu/run.html")`로 저장할 수 있습니다.
 [P1~P6에서 달라진 점](docs/NPU_IMPLEMENTATION_STATUS.md#phases), [MLIR 설정](docs/NPU_MLIR.md#l5-l8), [카운터 해석](docs/NPU_SIMULATOR_SPECS.md#profile)을 참고하세요.
 
+### MXU의 PE 배열 실행
+
+`mt.NPUMatMulHWConfig(mxu_dim=8, pe_dataflow="output_stationary")`를 `hw`로 넘기면
+8×8 배열에서 각 PE가 출력 부분합을 유지합니다. `"weight_stationary"`는 B를 먼저 적재한 뒤 부분합을 아래로 전달합니다.
+기본값 `"throughput"`은 기존 처리량 모델을 사용합니다.
+
+```bash
+.venv/bin/python -m examples.npu_pe_array
+```
+
+[예제](examples/npu_pe_array.py)는 2×2 배열의 누산 과정을 출력하고
+`build/npu/pe_output_stationary.html`과 `build/npu/pe_weight_stationary.html`을 생성합니다.
+보고서의 **PE 배열** 탭에서 MXU 명령과 사이클을 고르고 PE를 누르면 해당 연산의 A·B·C 좌표가 표시됩니다.
+[사이클 계산과 값 추적](docs/NPU_SIMULATOR_SPECS.md#pe-array)에서 자세한 사용법을 확인하세요.
+
 ## 추가 실행 예제
 
 | 예제 | 실행 명령 |

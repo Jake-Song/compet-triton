@@ -25,9 +25,11 @@ struct MatrixProblem {
   int64_t weightPacking = 0; // -1: auto, 0: off, 1: pre-packed B
   int64_t multicast = 0;     // -1: auto, 0: off, 1: wave panel multicast
   int64_t prefetch = -1; // -2: auto, -1: default (stages - 1), >=0: explicit lookahead
+  PEDataflow dataflow = PEDataflow::Throughput;
 
   Hardware hardware() const {
-    return {mxu, vpu, startup, bandwidth, bankPenalty, sharedBandwidth, linkStartup, linkBandwidth, layout};
+    return {mxu, vpu, startup, bandwidth, bankPenalty, sharedBandwidth, linkStartup, linkBandwidth,
+            layout, dataflow};
   }
 };
 
@@ -403,6 +405,9 @@ inline void scoreTile(const MatrixProblem &p, int64_t bm, int64_t bn, int64_t bk
   // Bound all serialized work (including staging and reduction) before i64 arithmetic.
   __int128 perStep = __int128(acc) * bk + (p.layout.banks ? 4 * p.layout.lanes : 30) * p.bankPenalty + 8 * pair +
                      2 * p.startup + p.linkStartup + 5 * acc;
+  // Every streaming tick has at least one MAC. Weight shifts are extra.
+  if (p.dataflow == PEDataflow::WeightStationary)
+    perStep += __int128(bk) * bn;
   if (p.fabric.hbm)
     perStep += (__int128(p.cores) + 1) * (16 * pair + 16 * acc + 4 * p.fabric.hop);
   if ((perStep * count + 10 * acc + 2 * p.startup) > INT64_MAX / outputs)

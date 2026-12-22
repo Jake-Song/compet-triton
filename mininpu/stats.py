@@ -29,8 +29,29 @@ class NPUSimStats:
         return self.unpipelined_cycles / max(1, self.vliw_cycles)
 
 
+@dataclass(frozen=True, kw_only=True)
+class _PEStats:
+    pe_dataflow: str = "throughput"
+    mxu_dim: int = 16
+    pe_wavefront_cycles: int = 0
+    pe_preload_cycles: int = 0
+
+    @property
+    def pe_idle_slots(self) -> int | None:
+        """PE cycles without a MAC, excluding DMA and bank stalls."""
+        if self.pe_dataflow == "throughput":
+            return None
+        return self.mxu_dim**2 * self.mxu_compute_cycles - self.executed_macs
+
+    @property
+    def pe_utilization(self) -> float | None:
+        if self.pe_dataflow == "throughput":
+            return None
+        return self.executed_macs / max(1, self.mxu_dim**2 * self.mxu_compute_cycles)
+
+
 @dataclass(frozen=True)
-class NPUMatMulStats:
+class NPUMatMulStats(_PEStats):
     total_cycles: int
     mxu_compute_cycles: int
     bank_conflict_stall_cycles: int
@@ -93,7 +114,7 @@ class NPUMatMulStats:
 
 
 @dataclass(frozen=True)
-class TileProgramStats:
+class TileProgramStats(_PEStats):
     total_cycles: int
     core_cycles: tuple[int, ...]
     grid: tuple[int, int, int]
@@ -109,6 +130,8 @@ class TileProgramStats:
     bank_write_stall_cycles: int = 0
     resource_stats: tuple[NPUResourceStats, ...] = ()
     timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
+    executed_macs: int = 0
+    mxu_tiles: int = 0
 
 
 @dataclass(frozen=True)

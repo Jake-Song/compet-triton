@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from .events import decode_events, decode_resources, validate_dma
+from .events import PE_DATAFLOWS, PEUpdate, decode_events, decode_resources, validate_dma
 from .fabric import NPUFabricConfig
 from .isa import Program
 from .sram import NPUSRAMConfig
@@ -47,7 +47,7 @@ class NPUSimulator:
     def read_output(self, name=None):
         return self.mem[self.h["outputs"][0] if name is None else name]
 
-    def _run_entries(self, trace, max_steps):
+    def _run_entries(self, trace, max_steps, on_pe_update):
         # Linked entry points have local PCs. Launch fences make intermediate
         # HBM bindings ready for the next entry, even across different grids.
         arrays = {}
@@ -70,7 +70,12 @@ class NPUSimulator:
             child = NPUSimulator(self.config)
             child.program, child.h = part, part.header
             child.bind_inputs({**bound, output: out})
-            record = child.run(grid=entry["grid"], trace=trace, max_steps=max_steps)
+            callback = None
+            if on_pe_update is not None:
+                def callback(update, offset=start):
+                    on_pe_update(update._replace(pc=update.pc + offset))
+
+            record = child.run(grid=entry["grid"], trace=trace, max_steps=max_steps, on_pe_update=callback)
             if trace:
                 self.history.extend((core, pc + start, op, operands) for core, pc, op, operands in child.history)
                 record = replace(
@@ -92,6 +97,8 @@ class NPUSimulator:
         config = dict(h["hw"])
         if self.config is not None:
             config.update(asdict(self.config))
+        if config.get("pe_dataflow", "throughput") not in PE_DATAFLOWS:
+            raise ValueError(f"pe_dataflow must be one of {PE_DATAFLOWS}")
         validate_dma(config.get("dma_channels", 1), config.get("dma_queue_depth", 0))
         if config.get("sram"):
             NPUSRAMConfig(**config["sram"])
@@ -132,16 +139,27 @@ class NPUSimulator:
             self.packed[name] = tiles.transpose(0, 2, 1, 3).copy()
         return config
 
-    def run(self, *, grid=1, trace=False, max_steps=10_000_000):
-        if "entries" in self.h:
-            return self._run_entries(trace, max_steps)
+    def run(self, *, grid=1, trace=False, max_steps=10_000_000, on_pe_update=None):
+        """Stream PEUpdate values to an optional callback in instruction issue order."""
         if type(trace) is not bool:
             raise ValueError("trace must be boolean")
+        if on_pe_update is not None and not callable(on_pe_update):
+            raise TypeError("on_pe_update must be callable")
+        if "entries" in self.h:
+            return self._run_entries(trace, max_steps, on_pe_update)
         try:
             from . import _native
         except ImportError as exc:
             raise RuntimeError("Build the C++ simulator with make -C mininpu") from exc
         config = self._bind()
+        observe = None
+        if on_pe_update is not None and self.h["counters"] != "vector":
+            if config.get("pe_dataflow", "throughput") == "throughput":
+                raise ValueError("on_pe_update requires output_stationary or weight_stationary")
+
+            def observe(*fields):
+                on_pe_update(PEUpdate(*fields))
+
         grid = self.h.get("grid", grid)
         g = (grid,) if isinstance(grid, int) else tuple(grid)
         if not 1 <= len(g) <= 3 or any(int(n) <= 0 for n in g):
@@ -150,7 +168,7 @@ class NPUSimulator:
         try:
             result = _native.run(
                 self.h, self.program.code, config, self.mem, self.packed,
-                int(self.length) if self.length is not None else -1, trace, self.grid, max_steps,
+                int(self.length) if self.length is not None else -1, trace, self.grid, max_steps, observe,
             )
         except _native.HazardError as exc:
             raise HazardError(str(exc)) from exc
@@ -200,6 +218,12 @@ class NPUSimulator:
             total_cycles=max(clocks),
             core_cycles=clocks,
             mxu_compute_cycles=s.compute,
+            mxu_dim=config.get("mxu_dim", 16),
+            pe_dataflow=config.get("pe_dataflow", "throughput"),
+            pe_wavefront_cycles=s.pe_wavefront,
+            pe_preload_cycles=s.pe_preload,
+            executed_macs=s.macs,
+            mxu_tiles=s.microtiles,
             hbm_bytes_read=s.read,
             hbm_bytes_written=s.written,
         )
@@ -224,8 +248,6 @@ class NPUSimulator:
             shared_sram_used_bytes=s.peak_shared,
             shared_load_cycles=s.stage,
             shared_bytes_read=s.shared_read,
-            executed_macs=s.macs,
-            mxu_tiles=s.microtiles,
             vmem_reused_bytes=s.reused,
             a_loads=s.a_loads,
             b_loads=s.b_loads,

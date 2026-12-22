@@ -19,16 +19,35 @@ void Machine::mxu(const Instruction &i) {
   if (k <= 0 || bk < k || bn < n) throw Overflow("Invalid MXU pitch");
   auto sa = layout(d, 0, bk), sb = layout(d, 1, bn);
   auto a = view(cid, i.a, elements({m, bk})), b = view(cid, i.b, elements({k, bn}));
+  auto readA = [&](Int r, Int q) { return a[r * bk + column(sa, r, q, bk)]; };
+  auto readB = [&](Int q, Int c) { return b[q * bn + column(sb, q, c, bn)]; };
+  auto banks = matrixBanks(hw.layout, sa, sb, i.a / 4, i.b / 4, m, n, k, bk, bn, 0, num(d, "packed"));
+  auto work = hw.step(m, n, k, banks, 0, 0, 0);
   // Accumulate each K tile in FP32 before adding the previous partial.
   std::vector<float> partial(elements({m, n}));
-  std::vector<float> row(n);
-  for (Int t = 0; t < k; ++t) {
-    for (Int col = 0; col < n; ++col)
-      row[col] = b[t * bn + column(sb, t, col, bn)];
-    for (Int r = 0; r < m; ++r) {
-      float x = a[r * bk + column(sa, r, t, bk)];
+  if (hw.dataflow == PEDataflow::Throughput) {
+    std::vector<float> row(n);
+    for (Int t = 0; t < k; ++t) {
       for (Int col = 0; col < n; ++col)
-        partial[r * n + col] += x * row[col];
+        row[col] = readB(t, col);
+      for (Int r = 0; r < m; ++r) {
+        float x = readA(r, t);
+        for (Int col = 0; col < n; ++col)
+          partial[r * n + col] += x * row[col];
+      }
+    }
+  } else {
+    auto execute = [&](auto observe) {
+      if (hw.dataflow == PEDataflow::WeightStationary)
+        return runPEArray<true>(hw.mxu, m, n, k, readA, readB, partial.data(), observe);
+      return runPEArray<false>(hw.mxu, m, n, k, readA, readB, partial.data(), observe);
+    };
+    // Trace values only on explicit request. Normal instruction tracing has
+    // constant space per MXU issue and no Python calls in the inner loop.
+    if (onPEUpdate.is_none()) {
+      work.pe = execute([](auto...) {});
+    } else {
+      work.pe = execute([&](auto... fields) { onPEUpdate(cid, pc, stats.mxuIssued, fields...); });
     }
   }
   for (Int r = 0; r < m; ++r)
@@ -36,11 +55,9 @@ void Machine::mxu(const Instruction &i) {
       auto &v = dst[r * pitch + col];
       v = (i.flags & 1 || i.op == "MXU.MMA" ? v : 0.f) + partial[r * n + col];
     }
-  auto banks = matrixBanks(hw.layout, sa, sb, i.a / 4, i.b / 4, m, n, k, bk, bn, 0, num(d, "packed"));
-  auto work = hw.step(m, n, k, banks, 0, 0, 0);
   stats.macs += m * n * k;
-  stats.microtiles += ceilRatio(m, hw.mxu) * ceilRatio(n, hw.mxu);
-  mark("npu.mxu_matmul", work.bank);
+  mark("npu.mxu_matmul", work.bank, 0, 0, -1, {m, n, k});
+  ++stats.mxuIssued;
   clock.compute(cid, work);
 }
 

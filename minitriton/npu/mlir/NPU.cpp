@@ -158,10 +158,12 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
        number(module, "npu.hop_cycles"), number(module, "npu.core_mapping"),
        number(module, "npu.noc_routing")},
       number(module, "npu.weight_packing"), number(module, "npu.multicast"),
-      number(module, "npu.prefetch_distance", -1)};
+      number(module, "npu.prefetch_distance", -1),
+      static_cast<PEDataflow>(number(module, "npu.pe_dataflow"))};
   int64_t swizzle = number(module, "npu.swizzle");
   if (!problem.layout.valid() || budget <= 0 || problem.mxu <= 0 || problem.vpu <= 0 || problem.bandwidth <= 0 ||
       problem.startup < 0 || problem.bankPenalty < 0 || swizzle < (search ? -1 : 0) || swizzle > 1 ||
+      problem.dataflow < PEDataflow::Throughput || problem.dataflow > PEDataflow::WeightStationary ||
       problem.promotion < -1 || problem.promotion > 3 ||
       problem.weightPacking < -1 || problem.weightPacking > 1 ||
       problem.multicast < -1 || problem.multicast > 1 ||
@@ -583,6 +585,8 @@ LogicalResult compile(ModuleOp m, llvm::raw_ostream &out) {
       ranking.push_back(Object{{"tile", Array{c.bm, c.bn, c.bk}},
                                {"num_stages", c.stages}, {"swizzle", c.swizzle},
                                {"vmem_bytes", c.bytes}, {"mxu_compute_cycles", c.mxu},
+                               {"mxu_tiles", c.peTiles}, {"pe_wavefront_cycles", c.peWavefront},
+                               {"pe_preload_cycles", c.pePreload},
                                {"bank_conflict_stall_cycles", c.bank},
                                {"bank_padding_bytes", c.padding}, {"bank_write_stall_cycles", c.writeStalls},
                                {"retain", c.retain}, {"vmem_reused_bytes", c.reused}, {"dma_queue_stall_cycles", c.queue},
