@@ -1,0 +1,78 @@
+"""Live profiler workloads and loopback HTTP protocol, without opening a port."""
+
+from io import BytesIO
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from minitriton.profiler import ProfilerHandler, simulate
+
+
+MATRIX = dict(kind="matrix", m=64, n=128, k=64, dim=16, cores=2, tile="32x32x16",
+              flow="output_stationary", channels=2, bandwidth=64, stages=2,
+              tune=False, fabric=False, xor=True)
+VECTOR = dict(kind="vector", size=1003, chunk=128, channels=2, bandwidth=64)
+
+
+def request(path, data=None, *, origin="http://127.0.0.1:8787", mime="application/json"):
+    method = "GET" if data is None else "POST"
+    body = b"" if data is None else json.dumps(data).encode()
+    stream = BytesIO((
+        f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: {origin}\r\n"
+        f"Content-Type: {mime}\r\nContent-Length: {len(body)}\r\n\r\n"
+    ).encode() + body)
+    reply = BytesIO()
+    connection = SimpleNamespace(makefile=lambda *args: stream, sendall=reply.write)
+    ProfilerHandler(connection, ("127.0.0.1", 12345), SimpleNamespace(server_port=8787))
+    header, payload = reply.getvalue().split(b"\r\n\r\n", 1)
+    return int(header.split()[1]), payload.decode()
+
+
+def test_local_profiler():
+    status, html = request("/")
+    assert status == 200
+    assert '<script type="application/json" id="data">null</script>' in html
+    assert "__NPU_" not in html
+    assert "function renderReport" in html
+    assert request("/README.md")[0] == 404
+    assert request("/api/run", VECTOR, origin="https://example.org")[0] == 403
+    assert request("/api/run", VECTOR, mime="text/plain")[0] == 415
+    assert request("/api/run", {"oversize": "x" * 2048})[0] == 413
+
+    status, body = request("/api/run", VECTOR)
+    assert status == 200
+    data = json.loads(body)
+    assert data["config"] == VECTOR
+    assert not data["matrix"] and data["blocks"] == 2
+    assert data["profile"]["hbm_bytes_read"] == 2 * 1003 * 4
+    assert data["profile"]["hbm_bytes_written"] == 1003 * 4
+    assert {"DMA_LD", "DMA_LD.1", "DMA_ST", "VPU"} == {e["resource"] for e in data["events"]}
+
+
+@pytest.mark.parametrize("config", [
+    [], {}, dict(MATRIX, m=257), dict(MATRIX, k=0), dict(MATRIX, cores=True),
+    dict(MATRIX, flow="invalid"), dict(MATRIX, tune=1), dict(VECTOR, size=2.5),
+    dict(VECTOR, chunk=0), dict(VECTOR, extra=True),
+])
+def test_reject_invalid_simulation(config):
+    status, body = request("/api/run", config)
+    assert status == 400 and json.loads(body)["error"]
+
+
+def test_profiler_comparable_matrix_runs():
+    two = simulate(MATRIX)
+    four = simulate(dict(MATRIX, cores=4))
+    assert two["profile"]["total_cycles"] == four["profile"]["total_cycles"] * 2
+    assert two["profile"]["hbm_bytes_read"] == four["profile"]["hbm_bytes_read"]
+    for data in (two, four):
+        assert data["profile"]["pe"]["executed_macs"] == 64 * 128 * 64
+        assert len(data["profile"]["cores"]) == data["config"]["cores"]
+        assert sum(r["operations"] for r in data["profile"]["resources"]) == len(data["events"])
+        assert any(e["pe_shape"] for e in data["events"])
+        assert "trials" not in data
+
+    tuned = simulate(dict(MATRIX, m=65, n=33, k=19, tune=True, fabric=True, flow="weight_stationary"))
+    assert tuned["trials"][0]["measured"] == tuned["profile"]["total_cycles"]
+    assert tuned["flow"] == "weight_stationary"
+    assert any(e["resource"] == "HBM" for e in tuned["events"])

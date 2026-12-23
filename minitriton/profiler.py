@@ -1,0 +1,133 @@
+"""Run the local MiniTriton web profiler with python -m minitriton.profiler."""
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from threading import Lock
+
+import numpy as np
+
+import minitriton as mt
+from minitriton.npu.profile import timeline_data, timeline_html
+
+
+@mt.jit
+def _add(x, y, out, n, BLOCK_SIZE: mt.constexpr):
+    i = mt.program_id(0) * BLOCK_SIZE + mt.arange(0, BLOCK_SIZE)
+    a = mt.load(x + i, mask=i < n)
+    b = mt.load(y + i, mask=i < n)
+    mt.store(out + i, a + b, mask=i < n)
+
+
+# Keep browser jobs bounded even when requests bypass the form.
+_COMMON = dict(channels=(1, 2, 4), bandwidth=(16, 32, 64, 128, 256))
+_MATRIX = dict(m=range(1, 257), n=range(1, 257), k=range(1, 257),
+               tile=("16x16x16", "32x32x16", "32x32x32", "64x32x16"),
+               cores=(1, 2, 4, 8), stages=(1, 2, 3), dim=(4, 8, 16),
+               flow=("throughput", "output_stationary", "weight_stationary"),
+               fabric=(False, True), xor=(False, True), tune=(False, True))
+_VECTOR = dict(size=range(1, 32769), chunk=(64, 128, 256, 512))
+
+
+def simulate(config: dict) -> dict:
+    """Compile a fixed workload and return metadata only after a numerical check."""
+    if not isinstance(config, dict) or config.get("kind") not in ("matrix", "vector"):
+        raise ValueError("행렬곱 또는 벡터 연산을 선택하세요.")
+    matrix = config["kind"] == "matrix"
+    fields = _COMMON | (_MATRIX if matrix else _VECTOR)
+    if config.keys() != fields.keys() | {"kind"}:
+        raise ValueError("실행 설정 항목을 확인하세요.")
+    for key, options in fields.items():
+        if type(config[key]) is not type(options[0]) or config[key] not in options:
+            raise ValueError(f"{key} 설정값을 확인하세요.")
+
+    rng = np.random.default_rng(37)
+    dma = dict(dma_channels=config["channels"], dma_bytes_per_cycle=config["bandwidth"],
+               dma_queue_depth=3, sram=mt.NPUSRAMConfig())
+    if matrix:
+        m, n, k = config["m"], config["n"], config["k"]
+        bm, bn, bk = map(int, config["tile"].split("x"))
+        fabric = mt.NPUFabricConfig(hbm_bytes_per_cycle=config["bandwidth"]) if config["fabric"] else None
+        hw = mt.NPUMatMulHWConfig(**dma, num_cores=config["cores"], fabric=fabric,
+                                  pe_dataflow=config["flow"], mxu_dim=config["dim"])
+        kernel = mt.compile_npu_matmul(
+            m, n, k, hw=hw, block_m=bm, block_n=bn, block_k=bk, split_k=1,
+            num_stages=config["stages"], swizzle=config["xor"], tail_policy="shrink",
+            input_reuse="auto" if config["tune"] else "none",
+            autotune_top_k=3 if config["tune"] else None,
+            epilogue=mt.MatMulEpilogue(activation="relu"),
+        )
+        a, b = (rng.standard_normal(shape, dtype=np.float32) for shape in ((m, k), (k, n)))
+        out = np.full((m, n), np.nan, dtype=np.float32)
+        kernel.run(a, b, out, trace=True)
+        np.testing.assert_allclose(out, np.maximum(a @ b, 0), rtol=1e-4, atol=1e-4)
+    else:
+        n = config["size"]
+        x, y = (rng.standard_normal(n, dtype=np.float32) for _ in range(2))
+        out = np.full_like(x, np.nan)
+        hw = mt.NPUTargetConfig(**dma, tile_elems=config["chunk"])
+        kernel = _add.compile(x, y, out, n, BLOCK_SIZE=512, target="npu", npu_config=hw)
+        kernel.launch((n + 511) // 512, [x, y, out, n], trace=True)
+        np.testing.assert_array_equal(out, x + y)
+    return dict(timeline_data(kernel), config=config)
+
+
+class ProfilerHandler(BaseHTTPRequestHandler):
+    # The compiler and simulator share process state. Serialize simulation jobs.
+    _lock = Lock()
+
+    def _respond(self, status, data):
+        html = isinstance(data, str)
+        body = (data if html else json.dumps(data, allow_nan=False, separators=(",", ":"))).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/":
+            self._respond(200, timeline_html(None))
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if self.path != "/api/run":
+            return self.send_error(404)
+        port = self.server.server_port
+        host = self.headers.get("Host")
+        if host not in (f"127.0.0.1:{port}", f"localhost:{port}") or (
+            "Origin" in self.headers and self.headers["Origin"] != f"http://{host}"
+        ):
+            return self.send_error(403)
+        if self.headers.get_content_type() != "application/json":
+            return self.send_error(415)
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if not 0 < length <= 2048:
+                return self.send_error(413)
+            config = json.loads(self.rfile.read(length))
+            with self._lock:
+                result = simulate(config)
+        except (ValueError, RuntimeError, RecursionError) as exc:
+            return self._respond(400, {"error": str(exc)})
+        except AssertionError:
+            return self._respond(500, {"error": "시뮬레이터 결과가 NumPy 기준값과 다릅니다."})
+        self._respond(200, result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8787)
+    with ThreadingHTTPServer(("127.0.0.1", parser.parse_args().port), ProfilerHandler) as server:
+        print(f"MiniTriton NPU Profiler  http://127.0.0.1:{server.server_port}/", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from mininpu.events import NPUEvent
-from mininpu.stats import NPUMatMulStats, NPUSimStats
+from mininpu.stats import GraphStats, NPUMatMulStats, NPUSimStats, TileProgramStats
 
 
 @dataclass(frozen=True)
@@ -140,8 +140,8 @@ def profile_npu(stats: Any) -> NPUProfile:
                       tuple(_core_counters(i, cores[i], cycles) for i in range(count)), pe)
 
 
-def write_npu_timeline(source, path: str | Path) -> Path:
-    """Write an offline HTML timeline from a kernel, an NPUProgram or traced stats.
+def timeline_data(source) -> dict:
+    """Collect the same report for the web profiler and offline timeline.
 
     Only simulator metadata and counters are exported. A compiled kernel also
     supplies its selected schedule and any executed autotuning trials.
@@ -154,6 +154,12 @@ def write_npu_timeline(source, path: str | Path) -> Path:
     matrix = isinstance(stats, NPUMatMulStats)
     data = dict(profile=asdict(report), matrix=matrix, events=[asdict(e) for e in stats.timeline],
                 vmem=stats.vmem_used_bytes, capacity=stats.vmem_capacity_bytes)
+    if isinstance(stats, GraphStats):
+        data.update(kind="graph", stageCount=len(stats.stages))
+    elif isinstance(stats, TileProgramStats):
+        data.update(kind="tile", grid=stats.grid)
+    if matrix:
+        data.update(flow=stats.pe_dataflow, dim=stats.mxu_dim)
     hw = getattr(kernel, "hw" if matrix else "target", None)
     if hw:
         data.update(dmaChannels=hw.dma_channels, queueDepth=hw.dma_queue_depth,
@@ -192,9 +198,24 @@ def write_npu_timeline(source, path: str | Path) -> Path:
                     spillRead=getattr(stats, "spill_bytes_read", 0),
                     spillWritten=getattr(stats, "spill_bytes_written", 0),
                     vpuOps=getattr(stats, "vpu_vector_ops", 0))
-    template = Path(__file__).with_name("timeline.html").read_text(encoding="utf-8")
+    return data
+
+
+def timeline_html(data: dict | None) -> str:
+    """A null initial report enables the local simulator controls."""
+    def asset(name):
+        return Path(__file__).with_name(name).read_text(encoding="utf-8")
+
+    template = asset("timeline.html").replace("__NPU_STYLE__", asset("timeline.css"))
+    template = template.replace("__NPU_SCRIPT__", asset("timeline.js"))
     payload = json.dumps(data, separators=(",", ":"), allow_nan=False).replace("<", r"\u003c")
+    return template.replace("__NPU_DATA__", payload)
+
+
+def write_npu_timeline(source, path: str | Path) -> Path:
+    """Write an offline HTML timeline from a kernel, an NPUProgram or traced stats."""
+    html = timeline_html(timeline_data(source))
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(template.replace("__NPU_DATA__", payload), encoding="utf-8")
+    output.write_text(html, encoding="utf-8")
     return output
