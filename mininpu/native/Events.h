@@ -4,14 +4,17 @@
 
 namespace npu {
 class EventClock {
+  BankLayout layout;
   Timing clock;
   Timeline timeline;
   bool mesh, finished = false;
 
 public:
   EventClock(Int cores, Int channels, Int depth, py::dict cfg, Int routing, bool trace)
-      : clock(fabricSpec(cfg, cores), routing, cores, channels, depth, 0), timeline(trace),
+      : layout(cfg.contains("sram") ? bankLayout(cfg["sram"].cast<py::dict>()) : BankLayout{}),
+        clock(fabricSpec(cfg, cores), routing, cores, channels, depth, 0, layout), timeline(trace),
         mesh(cfg.contains("fabric")) {
+    clock.tracing = trace;
     clock.observe = [this](const Timing::Event &e) { timeline.record(e); };
   }
 
@@ -24,6 +27,15 @@ public:
                                                       {"WAIT", Timing::InputWait},
                                                       {"WAIT_OUTPUT", Timing::OutputWait}};
     if (finished) throw std::invalid_argument("Clock already finished");
+    if (layout.contend) {
+      clock.ports = {};
+      for (auto item : meta["accesses"]) {
+        auto [mode, begin, end] = item.cast<std::tuple<string, Int, Int>>();
+        if ((mode != "R" && mode != "W") || begin < 0 || end <= begin || begin % 4 || end % 4)
+          throw std::invalid_argument("Expected R/W and an aligned nonempty VMEM byte range");
+        clock.ports.add(layout, mode == "W", begin / 4, (end - begin) / 4);
+      }
+    }
     if (timeline.trace) timeline.mark(clock, meta);
     Int bytes = num(meta, "nbytes");
     if (core < 0) {
@@ -57,6 +69,7 @@ public:
         .def_property_readonly("resources", [](EventClock &e) { return e.timeline.resources(); })
         .def_property_readonly("events", [](EventClock &e) { return e.timeline.events; })
         .def_property_readonly("core_cycles", [](EventClock &e) { return e.clock.clocks(); })
+        .def_property_readonly("port_stalls", [](EventClock &e) { return e.clock.portStalls; })
         .def_property_readonly("queue_stalls", [](EventClock &e) { return e.clock.queueWait; })
         .def_property_readonly("input_wait", [](EventClock &e) { return e.clock.inputWait; })
         .def_property_readonly("output_wait", [](EventClock &e) { return e.clock.outputWait; })

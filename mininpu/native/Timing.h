@@ -2,6 +2,7 @@
 #pragma once
 
 #include "Hardware.h"
+#include "Ports.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -76,11 +77,20 @@ public:
     HBMWrite,
     LinkHop
   };
+  using Parents = std::vector<Id>;
   struct Event {
     Id tag;
     Unit unit;
     int64_t core, issue, start, end, ready, bytes, channel = 0, src = 0, dst = 0;
+    Id id = 0;
+    Parents parents{};
+    PortDelay port{};
   };
+  // Trace edges use emission IDs. A command may emit several events as it
+  // crosses HBM, links and a local DMA channel, all with the same ISA tag.
+  bool tracing = false, localHandles = false;
+  PortUse ports;
+  int64_t portStalls = 0;
   std::function<void(const Event &)> observe;
   Id tag = 0;
 
@@ -89,6 +99,7 @@ private:
   struct Ticket {
     int64_t ready = -1;
     std::vector<Id> waiters;
+    Parents sources{};
   };
   struct Task {
     Unit unit;
@@ -101,11 +112,17 @@ private:
     bool yFirst = false;
     Id tag = 0;
     int64_t latency = 0;
+    PortUse ports{};
+    Parents sources{};
   };
   struct Core {
     Id tail = 0;
     int64_t done = 0;
-    std::priority_queue<Id, std::vector<Id>, std::greater<Id>> arrivals;
+    using Arrival = std::pair<Id, Id>;
+    std::priority_queue<Arrival, std::vector<Arrival>, std::greater<Arrival>> arrivals;
+    Parents sources, outstanding;
+    std::map<Id, Id> byCycle;
+    PortCalendar calendar;
     std::optional<Id> blocked;
     int64_t active = 0;
     std::vector<Id> pending;
@@ -116,6 +133,9 @@ private:
     int64_t free = 0, busy = 0;
   };
 
+  Id emitted = 0;
+  BankLayout layout;
+  int64_t bandwidth;
   FabricSpec spec;
   int64_t routing, depth, startup;
   std::vector<Core> cores;
@@ -140,23 +160,43 @@ private:
     return tasks.back();
   }
 
+  void emit(Event e, Parents &sources) {
+    if (tracing) {
+      e.id = ++emitted;
+      e.parents.swap(sources);
+      sources.push_back(e.id);
+    }
+    if (observe) observe(e);
+  }
+
   int64_t reserve(Core &c, Id label, int64_t core, Unit unit, int64_t issue, int64_t cycles, int64_t earliest,
-                  int64_t bytes, bool chooseChannel) {
+                  int64_t bytes, bool chooseChannel, Parents &sources, const PortUse &use) {
     auto channel = c.channels.begin();
     if (unit == Load && chooseChannel) channel = std::min_element(channel, c.channels.end());
     auto &port = unit == Load ? *channel : c.free[unit];
     auto start = std::max(issue, port);
+    PortDelay delay;
+    if (layout.contend) {
+      // DMA reserves ports only for data beats, not the latency floor.
+      auto span = bandwidth && (unit == Load || unit == Store)
+                      ? std::min(cycles, ceilRatio(bytes, bandwidth)) : cycles;
+      delay = c.calendar.reserve(layout, use, spec.hbm ? now : c.tail, start, span, emitted + 1);
+      start += delay.cycles;
+      portStalls += delay.cycles;
+    }
     port = start + cycles;
     auto ready = std::max(earliest, port);
-    if (observe) observe({label, unit, core, issue, start, port, ready, bytes, channel - c.channels.begin()});
+    Event e{label, unit, core, issue, start, port, ready, bytes, channel - c.channels.begin()};
+    e.port = delay;
+    emit(std::move(e), sources);
     return ready;
   }
 
-  void stall(Id label, int64_t core, Unit unit, int64_t start, int64_t end) {
+  void stall(Id label, int64_t core, Unit unit, int64_t start, int64_t end, Parents &sources) {
     auto &total = unit == QueueWait ? queueWait : unit == InputWait ? inputWait : outputWait;
     total += end - start;
-    if (observe && (unit == InputWait || end > start))
-      observe({label, unit, core, start, start, end, end, 0});
+    if (unit == InputWait || end > start)
+      emit({label, unit, core, start, start, end, end, 0}, sources);
   }
 
 public:
@@ -164,31 +204,61 @@ public:
            Id after = 0, int64_t peer = 0, int64_t latency = 0) {
     auto &c = cores.at(core);
     if (!spec.hbm) {
+      // The interpreter can distinguish two async completions at the same
+      // cycle by retaining their tickets. EventClock exposes numeric cycles.
+      Id producer = 0;
+      if (tracing && after) {
+        if (localHandles) {
+          const auto &dep = tickets.at(after);
+          producer = dep.sources.front();
+          after = dep.ready;
+        } else if (auto it = c.byCycle.find(after); it != c.byCycle.end()) {
+          producer = it->second;
+        }
+      }
       if (unit == InputWait || unit == OutputWait) {
         auto ready = std::max(c.tail, after);
-        stall(tag, core, unit, c.tail, ready);
+        if (producer) c.sources.push_back(producer);
+        stall(tag, core, unit, c.tail, ready, c.sources);
         c.done = std::max(c.done, ready);
         return c.tail = ready;
       }
       bool load = async && unit == Load;
       auto &pending = c.arrivals;
       if (depth && load) {
-        while (!pending.empty() && pending.top() <= c.tail)
+        while (!pending.empty() && pending.top().first <= c.tail)
           pending.pop();
         if (pending.size() == size_t(depth)) {
-          stall(tag, core, QueueWait, c.tail, pending.top());
-          c.tail = pending.top();
+          auto [cycle, source] = pending.top();
+          if (source) c.sources.push_back(source);
+          stall(tag, core, QueueWait, c.tail, cycle, c.sources);
+          c.tail = cycle;
           pending.pop();
         }
       }
       auto start = std::max(c.tail, after);
-      auto ready = reserve(c, tag, core, unit, start, cycles, start + latency, bytes, load);
-      if (depth && load) pending.push(ready);
-      return arrive(core, ready, async);
+      Parents sources = c.sources;
+      if (producer) sources.push_back(producer);
+      auto ready = reserve(c, tag, core, unit, start, cycles, start + latency, bytes, load, sources, ports);
+      if (depth && load) pending.emplace(ready, emitted);
+      arrive(core, ready, async);
+      if (tracing) {
+        if (!async) c.sources = sources;
+        else c.outstanding.push_back(emitted);
+        if (localHandles) {
+          auto id = ticket();
+          tickets[id].ready = ready;
+          tickets[id].sources = std::move(sources);
+          return id;
+        }
+        c.byCycle[ready] = emitted;
+      }
+      return ready;
     }
     if (unit == Peer && (peer < 0 || peer >= Id(cores.size()))) throw std::invalid_argument("Invalid peer");
     if (after < 0 || after >= Id(tickets.size())) throw std::invalid_argument("Invalid completion ticket");
     auto &t = append(unit, core, cycles, bytes, direct);
+    t.ports = ports;
     t.src = peer;
     t.dst = core;
     t.latency = latency;
@@ -212,7 +282,21 @@ public:
       int64_t ready = 0;
       for (auto id : ids)
         ready = std::max(ready, drain ? cores.at(id).done : cores.at(id).tail);
+      Parents parents;
+      if (tracing) {
+        for (auto id : ids) {
+          auto &c = cores[id];
+          parents.insert(parents.end(), c.sources.begin(), c.sources.end());
+          if (drain) {
+            parents.insert(parents.end(), c.outstanding.begin(), c.outstanding.end());
+            c.outstanding.clear();
+          }
+        }
+        std::sort(parents.begin(), parents.end());
+        parents.erase(std::unique(parents.begin(), parents.end()), parents.end());
+      }
       for (auto id : ids) {
+        cores[id].sources = parents;
         cores[id].tail = ready;
         cores[id].done = std::max(cores[id].done, ready);
       }
@@ -232,9 +316,10 @@ public:
   }
 
 private:
-  void signal(Id id) {
+  void signal(Id id, const Parents &sources) {
     auto &token = tickets[id];
     token.ready = now;
+    token.sources = sources;
     for (auto waiter : token.waiters)
       events.emplace(now, sequence++, waiter);
   }
@@ -255,9 +340,8 @@ private:
     hbmWait += start - now;
     hbmService += cycles;
     hbmFree = start + cycles;
-    if (observe)
-      observe({tasks[id].tag, tasks[id].unit == Store ? HBMWrite : HBMRead, tasks[id].core, now, start,
-               hbmFree, hbmFree, bytes});
+    emit({tasks[id].tag, tasks[id].unit == Store ? HBMWrite : HBMRead, tasks[id].core, now, start,
+          hbmFree, hbmFree, bytes}, tasks[id].sources);
     events.emplace(hbmFree, sequence++, id);
   }
 
@@ -267,16 +351,22 @@ private:
     // Resolve joins in operand order. A wait starts counting only when the
     // core reaches it, even if its DMA completed before the preceding MXU.
     while (t.next < Id(t.deps.size())) {
-      if (t.next == 1 && (t.unit == InputWait || t.unit == OutputWait)) t.start = now;
-      auto &dep = tickets[t.deps[t.next++]];
+      auto &dep = tickets[t.deps[t.next]];
       if (dep.ready < 0) {
         dep.waiters.push_back(id);
         return;
       }
+      if (!t.next && (t.unit == InputWait || t.unit == OutputWait)) t.start = now;
+      ++t.next;
+      if (tracing) t.sources.insert(t.sources.end(), dep.sources.begin(), dep.sources.end());
     }
     if (t.unit == Join || t.unit == InputWait || t.unit == OutputWait) {
-      if (t.unit != Join) stall(t.tag, t.core, t.unit, t.start, now);
-      signal(t.done);
+      if (tracing && t.unit == Join) {
+        std::sort(t.sources.begin(), t.sources.end());
+        t.sources.erase(std::unique(t.sources.begin(), t.sources.end()), t.sources.end());
+      }
+      if (t.unit != Join) stall(t.tag, t.core, t.unit, t.start, now, t.sources);
+      signal(t.done, t.sources);
       return;
     }
     // Advance through zero-time transitions until a resource or a dependency
@@ -293,9 +383,9 @@ private:
         break;
       case Admit:
         if (t.admitted) {
-          stall(t.tag, t.core, QueueWait, t.start, now);
+          stall(t.tag, t.core, QueueWait, t.start, now, t.sources);
           ++c.active;
-          signal(t.admitted);
+          signal(t.admitted, t.sources);
         }
         t.start = now;
         if (t.unit == Load || t.unit == Shared)
@@ -328,14 +418,13 @@ private:
         link.busy += cycles;
         busiestLink = std::max(busiestLink, link.busy);
         nocBytes += t.bytes;
-        if (observe)
-          observe({t.tag, LinkHop, t.core, now, start, link.free, link.free, t.bytes, 0, t.src, next});
+        emit({t.tag, LinkHop, t.core, now, start, link.free, link.free, t.bytes, 0, t.src, next}, t.sources);
         t.src = next;
         events.emplace(link.free, sequence++, id);
         return;
       }
       case Local: {
-        int64_t ready = reserve(c, t.tag, t.core, t.unit, now, t.cycles, t.start + t.latency, t.bytes, true);
+        int64_t ready = reserve(c, t.tag, t.core, t.unit, now, t.cycles, t.start + t.latency, t.bytes, true, t.sources, t.ports);
         t.phase = Done;
         if (t.unit == Store) {
           t.src = t.core;
@@ -352,11 +441,12 @@ private:
         if (t.admitted) {
           --c.active;
           if (c.blocked) {
+            if (tracing) tasks[*c.blocked].sources.push_back(t.sources.front());
             events.emplace(now, sequence++, *c.blocked);
             c.blocked.reset();
           }
         }
-        signal(t.done);
+        signal(t.done, t.sources);
         return;
       }
     }
@@ -367,8 +457,8 @@ public:
   int64_t hbmService = 0, hbmWait = 0, nocBytes = 0, linkWait = 0, busiestLink = 0;
 
   Timing(const FabricSpec &spec, int64_t routing, int64_t count, int64_t channels, int64_t depth,
-         int64_t startup)
-      : spec(spec), routing(routing), depth(depth), startup(startup), cores(count) {
+         int64_t startup, BankLayout layout = {}, int64_t bandwidth = 0)
+      : layout(layout), bandwidth(bandwidth), spec(spec), routing(routing), depth(depth), startup(startup), cores(count) {
     if (count < 1 || channels < 1 || channels > 256 || depth < 0)
       throw std::invalid_argument("Invalid number of cores, channels or queue entries");
     for (auto &c : cores)
@@ -381,9 +471,12 @@ public:
     barrier(ids, true);
     if (!spec.hbm) {
       auto start = std::max(cores[0].tail, after);
-      auto ready = reserve(cores[0], tag, 0, Shared, start, cycles, start + latency, bytes, false);
-      for (auto &c : cores)
+      auto ready = reserve(cores[0], tag, 0, Shared, start, cycles, start + latency, bytes, false,
+                           cores[0].sources, {});
+      for (auto &c : cores) {
         c.tail = c.done = ready;
+        c.sources = cores[0].sources;
+      }
       return;
     }
     auto &t = append(Shared, 0, cycles, bytes, bytes);

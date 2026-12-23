@@ -265,6 +265,7 @@ class NPUSimulator:
             vmem_capacity_bytes=config["vmem_size_bytes"],
             bank_write_stall_cycles=s.bank_write,
             dma_queue_stall_cycles=s.queue,
+            port_stall_cycles=s.port_stalls,
             resource_stats=resources,
             timeline=decode_events(s.events),
         )

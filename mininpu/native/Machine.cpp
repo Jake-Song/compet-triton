@@ -25,6 +25,7 @@ Machine::Machine(py::dict header, py::list instructions, py::dict cfg, py::dict 
   scratch.resize(spill / 4);
   for (auto i : instructions)
     code.emplace_back(i);
+  clock.tracing = clock.localHandles = trace;
   clock.observe = [this](const Timing::Event &e) { timeline.record(e); };
 }
 
@@ -55,6 +56,7 @@ void Machine::dispatch(Int limit) {
         throw Hazard("Missing bundle barrier at PC " + std::to_string(pc));
       c.bundleId = num(d, "bundle");
     }
+    if (hw.layout.contend) clock.ports = {};
     if (timeline.trace) {
       accesses = py::list();
       timeline.history.append(py::make_tuple(cid, pc, op, py::make_tuple(i.dst, i.a, i.b, i.c)));
@@ -190,6 +192,7 @@ py::dict Machine::counters(const MatrixMetrics &matrix) {
   return py::dict(
       "history"_a = timeline.history, "events"_a = timeline.events, "resources"_a = timeline.resources(),
       "core_cycles"_a = clock.clocks(), "counts"_a = counts, "queue"_a = clock.queueWait,
+      "port_stalls"_a = clock.portStalls,
       "wait"_a = clock.inputWait, "output_wait"_a = clock.outputWait, "hbm_wait"_a = clock.hbmWait,
       "link_wait"_a = clock.linkWait, "link_bytes"_a = clock.nocBytes, "read"_a = (s.read + matrix.hbmRead),
       "written"_a = s.written, "compute"_a = matrix.mxu, "bank"_a = (s.bank + matrix.bank),

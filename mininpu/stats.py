@@ -23,6 +23,7 @@ class NPUSimStats:
     dma_queue_stall_cycles: int = 0
     resource_stats: tuple[NPUResourceStats, ...] = ()
     timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
+    port_stall_cycles: int = 0
 
     @property
     def pipeline_speedup(self) -> float:
@@ -98,6 +99,7 @@ class NPUMatMulStats(_PEStats):
     prefetch_distance: int = 0
     resource_stats: tuple[NPUResourceStats, ...] = ()
     timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
+    port_stall_cycles: int = 0
 
     @property
     def useful_mac_ratio(self) -> float:
@@ -130,6 +132,7 @@ class TileProgramStats(_PEStats):
     bank_write_stall_cycles: int = 0
     resource_stats: tuple[NPUResourceStats, ...] = ()
     timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
+    port_stall_cycles: int = 0
     executed_macs: int = 0
     mxu_tiles: int = 0
 
@@ -151,6 +154,10 @@ class GraphStats:
         return sum(
             s.hbm_bytes_written if hasattr(s, "hbm_bytes_written") else s.dma_bytes_written for s in self.stages
         )
+
+    @property
+    def port_stall_cycles(self) -> int:
+        return sum(s.port_stall_cycles for s in self.stages)
 
     @property
     def dma_queue_stall_cycles(self) -> int:
@@ -191,18 +198,25 @@ class GraphStats:
 
     @property
     def timeline(self):
-        offset = 0
+        offset = event_offset = fence = 0
         events = []
         for s in self.stages:
             for e in s.timeline:
                 events.append(
                     replace(
                         e,
+                        event_id=e.event_id + event_offset,
+                        dependency_ids=tuple(i + event_offset for i in e.dependency_ids) or ((fence,) if fence else ()),
+                        dependency_cycles=tuple(t + offset for t in e.dependency_cycles) or ((offset,) if fence else ()),
                         issue_cycle=e.issue_cycle + offset,
                         start_cycle=e.start_cycle + offset,
                         end_cycle=e.end_cycle + offset,
                         ready_cycle=e.ready_cycle + offset,
                     )
                 )
+            if s.timeline:
+                last = max(s.timeline, key=lambda e: (e.ready_cycle, -e.event_id))
+                fence = event_offset + last.event_id
+                event_offset += len(s.timeline)
             offset += s.total_cycles if hasattr(s, "total_cycles") else s.vliw_cycles
         return tuple(events)

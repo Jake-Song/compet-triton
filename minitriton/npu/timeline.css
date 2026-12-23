@@ -174,3 +174,20 @@ footer{padding:15px 0}
   :root{--gutter:144px}.lane,.axis{padding:0 5px;gap:3px;font-size:11px}.lane span{width:20px}
   #info{padding:12px}#info button{margin:5px 0}#options label{font-size:12px}
 }
+summary{cursor:pointer;font-weight:600}
+#memorySettings,#mesh{border-top:1px solid var(--line);padding-top:12px}
+#memorySettings .fields,#memorySettings .check{margin-top:10px}
+#memorySettings small{display:block;margin-top:6px}
+.check{display:flex;align-items:center;gap:8px;cursor:pointer}
+#highlightPath[aria-pressed=true]{color:var(--accent);background:var(--tint);border-color:var(--accent)}
+#info .causes{align-items:center;gap:5px 8px;max-height:130px;overflow:auto}
+#info .causes button{margin:0;padding:0 7px;font:12px var(--mono)}
+#path{border-top:1px solid var(--line);padding:14px 20px}
+#pathTotal{color:var(--muted);font-size:12px;margin-left:8px;font-weight:400}
+#pathSummary{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+#pathSummary span{border-left:3px solid;padding-left:7px;font:12px var(--mono)}
+#pathList{max-height:260px;overflow:auto}
+#pathList button{display:grid;width:100%;min-width:560px;grid-template-columns:1fr 1.4fr 1fr 80px;
+  text-align:left;font:12px var(--mono);border:0;border-bottom:1px solid var(--line);border-radius:0}
+#pathList b{text-align:right}
+@media(max-width:960px){#memorySettings{grid-column:1/-1}}

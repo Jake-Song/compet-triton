@@ -65,12 +65,41 @@
     </fieldset>
     <div class="fields">
       <label>DMA 채널<select name="channels"><option>1</option><option selected>2</option><option>4</option></select></label>
-      <label>B / cycle<select name="bandwidth"><option>16</option><option>32</option><option selected>64</option><option>128</option><option>256</option></select></label>
+      <label>DMA B/cycle<select name="bandwidth"><option>16</option><option>32</option><option selected>64</option><option>128</option><option>256</option></select></label>
     </div>
     <fieldset id="options">
       <label><input type="checkbox" name="xor" checked>XOR 스위즐</label>
       <label><input type="checkbox" name="fabric">공유 HBM · XY 메시</label>
       <label><input type="checkbox" name="tune">입력 재사용 자동 튜닝</label>
+    </fieldset>
+    <details id="memorySettings">
+      <summary>메모리 · 전송 설정</summary>
+      <div class="fields">
+        <label>DMA 시작 (cy)<input type="number" name="startup" value="100" min="0" max="1024" required></label>
+        <label>큐 깊이<input type="number" name="queue" min="0" max="16" value="3" required></label>
+      </div>
+      <small>큐 깊이 0은 무제한입니다.</small>
+      <div class="fields">
+        <label>SRAM 뱅크<select name="banks"><option>8</option><option>16</option><option selected>32</option><option>64</option><option>128</option></select></label>
+        <label id="outputs">출력 슬롯<select name="outputs"><option>1</option><option>2</option><option>3</option></select></label>
+      </div>
+      <div class="fields">
+        <label>읽기 포트<select name="reads"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
+        <label>쓰기 포트<select name="writes"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
+      </div>
+      <label class="check"><input type="checkbox" name="contention">유닛 간 SRAM 포트 경합</label>
+      <small>각 유닛이 접근한 뱅크의 포트를 명령 구간 단위로 예약합니다.</small>
+    </details>
+    <fieldset id="mesh" hidden disabled>
+      <div class="fields">
+        <label>HBM B/cycle<select name="hbm"><option>16</option><option>32</option><option selected>64</option><option>128</option><option>256</option><option>512</option></select></label>
+        <label>링크 B/cycle<select name="link"><option>16</option><option>32</option><option>64</option><option selected>128</option><option>256</option><option>512</option></select></label>
+      </div>
+      <div class="fields">
+        <label>홉 (cy)<input type="number" name="hop" min="0" max="32" value="2" required></label>
+        <label>메시 열<select name="cols"><option>1</option><option selected>2</option><option>4</option><option>8</option></select></label>
+      </div>
+      <label>메모리 노드 (코어 번호)<input type="number" name="home" min="0" value="0" required></label>
     </fieldset>
     <button class="primary" type="submit" id="run" data-icon="play">시뮬레이션 실행</button>
   </form>
@@ -100,6 +129,7 @@
 <section class="panel" id="trace">
   <div class="tools">
     <h2>실행 타임라인</h2>
+    <button id="highlightPath" aria-pressed="false" hidden>임계 경로 강조</button>
     <select aria-label="코어 선택" id="core"></select>
     <select aria-label="타일 또는 블록 선택" id="work"></select>
     <div class="zoom">
@@ -110,6 +140,12 @@
   <div class="legend" id="legend"></div>
   <div id="scroll"><div id="chart"></div></div>
   <div id="info" aria-live="polite"></div>
+  <details id="path" hidden>
+    <summary>임계 경로 <span id="pathTotal"></span></summary>
+    <p>마지막 완료를 결정한 경로 한 개를 표시합니다. 겹치는 WAIT는 제외하며, 구간을 선택하면 해당 명령으로 이동합니다.</p>
+    <div id="pathSummary"></div>
+    <div id="pathList"></div>
+  </details>
 </section>
 <section class="panel" id="compare" hidden>
   <div class="tools"><h2>실행 비교</h2><select id="baseline" aria-label="비교 기준"></select></div>
@@ -159,7 +195,7 @@
     <div id="cores" class="wrap"></div>
   </div>
   <h2>자원별 점유와 대기</h2>
-  <p>모든 시간은 가상 사이클입니다. 대기열 시간은 시작 시각에서 발행 시각을 뺀 합계입니다. 뱅크 지연은 점유 시간에 포함됩니다.</p>
+  <p>모든 시간은 가상 사이클입니다. 대기열 시간은 시작 시각에서 발행 시각을 뺀 합계입니다. 유닛 간 포트 대기는 대기열 시간에, 명령 내부 뱅크 지연은 점유 시간에 포함됩니다.</p>
   <div id="resources" class="wrap"></div>
 </section>
 <section class="panel" id="tuning" hidden>

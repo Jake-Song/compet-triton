@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from mininpu.events import NPUEvent
+from mininpu.events import CriticalStep, NPUEvent, critical_path
 from mininpu.stats import GraphStats, NPUMatMulStats, NPUSimStats, TileProgramStats
 
 
@@ -22,6 +22,7 @@ class ResourceCounters:
     transferred_bytes: int
     queue_cycles: int
     bank_stall_cycles: int
+    port_stall_cycles: int = 0
 
     @property
     def utilization(self) -> float:
@@ -63,6 +64,8 @@ class NPUProfile:
     resources: tuple[ResourceCounters, ...]
     cores: tuple[CoreCounters, ...]
     pe: PECounters | None = None
+    port_stall_cycles: int = 0
+    critical_path: tuple[CriticalStep, ...] = ()
 
 
 def _core_counters(core: int, events: list[NPUEvent], total: int) -> CoreCounters:
@@ -110,11 +113,12 @@ def profile_npu(stats: Any) -> NPUProfile:
         read_stalls = stats.bank_read_stall_cycles
     else:
         raise TypeError("Expected matrix, vector, graph or tile NPU simulation statistics")
-    if not stats.timeline:
+    timeline = stats.timeline
+    if not timeline:
         raise ValueError("Run a nonempty kernel with trace=True before profiling")
     units = defaultdict(list)
     cores = defaultdict(list)
-    for event in stats.timeline:
+    for event in timeline:
         units[event.core, event.resource].append(event)
         if event.core is not None:
             cores[event.core].append(event)
@@ -124,7 +128,7 @@ def profile_npu(stats: Any) -> NPUProfile:
         resources.append(ResourceCounters(
             unit.core, unit.resource, len(events), unit.busy_cycles, cycles - unit.busy_cycles,
             sum(e.nbytes for e in events), sum(e.start_cycle - e.issue_cycle for e in events),
-            sum(e.bank_stall_cycles for e in events),
+            sum(e.bank_stall_cycles for e in events), sum(e.port_stall_cycles for e in events),
         ))
     stages = [s for s in getattr(stats, "stages", (stats,))
               if getattr(s, "pe_idle_slots", None) is not None and s.mxu_compute_cycles]
@@ -137,7 +141,8 @@ def profile_npu(stats: Any) -> NPUProfile:
         )
     return NPUProfile(cycles, reads, writes, stats.dma_queue_stall_cycles, read_stalls,
                       stats.bank_write_stall_cycles, tuple(resources),
-                      tuple(_core_counters(i, cores[i], cycles) for i in range(count)), pe)
+                      tuple(_core_counters(i, cores[i], cycles) for i in range(count)), pe,
+                      sum(r.port_stall_cycles for r in resources), critical_path(timeline))
 
 
 def timeline_data(source) -> dict:
@@ -162,7 +167,8 @@ def timeline_data(source) -> dict:
         data.update(flow=stats.pe_dataflow, dim=stats.mxu_dim)
     hw = getattr(kernel, "hw" if matrix else "target", None)
     if hw:
-        data.update(dmaChannels=hw.dma_channels, queueDepth=hw.dma_queue_depth,
+        data.update(dmaChannels=hw.dma_channels, dmaBandwidth=hw.dma_bytes_per_cycle,
+                    dmaStartup=hw.dma_startup_cycles, queueDepth=hw.dma_queue_depth,
                     sram=asdict(hw.sram) if hw.sram else None)
     if matrix:
         data.update(stages=stats.num_stages, outputs=stats.output_stages, split=stats.split_k,

@@ -88,6 +88,8 @@ class Timeline {
   using Key = std::pair<Int, string>;
   std::map<Key, std::pair<Int, Int>> usage;
   std::vector<py::dict> metadata;
+  std::map<Key, Int> previous;
+  std::vector<Int> ready{0};
 
 public:
   bool trace;
@@ -150,6 +152,7 @@ public:
       throw std::logic_error("Unexpected resource");
     }
     auto &entry = usage[{id, unit}];
+    auto released = entry.second;
     entry.first += e.end - e.start;
     entry.second = e.end;
     if (!trace) return;
@@ -162,6 +165,36 @@ public:
         meta.attr("pop")(field, py::none());
     }
     meta["nbytes"] = e.bytes;
+    // A dependency can unblock at resource release (end) or data readiness
+    // (ready). A WAIT observes its producer and does not add service time.
+    std::map<Int, Int> edges;
+    for (auto source : e.parents) edges[source] = ready.at(source);
+    auto &last = previous[{id, unit}];
+    if (last && released > e.issue) edges[last] = std::max(edges[last], released);
+    if (e.port.cycles) {
+      edges[e.port.blocker] = std::max(edges[e.port.blocker], e.start);
+      meta["port_stall_cycles"] = e.port.cycles;
+      meta["port_bank"] = e.port.bank;
+      meta["port_access"] = e.port.write ? "W" : "R";
+    }
+    last = e.id;
+    ready.push_back(e.ready);
+    py::tuple ids(edges.size()), times(edges.size());
+    size_t index = 0;
+    for (auto [parent, cycle] : edges) {
+      ids[index] = parent;
+      times[index++] = cycle;
+    }
+    meta["event_id"] = e.id;
+    meta["dependency_ids"] = ids;
+    meta["dependency_cycles"] = times;
+    if (e.port.cycles) meta["stall_reason"] = "sram_port";
+    else if (e.start > e.issue) meta["stall_reason"] = "resource_busy";
+    else if (e.unit == T::InputWait && e.end > e.start) meta["stall_reason"] = "dma_input";
+    else if (e.unit == T::OutputWait) meta["stall_reason"] = "output_slot";
+    else if (e.unit == T::QueueWait) meta["stall_reason"] = "dma_queue";
+    else if (num(meta, "bank_stall_cycles")) meta["stall_reason"] = "bank_conflict";
+    else if (e.ready > e.end) meta["stall_reason"] = "latency";
     events.append(
         py::make_tuple(id, unit, opcode.empty() ? name : opcode, e.issue, e.start, e.end, e.ready, meta));
   }
@@ -186,6 +219,7 @@ inline FabricSpec fabricSpec(const py::dict &cfg, Int count) {
 
 inline BankLayout bankLayout(const py::dict &d) {
   BankLayout layout{num(d, "banks"), num(d, "read_ports"), num(d, "write_ports"), num(d, "lanes")};
+  layout.contend = num(d, "port_contention");
   if (!layout.valid() || !layout.banks) throw std::invalid_argument("Invalid SRAM layout");
   return layout;
 }
@@ -260,6 +294,7 @@ class Machine {
     if (addr < 0 || addr % 4 || count < 1 || count > Int(c.vmem.size()) - addr / 4)
       throw Overflow("VMEM out of bounds at PC " + std::to_string(pc));
     Span range{addr, addr + count * 4};
+    if (owner == cid) clock.ports.add(hw.layout, write, addr / 4, count);
     if (timeline.trace) accesses.append(py::make_tuple(write ? "W" : "R", addr, range.hi));
     for (auto &[_, input] : c.inputs)
       for (auto span : input.spans)

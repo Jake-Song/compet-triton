@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import NamedTuple
+
+from .sram import NPUSRAMConfig
 
 # Same order as PEDataflow in native/PEArray.h.
 PE_DATAFLOWS = ("throughput", "output_stationary", "weight_stationary")
@@ -67,10 +69,54 @@ class NPUEvent:
     pe_dim: int | None = None
     pe_shape: tuple[int, int, int] | None = None
     pe_index: int | None = None
+    event_id: int = 0
+    dependency_ids: tuple[int, ...] = ()
+    dependency_cycles: tuple[int, ...] = ()
+    stall_reason: str | None = None
+    port_stall_cycles: int = 0
+    port_bank: int | None = None
+    port_access: str | None = None
 
     @property
     def duration(self) -> int:
         return self.end_cycle - self.start_cycle
+
+
+@dataclass(frozen=True, slots=True)
+class CriticalStep:
+    event_id: int
+    start_cycle: int
+    end_cycle: int
+    reason: str
+
+
+def critical_path(events: tuple[NPUEvent, ...], target_id: int | None = None) -> tuple[CriticalStep, ...]:
+    """Trace one latest-arriving dependency chain, breaking ties by emission ID.
+
+    The edge time selects port release or result readiness. CTRL intervals
+    overlap the producer they wait on and contribute no additional service.
+    """
+    if not events or not events[0].event_id:
+        return ()
+    index = {e.event_id: e for e in events}
+    event = index[target_id] if target_id is not None else max(events, key=lambda e: (e.ready_cycle, -e.event_id))
+    end = event.ready_cycle
+    steps = []
+    while True:
+        if event.resource != "CTRL":
+            if end > event.end_cycle:
+                steps.append(CriticalStep(event.event_id, event.end_cycle, end, "latency"))
+            stop = min(end, event.end_cycle)
+            if stop > event.start_cycle:
+                steps.append(CriticalStep(event.event_id, event.start_cycle, stop, "service"))
+        if not event.dependency_ids:
+            break
+        end, parent = max(zip(event.dependency_cycles, event.dependency_ids, strict=True),
+                          key=lambda pair: (pair[0], -pair[1]))
+        if parent >= event.event_id:
+            raise ValueError("Invalid event dependency order")
+        event = index[parent]
+    return tuple(reversed(steps))
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +152,7 @@ class EventEngine(ResourceTimeline):
     """Submit commands directly to the same clock used by compiled kernels."""
 
     def __init__(self, num_cores=1, *, trace=False, dma_channels=1, dma_queue_depth=0,
-                 fabric=None, routing="xy"):
+                 fabric=None, routing="xy", sram: NPUSRAMConfig | None = None):
         if type(num_cores) is not int or num_cores < 1:
             raise ValueError("num_cores must be a positive integer")
         if type(trace) is not bool:
@@ -117,8 +163,13 @@ class EventEngine(ResourceTimeline):
         self.pc, self.operands, self.instruction, self.accesses = None, (), None, []
         self._slots = [None] * num_cores
         self._trace = trace
-        self._clock = EventClock(num_cores, dma_channels, dma_queue_depth,
-                                 {"fabric": fabric} if fabric else {},
+        config = {"fabric": fabric} if fabric else {}
+        if sram is not None:
+            if not isinstance(sram, NPUSRAMConfig):
+                raise TypeError("Expected NPUSRAMConfig for sram")
+            config["sram"] = asdict(sram)
+        self._contention = bool(sram and sram.port_contention)
+        self._clock = EventClock(num_cores, dma_channels, dma_queue_depth, config,
                                  ("xy", "yx", "adaptive").index(routing), trace)
 
     def _check_core(self, core):
@@ -140,9 +191,10 @@ class EventEngine(ResourceTimeline):
         if peer is not None:
             self._check_core(peer)
             meta["peer"] = peer
+        if self._trace or self._contention:
+            meta.setdefault("accesses", tuple(self.accesses))
         if self._trace:
-            meta.update(opcode=opcode, pc=self.pc, operands=self.operands,
-                        instruction=self.instruction, accesses=tuple(self.accesses))
+            meta.update(opcode=opcode, pc=self.pc, operands=self.operands, instruction=self.instruction)
         return self._clock.issue(-1 if core is None else core, resource, cycles,
                                  asynchronous, min_latency, after, meta)
 
@@ -167,6 +219,10 @@ class EventEngine(ResourceTimeline):
     @property
     def core_cycles(self):
         return tuple(self._clock.core_cycles)
+
+    @property
+    def port_stalls(self):
+        return self._clock.port_stalls
 
     @property
     def queue_stalls(self):

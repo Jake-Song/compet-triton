@@ -38,7 +38,7 @@ class MatrixEngine : public Timing {
 public:
   MatrixEngine(Hardware hw, FabricSpec fabric, int64_t routing, int64_t cores, int64_t channels,
                int64_t depth)
-      : Timing(fabric, routing, cores, channels, depth, hw.startup), hw(hw) {}
+      : Timing(fabric, routing, cores, channels, depth, hw.startup, hw.layout, hw.bandwidth), hw(hw) {}
 
   void estimateDistances(FabricSpec spec) { placement = spec; }
 

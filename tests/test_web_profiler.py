@@ -76,3 +76,32 @@ def test_profiler_comparable_matrix_runs():
     assert tuned["trials"][0]["measured"] == tuned["profile"]["total_cycles"]
     assert tuned["flow"] == "weight_stationary"
     assert any(e["resource"] == "HBM" for e in tuned["events"])
+
+
+def test_mesh_bandwidth_controls_are_independent():
+    config = dict(MATRIX, cores=8, fabric=True, hbm=64, link=128, cols=2, home=0, hop=2)
+    slow = simulate(config)
+    fast = simulate(dict(config, hbm=128))
+    assert slow["dmaBandwidth"] == fast["dmaBandwidth"] == 64
+    assert slow["fabric"]["link_bytes_per_cycle"] == fast["fabric"]["link_bytes_per_cycle"] == 128
+    assert slow["profile"]["total_cycles"] == 2868
+    assert fast["profile"]["total_cycles"] == 1844
+    assert fast["hbmWait"] < slow["hbmWait"]
+    assert fast["linkWait"] > slow["linkWait"]
+    assert request("/api/run", dict(config, home=8))[0] == 400
+    assert request("/api/run", dict(config, hbm=0))[0] == 400
+
+
+@pytest.mark.parametrize("workload", [MATRIX, VECTOR])
+def test_port_pressure_in_web_reports(workload):
+    config = dict(workload, contention=True, banks=32, reads=1, writes=1, queue=3)
+    report = simulate(config)
+    wide = simulate(dict(config, writes=4, reads=4))
+    p = report["profile"]
+    assert p["port_stall_cycles"] > wide["profile"]["port_stall_cycles"] == 0
+    assert p["total_cycles"] > wide["profile"]["total_cycles"]
+    assert p["port_stall_cycles"] == sum(r["port_stall_cycles"] for r in p["resources"])
+    assert sum(s["end_cycle"] - s["start_cycle"] for s in p["critical_path"]) == p["total_cycles"]
+    assert any(e["stall_reason"] == "sram_port" for e in report["events"])
+    assert request("/api/run", dict(config, reads=0))[0] == 400
+    assert request("/api/run", dict(config, contention=1))[0] == 400

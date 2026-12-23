@@ -26,6 +26,10 @@ _MATRIX = dict(m=range(1, 257), n=range(1, 257), k=range(1, 257),
                cores=(1, 2, 4, 8), stages=(1, 2, 3), dim=(4, 8, 16),
                flow=("throughput", "output_stationary", "weight_stationary"),
                fabric=(False, True), xor=(False, True), tune=(False, True))
+_MEMORY = dict(queue=range(0, 17), startup=range(0, 1025), banks=(8, 16, 32, 64, 128),
+               reads=(1, 2, 4, 8), writes=(1, 2, 4, 8), contention=(False, True))
+_MESH = dict(hbm=(16, 32, 64, 128, 256, 512), link=(16, 32, 64, 128, 256, 512),
+             hop=range(0, 33), cols=(1, 2, 4, 8), home=range(8))
 _VECTOR = dict(size=range(1, 32769), chunk=(64, 128, 256, 512))
 
 
@@ -35,6 +39,10 @@ def simulate(config: dict) -> dict:
         raise ValueError("행렬곱 또는 벡터 연산을 선택하세요.")
     matrix = config["kind"] == "matrix"
     fields = _COMMON | (_MATRIX if matrix else _VECTOR)
+    optional = _MEMORY | (dict(outputs=(1, 2, 3)) if matrix else {})
+    if matrix and config.get("fabric"):
+        optional.update(_MESH)
+    fields.update({k: v for k, v in optional.items() if k in config})
     if config.keys() != fields.keys() | {"kind"}:
         raise ValueError("실행 설정 항목을 확인하세요.")
     for key, options in fields.items():
@@ -43,16 +51,26 @@ def simulate(config: dict) -> dict:
 
     rng = np.random.default_rng(37)
     dma = dict(dma_channels=config["channels"], dma_bytes_per_cycle=config["bandwidth"],
-               dma_queue_depth=3, sram=mt.NPUSRAMConfig())
+               dma_queue_depth=config.get("queue", 3), dma_startup_cycles=config.get("startup", 100 if matrix else 20),
+               sram=mt.NPUSRAMConfig(banks=config.get("banks", 32), read_ports=config.get("reads", 1),
+                                     write_ports=config.get("writes", 1), port_contention=config.get("contention", False)))
     if matrix:
         m, n, k = config["m"], config["n"], config["k"]
         bm, bn, bk = map(int, config["tile"].split("x"))
-        fabric = mt.NPUFabricConfig(hbm_bytes_per_cycle=config["bandwidth"]) if config["fabric"] else None
+        fabric = None
+        if config["fabric"]:
+            if config.get("home", 0) >= config["cores"]:
+                raise ValueError("메모리 노드 번호는 코어 수보다 작아야 합니다.")
+            fabric = mt.NPUFabricConfig(
+                hbm_bytes_per_cycle=config.get("hbm", 64), link_bytes_per_cycle=config.get("link", 128),
+                hop_cycles=config.get("hop", 2), mesh_cols=config.get("cols", 2), memory_node=config.get("home", 0),
+            )
         hw = mt.NPUMatMulHWConfig(**dma, num_cores=config["cores"], fabric=fabric,
                                   pe_dataflow=config["flow"], mxu_dim=config["dim"])
         kernel = mt.compile_npu_matmul(
             m, n, k, hw=hw, block_m=bm, block_n=bn, block_k=bk, split_k=1,
-            num_stages=config["stages"], swizzle=config["xor"], tail_policy="shrink",
+            num_stages=config["stages"], output_stages=config.get("outputs", 1),
+            swizzle=config["xor"], tail_policy="shrink",
             input_reuse="auto" if config["tune"] else "none",
             autotune_top_k=3 if config["tune"] else None,
             epilogue=mt.MatMulEpilogue(activation="relu"),

@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from . import NPUSimulator, assemble, disassemble
+from .events import critical_path
 
 
 def main():
@@ -41,7 +42,8 @@ def main():
             np.savez(f, **{str(key): sim.read_output(key) for key in sim.h["outputs"]})
         if opts.trace:
             opts.trace.write_text(
-                json.dumps(dict(issued=sim.history, events=[asdict(e) for e in stats.timeline]))
+                json.dumps(dict(issued=sim.history, events=[asdict(e) for e in stats.timeline],
+                                critical_path=[asdict(step) for step in critical_path(stats.timeline)]))
             )
         if opts.check_bits:
             print("Bit-exact verification passed")

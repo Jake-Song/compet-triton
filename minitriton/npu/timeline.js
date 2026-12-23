@@ -66,6 +66,15 @@ function error(message){
 }
 function workload(){
   const matrix=form.elements.kind.value==="matrix";
+  if(form.dataset.mode!==form.elements.kind.value){
+    form.dataset.mode=form.elements.kind.value;
+    form.elements.startup.value=matrix?100:20;
+  }
+  el("mesh").disabled=el("mesh").hidden=!matrix||!form.elements.fabric.checked;
+  form.elements.outputs.disabled=el("outputs").hidden=!matrix;
+  const home=form.elements.home;
+  home.max=Number(form.elements.cores.value)-1;
+  if(Number(home.value)>Number(home.max))home.value=0;
   for(const id of ["matrix","options","vector"]){
     el(id).hidden=el(id).disabled=id==="vector"?matrix:!matrix;
   }
@@ -98,6 +107,9 @@ function selectRun(run){
   el("current").value=run.id;
   el("current").onchange=()=>selectRun(runs.find(r=>r.id===Number(el("current").value)));
   if(live&&run.data.config){
+    form.reset();
+    form.dataset.mode=run.data.config.kind;
+    form.elements.startup.value=run.data.dmaStartup??(run.data.matrix?100:20);
     for(const input of form.elements){
       if(!input.name||!Object.hasOwn(run.data.config,input.name))continue;
       const value=run.data.config[input.name];
@@ -142,24 +154,25 @@ async function simulate(){
 
 // A CLI --trace file has no simulator counters. Only derive observable lane
 // statistics, keeping them separate from complete profile reports.
-function traceData(events){
+function traceData(events,critical_path){
   const units=new Map(), cores=new Set();
   let total=0;
   for(const e of events){
     if(e.core!=null)cores.add(e.core);
     total=Math.max(total,e.end_cycle,e.ready_cycle);
     if(!units.has(key(e)))units.set(key(e),{core:e.core,resource:e.resource,operations:0,
-      busy_cycles:0,queue_cycles:0,bank_stall_cycles:0,transferred_bytes:0});
+      busy_cycles:0,queue_cycles:0,bank_stall_cycles:0,port_stall_cycles:0,transferred_bytes:0});
     const r=units.get(key(e));
     r.operations++;
     r.busy_cycles+=e.end_cycle-e.start_cycle;
     r.queue_cycles+=e.start_cycle-e.issue_cycle;
     r.bank_stall_cycles+=e.bank_stall_cycles;
+    r.port_stall_cycles+=e.port_stall_cycles||0;
     r.transferred_bytes+=e.nbytes;
   }
   const resources=Array.from(units.values());
   for(const r of resources)r.idle_cycles=total-r.busy_cycles;
-  return {events,raw:true,profile:{total_cycles:total,resources,cores:Array.from(cores,core=>({core}))}};
+  return {events,raw:true,profile:{total_cycles:total,resources,critical_path,cores:Array.from(cores,core=>({core}))}};
 }
 el("open").onclick=()=>el("file").click();
 el("file").onchange=async event=>{
@@ -175,7 +188,7 @@ el("file").onchange=async event=>{
       typeof e.resource==="string"&&typeof e.opcode==="string"&&
       [e.start_cycle,e.end_cycle,e.issue_cycle,e.ready_cycle,e.nbytes,e.bank_stall_cycles].every(Number.isSafeInteger)&&
       e.start_cycle>=0&&e.start_cycle<=e.end_cycle))throw Error();
-    const report=data.profile&&!data.raw?data:traceData(data.events);
+    const report=data.profile&&!data.raw?data:traceData(data.events,data.critical_path||data.profile?.critical_path);
     if(!Number.isSafeInteger(report.profile.total_cycles)||report.profile.total_cycles<=0)throw Error();
     record(report,file.name);
   }catch{error("파일을 열 수 없습니다. MiniTriton 보고서 또는 MiniNPU 이벤트 JSON을 선택하세요.")}
@@ -260,16 +273,18 @@ function renderSummary(d,lanes){
 function renderCounters(d,lanes){
   const p=d.profile, total=p.total_cycles;
   const hw=[];
-  if(d.config)hw.push("DMA "+d.config.bandwidth+" B/사이클");
+  if(d.dmaBandwidth)hw.push("DMA "+d.dmaBandwidth+" B/사이클","시작 "+d.dmaStartup+" cy");
+  else if(d.config)hw.push("DMA "+d.config.bandwidth+" B/사이클");
   if(d.raw){
     hw.push("이벤트 파일에는 코어별 실행 통계와 메모리 용량이 없습니다.");
     el("coreCounters").hidden=true;
   }
   if(d.dmaChannels)hw.push("입력 DMA "+d.dmaChannels+"채널","큐 깊이 "+(d.queueDepth||"무제한"));
-  if(d.sram)hw.push("SRAM "+d.sram.banks+"뱅크","뱅크당 읽기 "+d.sram.read_ports+" / 쓰기 "+d.sram.write_ports+"포트");
+  if(d.sram)hw.push("SRAM "+d.sram.banks+"뱅크","뱅크당 읽기 "+d.sram.read_ports+" / 쓰기 "+d.sram.write_ports+"포트",
+    "유닛 간 포트 경합 "+(d.sram.port_contention?"켜짐":"꺼짐"));
   if(d.fabric)hw.push("메시 "+d.fabric.mesh_cols+"열","메모리 노드 C"+d.fabric.memory_node,
     "HBM "+fmt(d.fabric.hbm_bytes_per_cycle)+" B/사이클","링크 "+fmt(d.fabric.link_bytes_per_cycle)+" B/사이클",
-    "물리 코어 순서 "+d.order.join(" → "));
+    "홉 "+d.fabric.hop_cycles+" cy","물리 코어 순서 "+d.order.join(" → "));
   el("hardware").textContent=hw.join(" · ");
   function metrics(title,rows){
     const panel=add(el("metrics"),"div");
@@ -282,7 +297,7 @@ function renderCounters(d,lanes){
   if(!d.raw){
     metrics("VMEM과 입력 큐 (사이클)",[
       ["뱅크 읽기 지연",p.bank_read_stall_cycles],["뱅크 쓰기 지연",p.bank_write_stall_cycles],
-      ["DMA 큐 포화",p.dma_queue_stall_cycles]]);
+      ["유닛 간 포트 대기",p.port_stall_cycles??"—"],["DMA 큐 포화",p.dma_queue_stall_cycles]]);
     if(d.matrix){
       metrics("행렬곱 스케줄",[["Split-K",d.split],["입력 / 출력 슬롯",d.stages+" / "+d.outputs],
         ["배치 / 스위즐",d.mapping+" / "+(d.xor?"XOR":"선형")],["상주 / 입력 경로",d.reuse+" / "+d.policy]]);
@@ -303,8 +318,8 @@ function renderCounters(d,lanes){
   }
   if(!d.raw)table("cores",["코어","활성","유휴","DMA ∩ 연산","MXU ∩ VPU","MXU ∩ VPU ∩ 저장"],
     p.cores.map(c=>[label(c.core),c.active_cycles,c.idle_cycles,c.dma_compute_overlap_cycles,c.mxu_vpu_overlap_cycles,c.mxu_vpu_store_overlap_cycles]));
-  table("resources",["자원","이벤트","점유율","점유","유휴","대기열","뱅크 지연","전송량 (B)"],
-    lanes.map(r=>[key(r),r.operations,pct(r.busy_cycles/total),r.busy_cycles,r.idle_cycles,r.queue_cycles,r.bank_stall_cycles,r.transferred_bytes]));
+  table("resources",["자원","이벤트","점유율","점유","유휴","대기열","포트 대기","뱅크 지연","전송량 (B)"],
+    lanes.map(r=>[key(r),r.operations,pct(r.busy_cycles/total),r.busy_cycles,r.idle_cycles,r.queue_cycles,r.port_stall_cycles??"—",r.bank_stall_cycles,r.transferred_bytes]));
   if(d.tuning){
     const a=d.tuning;
     el("summary").textContent="전체 "+fmt(a.candidate_count)+"개 중 "+fmt(a.evaluated_count)+"개 실행 · 정적 1위 대비 "+
@@ -346,6 +361,9 @@ function renderComparison(run){
     diff("DMA 큐 포화",b.dma_queue_stall_cycles,p.dma_queue_stall_cycles);
     diff("뱅크 읽기 지연",b.bank_read_stall_cycles,p.bank_read_stall_cycles);
     diff("뱅크 쓰기 지연",b.bank_write_stall_cycles,p.bank_write_stall_cycles);
+    diff("유닛 간 SRAM 포트 대기",b.port_stall_cycles,p.port_stall_cycles);
+    diff("HBM 포트 대기",a.hbmWait,d.hbmWait);
+    diff("NoC 링크 대기",a.linkWait,d.linkWait);
     diff("입력 DMA 대기",a.dmaWait,d.dmaWait);
     if(a.config&&d.config){
       for(const k of new Set([...Object.keys(a.config),...Object.keys(d.config)])){
@@ -434,6 +452,94 @@ function renderArray(issues,pe){
   issue.onchange();
 }
 
+// Follow the same latest-arrival rule as mininpu.events. A release edge can
+// precede the producer's ready time (pipelined DMA and SRAM data beats).
+function waitSegments(event,index){
+  const steps=[];
+  const start=event.issue_cycle;
+  let end=event.resource==="CTRL"?event.end_cycle:event.start_cycle;
+  let next=event;
+  while(next&&end>start){
+    const ids=next.dependency_ids||[], cycles=next.dependency_cycles||[];
+    let best=-1;
+    for(let i=0;i<ids.length;i++){
+      if(best<0||cycles[i]>cycles[best]||(cycles[i]===cycles[best]&&ids[i]<ids[best]))best=i;
+    }
+    if(best<0||!(ids[best]<next.event_id))break;
+    end=Math.min(end,cycles[best]);
+    next=index.get(ids[best]);
+    if(!next||next.resource==="CTRL")continue;
+    const lo=Math.max(start,next.start_cycle);
+    if(end>next.end_cycle)steps.push([next,Math.max(start,next.end_cycle),end,"준비 지연"]);
+    const hi=Math.min(end,next.end_cycle);
+    if(hi>lo)steps.push([next,lo,hi,""]);
+    end=lo;
+  }
+  return steps.reverse();
+}
+
+function renderPath(profile,index,jump){
+  const steps=profile.critical_path||[];
+  const path=el("path"), toggle=el("highlightPath");
+  const ids=new Set();
+  if(!steps.length)return ids;
+  path.hidden=toggle.hidden=false;
+  const totals=new Map();
+  let sum=0;
+  for(const step of steps){
+    const e=index.get(step.event_id);
+    if(!e)throw Error("임계 경로에 없는 이벤트가 있습니다.");
+    ids.add(e.event_id);
+    const unit=step.reason==="latency"?"준비 지연":kind(e.resource);
+    const cycles=step.end_cycle-step.start_cycle;
+    totals.set(unit,(totals.get(unit)||0)+cycles);
+    sum+=cycles;
+  }
+  el("pathTotal").textContent=fmt(sum)+" cycles · "+fmt(steps.length)+"개 구간";
+  for(const [unit,value] of totals){
+    const item=add(el("pathSummary"),"span",unit+" "+fmt(value)+" cy");
+    item.style.borderColor=color(unit);
+  }
+  path.ontoggle=()=>{
+    if(!path.open||el("pathList").childElementCount)return;
+    for(const step of steps){
+      const e=index.get(step.event_id);
+      const row=add(el("pathList"),"button");
+      add(row,"span","#"+e.event_id+" "+key(e));
+      add(row,"span",step.reason==="latency"?"준비 지연":e.opcode);
+      add(row,"span",fmt(step.start_cycle)+" → "+fmt(step.end_cycle));
+      add(row,"b",fmt(step.end_cycle-step.start_cycle)+" cy");
+      row.onclick=()=>jump(e);
+    }
+  };
+  return ids;
+}
+
+const reasons={dma_input:"입력 DMA 완료",output_slot:"출력 슬롯 반환",dma_queue:"DMA 큐 포화",
+  resource_busy:"자원 사용 중",bank_conflict:"명령 내부 뱅크 충돌",sram_port:"SRAM 포트 경합",latency:"결과 준비 지연"};
+
+function explain(info,e,index,jump){
+  if(!e.event_id)return;
+  const row=add(info,"div",undefined,"causes");
+  if(e.stall_reason)add(row,"b",reasons[e.stall_reason]||e.stall_reason);
+  if(e.port_stall_cycles)add(row,"span","뱅크 "+e.port_bank+" · "+(e.port_access==="W"?"쓰기":"읽기")+" 포트 대기 "+fmt(e.port_stall_cycles)+" cy");
+  if(e.dependency_ids?.length)add(row,"span","선행 이벤트");
+  for(const id of e.dependency_ids||[]){
+    const prior=index.get(id);
+    if(prior)add(row,"button","#"+id+" "+key(prior)).onclick=()=>jump(prior);
+  }
+  const steps=waitSegments(e,index);
+  if(!steps.length)return;
+  const chain=add(info,"div",undefined,"causes");
+  add(chain,"b","대기 구간 분석");
+  for(const [prior,lo,hi,reason] of steps){
+    const owner=prior.core==null&&prior.peer!=null?" C"+prior.peer:"";
+    const button=add(chain,"button","#"+prior.event_id+" "+(reason||key(prior)+owner)+" · "+fmt(hi-lo)+" cy");
+    button.title=fmt(lo)+" → "+fmt(hi)+"  "+prior.opcode;
+    button.onclick=()=>jump(prior);
+  }
+}
+
 function renderTimeline(d,lanes,peIssues){
   const p=d.profile, total=p.total_cycles;
   const core=el("core"), work=el("work"), chart=el("chart"), info=el("info"), scroll=el("scroll");
@@ -460,7 +566,23 @@ function renderTimeline(d,lanes,peIssues){
     add(item,"i",undefined,"dot").style.background=color(name);
     add(item,"span",name==="CTRL"?"대기":name);
   }
-  let zoom=1,selected=null;
+  let zoom=1,selected=null,onlyPath=false;
+  const index=new Map(d.events.map(e=>[e.event_id,e]));
+  function jump(e){
+    selected=e;
+    core.value=work.value="all";
+    render();
+    const bar=chart.querySelector(".selected");
+    (bar||info).scrollIntoView({block:"center",inline:"center"});
+  }
+  const pathIds=renderPath(p,index,jump);
+  const pathButton=el("highlightPath");
+  pathButton.onclick=()=>{
+    onlyPath=!onlyPath;
+    pathButton.setAttribute("aria-pressed",String(onlyPath));
+    selected=null;
+    render();
+  };
   const search=el("search");
   const opName=e=>e.instruction||e.opcode;
   const operations=new Map();
@@ -509,6 +631,8 @@ function renderTimeline(d,lanes,peIssues){
       return;
     }
     const context=[key(e),e.opcode];
+    if(e.event_id)context.unshift("#"+e.event_id);
+    if(pathIds.has(e.event_id))context.push("임계 경로");
     if(e.tile)context.push("타일 ("+tag(e)+")");
     if(e.block!=null)context.push("블록 "+e.block);
     if(e.bundle!=null)context.push("번들 "+e.bundle);
@@ -529,6 +653,7 @@ function renderTimeline(d,lanes,peIssues){
       if(v==null)continue;
       const part=add(values,"span",k+" ");add(part,"b",fmt(v));
     }
+    explain(info,e,index,jump);
   }
   function render(){
     chart.replaceChildren();chart.style.width=zoom*100+"%";
@@ -558,7 +683,7 @@ function renderTimeline(d,lanes,peIssues){
       for(const e of events.get(key(lane))||[]){
         const length=e.end_cycle-e.start_cycle;
         if(!length)continue;
-        const dim=(highlighted&&opName(e)!==highlighted)||(work.value!=="all"&&tag(e)!==work.value)||
+        const dim=(onlyPath&&!pathIds.has(e.event_id))||(highlighted&&opName(e)!==highlighted)||(work.value!=="all"&&tag(e)!==work.value)||
           (lane.core===null&&core.value!=="all"&&core.value!=="shared"&&e.peer!==null&&String(e.peer)!==core.value);
         const text=tag(e)?.replace(" ","")||"";
         const bar=add(track,"button",length/total*width>text.length*7+9?text:"",dim?"bar dim":"bar");
@@ -599,7 +724,11 @@ function renderTimeline(d,lanes,peIssues){
   el("more").onclick=()=>resize(2);
   el("less").onclick=()=>resize(.5);
   core.onchange=work.onchange=()=>{selected=null;render()};
-  el("reset").onclick=()=>{zoom=1;selected=highlighted=null;search.value="";showOps();work.value=core.value="all";render();scroll.scrollTo(0,0)};
+  el("reset").onclick=()=>{
+    zoom=1;selected=highlighted=null;search.value="";showOps();
+    onlyPath=false;pathButton.setAttribute("aria-pressed","false");
+    work.value=core.value="all";render();scroll.scrollTo(0,0);
+  };
   render();
 }
 
@@ -608,6 +737,7 @@ if(live){
   document.querySelector("aside").hidden=false;
   form.onchange=workload;
   form.onreset=()=>queueMicrotask(workload);
+  workload();
   form.onsubmit=event=>{event.preventDefault();simulate()};
   simulate();
 }else{

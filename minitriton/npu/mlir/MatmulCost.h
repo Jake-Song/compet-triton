@@ -165,16 +165,45 @@ inline void pipelineK(int64_t begin, int64_t end, int64_t prefetch, Issue issue,
 
 // Instruction sequences are cached by active shape and panel residency.
 // The simulator owns the clocks, completion tickets and unit service times.
+// Mirror the VMEM ranges of ISA view() in the data-free scheduler.
+struct OutputPorts {
+  PortUse acc, epilogue, store, biasLoad, biasAdd;
+};
+
+inline OutputPorts outputPorts(const MatrixProblem &p, const MatrixCost &c, int64_t m, int64_t n,
+                               int64_t slot) {
+  OutputPorts out;
+  if (!p.layout.contend) return out;
+  auto stride = c.bm * c.bn;
+  auto base = c.bytes / 4 - (c.outputs - slot) * stride;
+  out.acc.add(p.layout, true, base, m * c.bn);
+  out.store.add(p.layout, false, base, m * c.bn);
+  out.epilogue = {out.store.read, out.acc.write};
+  out.biasAdd = out.epilogue;
+  if (p.biasRank) {
+    auto bias = c.retain || c.outputs > 1 ? inputWords(p, c) + c.padding / 4 : 0;
+    bias += slot * (p.biasRank == 1 ? c.bn : stride);
+    out.biasLoad.add(p.layout, true, bias, p.biasRank == 1 ? n : m * n);
+    out.biasAdd.read |= out.biasLoad.write;
+  }
+  return out;
+}
+
 struct PartitionWork {
   std::vector<MatrixStep> steps;
+  std::vector<PortUse> inputs;
 
-  void submit(MatrixEngine &engine, int64_t core, int64_t prefetch) const {
+  void submit(MatrixEngine &engine, int64_t core, int64_t prefetch, const OutputPorts &out) const {
     engine.beginPartition(core, steps.front());
     std::vector<Timing::Id> loads;
     loads.reserve(steps.size());
-    auto issue = [&](int64_t i) { loads.push_back(engine.loadPair(core, steps[i])); };
+    auto issue = [&](int64_t i) {
+      if (!inputs.empty()) engine.ports = {{}, inputs[i].write};
+      loads.push_back(engine.loadPair(core, steps[i]));
+    };
     pipelineK(0, steps.size(), prefetch, issue, [&](int64_t i) {
       engine.issue(core, Timing::InputWait, 0, 0, 0, false, loads[i]);
+      if (!inputs.empty()) engine.ports = {inputs[i].read, out.acc.write};
       engine.compute(core, steps[i]);
     });
   }
@@ -187,6 +216,16 @@ inline PartitionWork partitionWork(const MatrixProblem &p, const MatrixCost &c, 
   w.steps.reserve(end - begin);
   for (int64_t t = begin; t < end; ++t) {
     int64_t k = p.shrink ? std::min(c.bk, p.k - t * c.bk) : c.bk;
+    if (p.layout.contend) {
+      auto a = (t % ringSlots(p, c, 1)) * c.bm * c.bk;
+      auto b = ringSlots(p, c, 1) * c.bm * c.bk + c.padding / 4 + (t % ringSlots(p, c, 2)) * c.bk * c.bn;
+      PortUse use;
+      use.add(p.layout, false, a, m * c.bk);
+      use.add(p.layout, false, b, k * c.bn);
+      if (hit != 1) use.add(p.layout, true, a, m * c.bk);
+      if (hit != 2) use.add(p.layout, true, b, k * c.bn);
+      w.inputs.push_back(use);
+    }
     w.steps.push_back(p.hardware().step(m, n, k, accessCost(p, c, t, m, n, k, hit),
                                         c.promotion, hit, mcastMask));
   }
@@ -197,9 +236,12 @@ struct TileWork {
   std::vector<PartitionWork> cold, warm;
   int64_t count, biasBytes;
   bool activation;
+  std::vector<OutputPorts> ports;
   MatrixMetrics isolated;
 
-  Timing::Id output(MatrixEngine &engine, const std::vector<int64_t> &ids, bool overlap) const {
+  Timing::Id output(MatrixEngine &engine, const std::vector<int64_t> &ids, bool overlap, int64_t slot) const {
+    const auto &out = ports[slot];
+    engine.ports = out.acc;
     auto owner = ids.front();
     if (ids.size() > 1) {
       engine.barrier(ids, false);
@@ -209,11 +251,16 @@ struct TileWork {
     }
     Timing::Id chain = 0;
     if (biasBytes) {
+      engine.ports = out.biasLoad;
       engine.bias(owner, biasBytes);
+      engine.ports = out.biasAdd;
       chain = engine.epilogue(owner, count, overlap);
     }
-    if (activation)
+    if (activation) {
+      engine.ports = out.epilogue;
       chain = engine.epilogue(owner, count, overlap, chain);
+    }
+    engine.ports = out.store;
     return engine.store(owner, 4 * count, overlap, chain);
   }
 };
@@ -224,6 +271,8 @@ inline TileWork tileWork(const MatrixProblem &p, const MatrixCost &c, int64_t m,
   w.count = acc;
   w.biasBytes = 4 * (p.biasRank == 2 ? acc : (p.biasRank == 1 ? n : 0));
   w.activation = p.activation;
+  for (int64_t slot = 0; slot < c.outputs; ++slot)
+    w.ports.push_back(outputPorts(p, c, m, n, slot));
   for (int64_t part = 0; part < c.split; ++part) {
     int64_t begin = splitStart(count, c.split, part), end = splitStart(count, c.split, part + 1);
     w.cold.push_back(partitionWork(p, c, m, n, begin, end, 0));
@@ -235,9 +284,9 @@ inline TileWork tileWork(const MatrixProblem &p, const MatrixCost &c, int64_t m,
     std::vector<int64_t> group;
     for (int64_t i = 0; i < c.split; ++i) {
       group.push_back(i);
-      w.cold[i].submit(local, i, c.prefetch);
+      w.cold[i].submit(local, i, c.prefetch, w.ports.front());
     }
-    w.output(local, group, false);
+    w.output(local, group, false, 0);
     w.isolated = local.complete();
   }
   return w;
@@ -369,7 +418,7 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
               clock.issue(group[i], Timing::OutputWait, 0, 0, 0, false, release);
               release = 0;
             }
-            part.submit(clock, group[i], c.prefetch);
+            part.submit(clock, group[i], c.prefetch, w.ports[slot]);
           };
           submit(engine, released);
           if (local)
@@ -377,7 +426,7 @@ inline void scheduleGrid(const MatrixProblem &p, MatrixCost &c, bool balance,
         }
         auto owner = ids.front();
         auto output = [&](MatrixEngine &clock, auto &slots) {
-          auto done = w.output(clock, group, c.outputs > 1);
+          auto done = w.output(clock, group, c.outputs > 1, (visits[owner] - 1) % c.outputs);
           if (c.outputs > 1)
             slots[owner * c.outputs + (visits[owner] - 1) % c.outputs] = done;
         };

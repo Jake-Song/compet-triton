@@ -36,7 +36,8 @@ class FabricEngine(EventEngine):
     def __init__(self, hw, *, trace=False, routing="xy"):
         self.config = hw.fabric
         super().__init__(hw.num_cores, trace=trace, dma_channels=hw.dma_channels,
-                         dma_queue_depth=hw.dma_queue_depth, fabric=asdict(hw.fabric), routing=routing)
+                         dma_queue_depth=hw.dma_queue_depth, fabric=asdict(hw.fabric), routing=routing,
+                         sram=getattr(hw, "sram", None))
 
     def finish(self):
         self._clock.finish()

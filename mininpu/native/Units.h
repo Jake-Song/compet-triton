@@ -37,6 +37,7 @@ void Machine::mxu(const Instruction &i) {
       part.a = i.a + 4 * ab * batchIndex(j, batch, left);
       part.b = i.b + 4 * bb * batchIndex(j, batch, right);
       part.dst = i.dst + 4 * cb * j;
+      if (hw.layout.contend) clock.ports = {};
       mxu(part);
     }
     return;

@@ -178,6 +178,29 @@ HBM 포트와 링크 경합을 포함한 결과를 비교할 수 있습니다.
 - 파일은 브라우저에서 읽습니다. 최근 8개 실행 기록은 새로고침하면 사라집니다. 보관하려면 **JSON 저장**을 누르세요.
   내보낸 JSON과 오프라인 HTML은 서버 없이도 HTML의 **열기**로 비교할 수 있습니다.
 
+#### 임계 경로와 메모리 병목 확인
+
+1. **임계 경로 강조**를 누르면 마지막 완료 시각을 결정한 경로 하나가 강조됩니다. 타임라인 아래 **임계 경로**에서 자원별 기여 시간과 순서를 보고 구간을 선택해 해당 명령으로 이동하세요.
+2. **공유 HBM · XY 메시**를 켜고 4코어로 실행하세요. 기본 행렬곱에서 C1의 첫 CTRL 대기 막대를 누르면 앞선 HBM 읽기 두 건(각 64사이클), 자신의 HBM 읽기(64), 링크(34), DMA(64)가 290사이클의 대기를 어떻게 구성했는지 볼 수 있습니다. 선행 이벤트 버튼으로 원인을 따라갈 수 있습니다.
+3. **DMA B/cycle**은 64로 두고 **HBM B/cycle**만 바꿔 비교하세요. 링크 대역폭, 홉 지연, 메시 열 수, 메모리 노드도 독립적으로 설정할 수 있습니다.
+4. **메모리 · 전송 설정**에서 DMA 시작 지연과 큐 깊이, 출력 슬롯, SRAM 뱅크와 포트 수를 조절합니다. **유닛 간 SRAM 포트 경합**은 기본적으로 꺼져 있습니다. 켜면 코어별로 같은 뱅크의 같은 방향 포트를 동시에 요구한 명령이 남은 포트를 기다립니다.
+
+Python에서는 `hw`의 `sram=mt.NPUSRAMConfig(port_contention=True)`로 포트 경합을 켭니다.
+실행 시간에는 `trace=False`일 때도 반영됩니다. 다음 예제는 추적한 행렬곱에서 전체 경로와 특정 대기의 원인을 확인합니다.
+
+```python
+from mininpu.events import critical_path
+
+stats = kernel.run(a, b, out, trace=True)
+profile = mt.profile_npu(stats)
+print(profile.port_stall_cycles, profile.critical_path)
+wait = next(e for e in stats.timeline if e.stall_reason == "dma_input")
+print(critical_path(stats.timeline, wait.event_id))  # 실행 시작부터 해당 대기가 끝날 때까지
+```
+
+이전 버전의 파일도 열 수 있습니다. 임계 경로와 선행 이벤트를 보려면 새 버전에서 다시 추적하세요.
+[포트 모델의 범위와 검증 결과](docs/NPU_IMPLEMENTATION_STATUS.md#port-timing)를 참고하세요.
+
 ### L5~L8 레이아웃, 데이터 이동, 스케줄과 코어 배치
 
 [프로파일링 예제](examples/npu_profile.py)는 SRAM 뱅크와 포트, 입력 DMA 채널과 큐, VMEM 입력 재사용,
