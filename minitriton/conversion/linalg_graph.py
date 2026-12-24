@@ -78,9 +78,11 @@ class Stage:
     blocks: int = 1
 
 
-def _link(stages, inputs, outputs):
+def _link(stages, inputs, outputs, views=()):
     entries = []
     header = dict(name="main", args=list(range(len(inputs))), shapes=inputs, entries=entries, outputs=outputs)
+    if views:
+        header["views"] = views
     image = Program(header)
     for stage in stages:
         part = Program.decode(stage.kernel.binary)
@@ -143,7 +145,7 @@ def _vector_kernel(node, target, name):
             raise ValueError(f"Unsupported Linalg scalar operation {op['op']}")
     result = values[node["yield"]]
     if node["reduce"]:
-        result = builder.compute("npu.vpu_reduce_sum", [result])
+        result = builder.compute("npu.vpu_reduce_" + node["reduction"], [result])
     body = builder.finish("out", result, scalar=node["reduce"])
     tile = min(width, target.policy.tile_elems)
     while tile > 1 and width % tile:
@@ -160,7 +162,8 @@ def lower_graph(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy)
     plan = lower_model(module)
     trace.append(PassSnapshot("linalg.lower_graph", plan["ir"]))
     stages = []
-    sizes = list(shapes)
+    sizes = dict(enumerate(shapes))
+    sizes.update({-i: tuple(view["shape"]) for i, view in enumerate(plan["views"], 1)})
     for i, node in enumerate(plan["stages"]):
         name = f"main_{i}"
         shape = tuple(node["shape"])
@@ -180,7 +183,7 @@ def lower_graph(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy)
         else:
             raise ValueError(f"Unsupported MLIR stage {node['op']}")
         stages.append(Stage(kernel, inputs, shape, node.get("rows", 1)))
-        sizes.append(shape)
+        sizes[len(shapes) + i] = shape
     return CompiledGraph(
-        plan["ir"], tuple(stages), tuple(plan["outputs"]), _link(stages, shapes, plan["outputs"])
+        plan["ir"], tuple(stages), tuple(plan["outputs"]), _link(stages, shapes, plan["outputs"], plan["views"])
     )

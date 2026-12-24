@@ -116,30 +116,53 @@ static bool directMap(AffineMap map, ArrayRef<int64_t> dims) {
   return true;
 }
 
+// A keepdim max may use an input-free generic for the -inf initializer.
+static Value fillValue(Value v) {
+  if (auto fill = v.getDefiningOp<linalg::FillOp>())
+    return fill.getInputs().front();
+  auto gen = v.getDefiningOp<linalg::GenericOp>();
+  if (gen && !gen.getNumDpsInputs() && gen.getNumDpsInits() == 1 &&
+      gen.getIndexingMapsArray().back().isIdentity() &&
+      gen.getRegion().front().without_terminator().empty()) {
+    Value init = gen.getRegion().front().getTerminator()->getOperand(0);
+    if (init.getDefiningOp<arith::ConstantFloatOp>())
+      return init;
+  }
+  return {};
+}
+
+static bool reductionOutput(AffineMap map, ArrayRef<int64_t> dims) {
+  unsigned rank = dims.size();
+  if (map.getNumResults() != rank - 1 &&
+      !(map.getNumResults() == rank && map.getResult(rank - 1) ==
+                                          getAffineConstantExpr(0, map.getContext())))
+    return false;
+  for (unsigned i = 0; i + 1 < rank; ++i)
+    if (!matchesIndex(map.getResult(i), i, dims[i]))
+      return false;
+  return true;
+}
+
 // Decode the scalar block of a row-parallel map. IDs start with the input
 // block arguments. The destination is deliberately unbound for pointwise ops.
 static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
   unsigned rank = op.getNumLoops(), count = op.getNumDpsInputs();
-  if ((rank != 1 && rank != 2) || op.getNumDpsInits() != 1 || count == 0)
+  bool reduce = op.getNumReductionLoops() != 0;
+  if (!rank || rank > (reduce ? 3u : 2u) || op.getNumDpsInits() != 1 || !count)
     return op.emitError("Unsupported Linalg map rank or arity");
   auto maps = op.getIndexingMapsArray();
   auto *ctx = op.getContext();
-  auto row = getAffineDimExpr(0, ctx);
-  auto singleton = AffineMap::get(2, 0, {row, getAffineConstantExpr(0, ctx)}, ctx);
-  bool reduce = op.getNumReductionLoops() != 0;
+  auto dims = shape(reduce ? op.getInputs().front() : op->getResult(0));
   if (reduce) {
-    auto init = op.getOutputs().front().getDefiningOp<linalg::FillOp>();
-    if (rank != 2 || op.getNumReductionLoops() != 1 ||
-        op.getIteratorTypesArray()[1] != utils::IteratorType::reduction ||
-        !init || !zero(init.getInputs().front()) || !directMap(maps.front(), shape(op.getInputs().front())) ||
-        (maps.back() != singleton && maps.back() != AffineMap::get(2, 0, row)))
-      return op.emitError("Unsupported Linalg reduction, expected last-axis sum");
+    if (op.getNumReductionLoops() != 1 ||
+        op.getIteratorTypesArray().back() != utils::IteratorType::reduction ||
+        !directMap(maps.front(), dims) || !reductionOutput(maps.back(), dims))
+      return op.emitError("Unsupported Linalg reduction, expected last axis");
   } else if (!maps.back().isIdentity()) {
     return op.emitError("Unsupported Linalg output map");
   }
-  auto dims = shape(reduce ? op.getInputs().front() : op->getResult(0));
   node["width"] = dims.back();
-  node["rows"] = rank == 1 ? 1 : dims.front();
+  node["rows"] = ShapedType::getNumElements(dims.drop_back());
   node["reduce"] = reduce;
   Array loads, body;
   auto &block = op.getRegion().front();
@@ -166,11 +189,18 @@ static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
   }
   auto result = block.getTerminator()->getOperand(0);
   if (reduce) {
-    auto add = result.getDefiningOp<arith::AddFOp>();
+    auto *combiner = result.getDefiningOp();
     Value acc = block.getArgument(count);
-    if (!add || !acc.hasOneUse() || (add.getLhs() != acc && add.getRhs() != acc))
+    if (!combiner || !isa<arith::AddFOp, arith::MaximumFOp, arith::MinimumFOp>(combiner) ||
+        !acc.hasOneUse() || !llvm::is_contained(combiner->getOperands(), acc))
       return op.emitError("Unsupported Linalg reduction body");
-    result = add.getLhs() == acc ? add.getRhs() : add.getLhs();
+    auto seed = fillValue(op.getOutputs().front());
+    auto c = seed ? seed.getDefiningOp<arith::ConstantFloatOp>() : nullptr;
+    bool sum = isa<arith::AddFOp>(combiner), max = isa<arith::MaximumFOp>(combiner);
+    if (!c || (sum ? !c.value().isZero() : !c.value().isInfinity() || c.value().isNegative() != max))
+      return op.emitError("Unsupported Linalg reduction initializer");
+    node["reduction"] = sum ? "sum" : max ? "max" : "min";
+    result = combiner->getOperand(combiner->getOperand(0) == acc ? 1 : 0);
   }
   for (Operation &inst : block.without_terminator()) {
     if (reduce && &inst == block.getTerminator()->getOperand(0).getDefiningOp())
@@ -224,12 +254,26 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
       return fn.emitError("expected static FP32 inputs");
     ids.try_emplace(arg, ids.size());
   }
-  Array stages, outputs;
+  Array stages, outputs, views;
   for (Operation &op : fn.front().without_terminator()) {
     if (isa<tensor::EmptyOp, linalg::FillOp, arith::ConstantOp>(op))
       continue;
     if (op.getNumResults() != 1 || !validShape(op.getResult(0)))
       return op.emitError("Unsupported Linalg result");
+    if (fillValue(op.getResult(0)))
+      continue;
+    // Keepdim reductions can insert an axis even on a scalar result.
+    // Encode a shape-only alias, with a separate ID if both values escape.
+    if (auto expand = dyn_cast<tensor::ExpandShapeOp>(op)) {
+      if (!ids.count(expand.getSrc()))
+        return op.emitError("Unsupported expansion source");
+      Array dims;
+      for (int64_t d : shape(expand.getResult()))
+        dims.push_back(d);
+      views.push_back(Object{{"source", ids.lookup(expand.getSrc())}, {"shape", std::move(dims)}});
+      ids[expand.getResult()] = -int64_t(views.size());
+      continue;
+    }
     Object node;
     node["op"] = op.getName().getStringRef();
     ValueRange operands = op.getOperands();
@@ -256,7 +300,7 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
       dims.push_back(d);
     node["inputs"] = std::move(inputs);
     node["shape"] = std::move(dims);
-    ids.try_emplace(op.getResult(0), ids.size());
+    ids.try_emplace(op.getResult(0), fn.getNumArguments() + stages.size());
     stages.push_back(std::move(node));
   }
   for (Value v : fn.front().getTerminator()->getOperands()) {
@@ -267,7 +311,7 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
   std::string ir;
   llvm::raw_string_ostream os(ir);
   module.print(os);
-  Object plan{{"ir", os.str()}, {"stages", std::move(stages)}, {"outputs", std::move(outputs)}};
+  Object plan{{"ir", os.str()}, {"views", std::move(views)}, {"stages", std::move(stages)}, {"outputs", std::move(outputs)}};
   out << llvm::json::Value(std::move(plan)) << "\n";
   return success();
 }

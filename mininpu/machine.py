@@ -65,7 +65,21 @@ class NPUSimulator:
                 raise ValueError("Unexpected model input shape")
             arrays[k] = val.detach().cpu().numpy() if hasattr(val, "detach") else val
         entries = self.h["entries"]
-        last_use = {key: j for j, e in enumerate(entries) for key in e["inputs"].values()}
+        # Negative IDs describe shape-only aliases of an input or stage.
+        # Account for their uses against the original allocation.
+        roots = {}
+        views = self.h.get("views", ())
+        for i, view in enumerate(views, 1):
+            key = view["source"]
+            roots[-i] = roots[key] if key < 0 else key
+
+        def resolve(key):
+            if key >= 0:
+                return arrays[key]
+            return arrays[roots[key]].reshape(views[-key - 1]["shape"])
+
+        last_use = {roots.get(key, key): j for j, e in enumerate(entries) for key in e["inputs"].values()}
+        retained = {roots.get(k, k) for k in self.h["outputs"]}
         self.history = [] if trace else None
         records = []
         for j, entry in enumerate(entries):
@@ -73,7 +87,7 @@ class NPUSimulator:
             part = Program(entry["program"], self.program.code[start : start + entry["size"]])
             part.verify()
             output = part.header["outputs"][0]
-            bound = {name: arrays[key] for name, key in entry["inputs"].items()}
+            bound = {name: resolve(key) for name, key in entry["inputs"].items()}
             out = np.empty(entry["shape"], np.float32)
             child = NPUSimulator(self.config)
             child.program, child.h = part, part.header
@@ -100,8 +114,10 @@ class NPUSimulator:
             records.append(record)
             arrays[len(self.h["args"]) + j] = out
             for key in entry["inputs"].values():
-                if last_use[key] == j and key not in self.h["outputs"]:
+                key = roots.get(key, key)
+                if last_use[key] == j and key not in retained:
                     arrays.pop(key, None)
+        arrays.update({k: resolve(k) for k in self.h["outputs"] if k < 0})
         self.mem = arrays
         if reference_only:
             return {k: arrays[k] for k in self.h["outputs"]}

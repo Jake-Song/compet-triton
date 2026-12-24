@@ -53,3 +53,25 @@ def test_single_token_projection_and_norm():
             return h * torch.rsqrt((h * h).mean(-1, keepdim=True) + 1e-5)
 
     check_graph(Token(), tensors((1, 13), (13, 13), (13,)), dynamo=True)
+
+
+@pytest.mark.parametrize("shape", [(17,), (1, 1), (1, 13), (5, 17), (2, 257)])
+def test_stable_last_axis_softmax(shape):
+    class Normalize(torch.nn.Module):
+        def forward(self, x):
+            return x.softmax(-1), x.amax(-1), x.amin(-1, keepdim=True)
+
+    x, = tensors(shape)
+    x = x * 20 + 1000
+    program = check_graph(Normalize(), (x,), dynamo=True)
+    assert "VPU.VREDUCE_MAX.F32" in program.npuasm
+    assert "VPU.VREDUCE_SUM.F32" in program.npuasm
+
+
+def test_masked_softmax():
+    class Attention(torch.nn.Module):
+        def forward(self, q, k, v, mask):
+            return torch.softmax(q @ k.T * 0.25 + mask, -1) @ v
+
+    mask = torch.triu(torch.full((17, 17), -torch.inf), diagonal=1)
+    check_graph(Attention(), (*tensors((17, 16), (17, 16), (17, 16)), mask), dynamo=True)
