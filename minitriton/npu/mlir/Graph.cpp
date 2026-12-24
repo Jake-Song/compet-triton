@@ -100,6 +100,13 @@ LogicalResult lowerGraph(ModuleOp module) {
 using llvm::json::Array;
 using llvm::json::Object;
 
+static Array dimensions(ArrayRef<int64_t> shape) {
+  Array result;
+  for (int64_t dim : shape)
+    result.push_back(dim);
+  return result;
+}
+
 // Torch-MLIR can replace a unit loop index with a constant zero. Only
 // accept that equivalent spelling when the referenced extent really is one.
 static bool matchesIndex(AffineExpr expr, unsigned axis, int64_t extent) {
@@ -148,11 +155,14 @@ static bool reductionOutput(AffineMap map, ArrayRef<int64_t> dims) {
 static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
   unsigned rank = op.getNumLoops(), count = op.getNumDpsInputs();
   bool reduce = op.getNumReductionLoops() != 0;
-  if (!rank || rank > (reduce ? 3u : 2u) || op.getNumDpsInits() != 1 || !count)
+  // A keepdim reduction can introduce one extra unit axis.
+  if (!rank || rank > (reduce ? 5u : 4u) || op.getNumDpsInits() != 1 || !count)
     return op.emitError("Unsupported Linalg map rank or arity");
   auto maps = op.getIndexingMapsArray();
   auto *ctx = op.getContext();
   auto dims = shape(reduce ? op.getInputs().front() : op->getResult(0));
+  if (rank != dims.size())
+    return op.emitError("Unsupported Linalg iteration domain");
   if (reduce) {
     if (op.getNumReductionLoops() != 1 ||
         op.getIteratorTypesArray().back() != utils::IteratorType::reduction ||
@@ -162,6 +172,7 @@ static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
     return op.emitError("Unsupported Linalg output map");
   }
   node["width"] = dims.back();
+  node["domain"] = dimensions(dims);
   node["rows"] = ShapedType::getNumElements(dims.drop_back());
   node["reduce"] = reduce;
   Array loads, body;
@@ -172,7 +183,8 @@ static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
     auto map = maps[i];
     if (input.empty() || input.size() > rank)
       return op.emitError("Unsupported Linalg input rank");
-    bool repeat = input.size() < rank, scalar = false;
+    bool repeat = ShapedType::getNumElements(input.drop_back()) == 1;
+    bool scalar = false;
     for (auto [j, size] : llvm::enumerate(input)) {
       unsigned axis = rank - input.size() + j;
       if (size == dims[axis] && matchesIndex(map.getResult(j), axis, size))
@@ -181,8 +193,6 @@ static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
         return op.emitError("Unsupported Linalg broadcast");
       if (axis == rank - 1)
         scalar = true;
-      else
-        repeat = true;
     }
     loads.push_back(scalar ? (repeat ? "scalar" : "row") : (repeat ? "repeat" : "direct"));
     ids[block.getArgument(i)] = i;
@@ -262,16 +272,14 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
       return op.emitError("Unsupported Linalg result");
     if (fillValue(op.getResult(0)))
       continue;
-    // Keepdim reductions can insert an axis even on a scalar result.
-    // Encode a shape-only alias, with a separate ID if both values escape.
-    if (auto expand = dyn_cast<tensor::ExpandShapeOp>(op)) {
-      if (!ids.count(expand.getSrc()))
-        return op.emitError("Unsupported expansion source");
-      Array dims;
-      for (int64_t d : shape(expand.getResult()))
-        dims.push_back(d);
-      views.push_back(Object{{"source", ids.lookup(expand.getSrc())}, {"shape", std::move(dims)}});
-      ids[expand.getResult()] = -int64_t(views.size());
+    // Stage outputs are contiguous, including the result of a permutation.
+    // Keep each reshape distinct if both a view and its source escape.
+    if (isa<tensor::ExpandShapeOp, tensor::CollapseShapeOp>(op)) {
+      auto src = op.getOperand(0);
+      if (!ids.count(src))
+        return op.emitError("Unsupported reshape source");
+      views.push_back(Object{{"source", ids.lookup(src)}, {"shape", dimensions(shape(op.getResult(0)))}});
+      ids[op.getResult(0)] = -int64_t(views.size());
       continue;
     }
     Object node;
@@ -280,8 +288,7 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     if (auto mm = dyn_cast<MatmulOp>(op)) {
       node["activation"] = mm.getActivation();
     } else if (auto trans = dyn_cast<linalg::TransposeOp>(op)) {
-      if (trans.getPermutation() != ArrayRef<int64_t>({1, 0}))
-        return op.emitError("Unsupported Linalg transpose");
+      node["permutation"] = dimensions(trans.getPermutation());
       operands = op.getOperands().take_front(1);
     } else if (auto generic = dyn_cast<linalg::GenericOp>(op)) {
       if (failed(exportMap(generic, node)))
@@ -290,16 +297,14 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     } else {
       return op.emitError("Unsupported Linalg operation");
     }
-    Array inputs, dims;
+    Array inputs;
     for (Value v : operands) {
       if (!ids.count(v))
         return op.emitError("Unsupported Linalg data source");
       inputs.push_back(ids.lookup(v));
     }
-    for (int64_t d : shape(op.getResult(0)))
-      dims.push_back(d);
     node["inputs"] = std::move(inputs);
-    node["shape"] = std::move(dims);
+    node["shape"] = dimensions(shape(op.getResult(0)));
     ids.try_emplace(op.getResult(0), fn.getNumArguments() + stages.size());
     stages.push_back(std::move(node));
   }

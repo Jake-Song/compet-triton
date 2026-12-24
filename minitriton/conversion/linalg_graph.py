@@ -9,10 +9,10 @@ import numpy as np
 
 from mininpu import Binary, NPUSimulator, Program, disassemble
 from mininpu.stats import GraphStats
+from minitriton.conversion.linalg_tiles import Tiles
 from minitriton.conversion.tile_program import CompiledTileProgram
 from minitriton.ir.elementwise import VPU_OPS
-from minitriton.npu.codegen import machine
-from minitriton.npu.compiler import CompiledNPUKernel, emit_vector_kernel
+from minitriton.npu.compiler import CompiledNPUKernel, compile_npu_ttir_module, emit_vector_kernel
 from minitriton.npu.ir import NPUTargetConfig
 from minitriton.npu.matmul_npu import (
     CompiledNPUMatMul,
@@ -26,54 +26,8 @@ from minitriton.passes.pass_manager import PassSnapshot
 
 
 @dataclass(frozen=True)
-class TransposeKernel:
-    """2D DMA/VMEM tile transpose stage for linalg.transpose."""
-
-    name: str
-    in_shape: tuple[int, int]
-    target: NPUTargetConfig
-
-    @property
-    def total_vmem_bytes(self):
-        return 8 * self.side**2
-
-    @property
-    def side(self):
-        size = min(32, math.isqrt(self.target.hardware.core.vmem.size_bytes // 8))
-        if size == 0:
-            raise MemoryError("VMEM overflow in transpose")
-        return size
-
-    @property
-    def binary(self):
-        p = machine(
-            self.name,
-            self.target,
-            ["in", "out"],
-            ["out"],
-            self.total_vmem_bytes,
-            "vector",
-            shapes={"in": self.in_shape, "out": self.in_shape[::-1]},
-        )
-        rows, cols = self.in_shape
-        for r in range(0, rows, self.side):
-            for c in range(0, cols, self.side):
-                shape = (min(self.side, rows - r), min(self.side, cols - c))
-                offset = self.total_vmem_bytes // 2
-                p.emit("DMA.LD.2D", 0, desc=dict(binding="in", origin=(r, c), shape=shape))
-                p.emit("TRANSPOSE", offset, 0, desc=dict(shape=shape[::-1], inputs=[shape], arity=1))
-                p.emit("DMA.ST.2D", offset, desc=dict(binding="out", origin=(c, r), shape=shape[::-1]))
-        p.emit("HALT")
-        return p.encode()
-
-    @property
-    def npuasm(self):
-        return disassemble(self.binary)
-
-
-@dataclass(frozen=True)
 class Stage:
-    kernel: CompiledNPUMatMul | CompiledNPUKernel | CompiledTileProgram | TransposeKernel
+    kernel: CompiledNPUMatMul | CompiledNPUKernel | CompiledTileProgram
     inputs: tuple[int, ...]
     shape: tuple[int, ...]
     blocks: int | tuple[int, ...] = 1
@@ -172,6 +126,8 @@ def lower_graph(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy,
         name = f"main_{i}"
         shape = tuple(node["shape"])
         inputs = tuple(node["inputs"])
+        blocks = node.get("rows", 1)
+        operands = [sizes[k] for k in inputs]
         if node["op"] == "npu.matmul":
             bias = "none" if len(inputs) == 2 else ("column" if len(sizes[inputs[2]]) == 1 else "matrix")
             epilogue = MatMulEpilogue(bias, node["activation"])
@@ -179,14 +135,24 @@ def lower_graph(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy,
                 name, *shape, sizes[inputs[0]][1], tile, num_stages, swizzle, hw, epilogue, policy=policy
             )
             trace.extend(kernel.pass_trace)
-        elif node["op"] == "linalg.transpose":
-            kernel = TransposeKernel(name, sizes[inputs[0]], hw)
-        elif node["op"] == "linalg.generic":
+        elif node["op"] == "linalg.generic" and all(
+            math.prod(s[:-1]) in (1, blocks) for s in operands
+        ):
+            # The linear VLIW DMA can repeat a whole row or advance it.
+            # Partial batch broadcasts need explicit multidimensional offsets.
             kernel = _vector_kernel(node, hw, name)
             trace.extend(kernel.npu_pass_trace)
         else:
-            raise ValueError(f"Unsupported MLIR stage {node['op']}")
-        stages.append(Stage(kernel, inputs, shape, node.get("rows", 1)))
+            tiles = Tiles(name, operands, shape)
+            if node["op"] == "linalg.transpose":
+                module, blocks = tiles.transpose(node["permutation"], hw.hardware.core.vmem.size_bytes)
+            elif node["op"] == "linalg.generic":
+                module, blocks = tiles.vector(node, hw.policy.tile_elems)
+            else:
+                raise ValueError(f"Unsupported MLIR stage {node['op']}")
+            kernel = compile_npu_ttir_module(module, npu_config=hw)
+            trace.extend(kernel.npu_pass_trace)
+        stages.append(Stage(kernel, inputs, shape, blocks))
         sizes[len(shapes) + i] = shape
     return CompiledGraph(
         plan["ir"], tuple(stages), tuple(plan["outputs"]), _link(stages, shapes, plan["outputs"], plan["views"])

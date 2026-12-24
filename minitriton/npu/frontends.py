@@ -30,8 +30,8 @@ def _shapes(inputs):
         if not x.is_contiguous() or not x.numel():
             raise ValueError("Expected nonempty contiguous row-major inputs")
     shapes = tuple(tuple(x.shape) for x in inputs)
-    if any(len(s) not in (1, 2) for s in shapes):
-        raise ValueError("Expected static rank-1 or rank-2 inputs")
+    if any(not 1 <= len(s) <= 4 for s in shapes):
+        raise ValueError("Expected static inputs of rank 1 through 4")
     return shapes
 
 

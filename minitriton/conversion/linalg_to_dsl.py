@@ -7,11 +7,10 @@ compilation never imports or executes the generated file.
 
 from __future__ import annotations
 
-from math import isfinite, isqrt
-
-import numpy as np
+from math import isfinite
 
 from minitriton.conversion.linalg_graph import CompiledGraph, Stage, _link
+from minitriton.conversion.linalg_tiles import Tiles
 from minitriton.conversion.ttir_to_matmul import CompiledDSLMatMul, MatrixOptions
 from minitriton.frontend.ast_to_ttir import ParamSpec
 from minitriton.ir.elementwise import UNARY
@@ -20,8 +19,12 @@ from minitriton.npu.compiler import compile_npu_kernel
 from minitriton.passes.pass_manager import PassSnapshot
 
 
-_INFIX = {"arith.addf": "+", "arith.subf": "-", "arith.mulf": "*", "arith.divf": "/"}
+_INFIX = {
+    "arith.muli": "*", "arith.divsi": "//", "arith.remsi": "%",
+    "arith.addf": "+", "arith.subf": "-", "arith.mulf": "*", "arith.divf": "/",
+}
 _FUNCTIONS = {
+    "tt.trans": "trans",
     **{op: name for name, op in UNARY.items()},
     "arith.maximumf": "maximum", "arith.minimumf": "minimum", "math.powf": "pow",
     "math.atan2": "atan2", "arith.remf": "fmod", "arith.fma": "fma",
@@ -48,68 +51,45 @@ def _matmul(node):
     return params, body, (1,)
 
 
-def _transpose(shape, hw):
-    side = min(32, isqrt(hw.hardware.core.vmem.size_bytes // 8))
-    if not side:
-        raise MemoryError("VMEM overflow in transpose")
-    body = [
-        f"row = mt.program_id(0) * {side}",
-        f"col = mt.program_id(1) * {side}",
-        f"block = mt.load_tile(x, (row, col), ({side}, {side}))",
-        "mt.store_tile(out, (col, row), mt.trans(block))",
-    ]
-    return ["x"], body, tuple((n + side - 1) // side for n in shape)
+def _tile_body(module, node):
+    """Print the explicit tile operations selected for this Linalg stage."""
+    def offsets(args):
+        return "(" + ", ".join(args) + (",)" if len(args) == 1 else ")")
 
-
-def _vector(node, inputs, width_limit):
-    # Each program owns a row segment. Reductions need the complete row.
-    width = node["width"]
-    block = width if node["reduce"] else min(width, width_limit)
-    grid = (node["rows"], (width + block - 1) // block)
-    body = ["row = mt.program_id(0)"] if node["reduce"] or len(node["shape"]) == 2 else []
-    body.append(f"col = mt.program_id(1) * {block}")
-    params, values = [], []
-    for i, (kind, shape) in enumerate(zip(node["loads"], inputs, strict=True)):
-        row = "0" if kind in ("repeat", "scalar") else "row"
-        col, n = ("0", 1) if kind in ("row", "scalar") else ("col", block)
-        # Keepdim max introduces a view [rows, 1, width] before the reduction.
-        if len(shape) == 1:
-            origin, tile = f"({col},)", (n,)
-        elif len(shape) == 2:
-            origin, tile = f"({row}, {col})", (1, n)
-        elif len(shape) == 3 and shape[1] == 1:
-            origin, tile = f"({row}, 0, {col})", (1, 1, n)
-        else:
-            raise ValueError(f"Unsupported DSL vector input shape {shape}")
-        params.append(f"x{i}")
-        values.append(f"v{i}")
-        body.append(f"v{i} = mt.load_tile(x{i}, {origin}, {tile})")
-        if len(tile) == 3:
-            body.append(f"v{i} = mt.reshape(v{i}, (1, {n}))")
-
-    for inst in node["body"]:
-        args = [values[a] if isinstance(a, int) else float(a["constant"]) for a in inst["args"]]
-        if inst["op"] == "arith.truncf" and isinstance(args[0], float):
-            values.append(float(np.float32(args[0])))
+    params = [p.name[1:] for p in module.function.params]
+    names = {p.name: p.name[1:] for p in module.function.params}
+    body = []
+    for op in module.function.body.ops:
+        args = [names[v.name] for v in op.operands]
+        code = op.opcode
+        if code == "tt.return":
+            break
+        if code == "tt.store_tile":
+            body.append(f"mt.store_tile(out, {offsets(args[1:-1])}, {args[-1]})")
             continue
-        if any(isinstance(a, float) and not isfinite(a) for a in args):
-            raise ValueError("Non-finite constants in generated DSL expressions are unsupported")
-        expr = _expression(inst["op"], list(map(str, args)))
-        value = f"v{len(values)}"
-        body.append(f"{value} = {expr}")
-        values.append(value)
-
-    result = values[node["yield"]]
-    if node["reduce"]:
-        body.append(f"reduced = mt.{node['reduction']}({result}, axis=-1, keepdims=True)")
-        result = "reduced"
-        if len(node["shape"]) < 2:
-            result = "mt.reshape(reduced, (1,))"
-        origin = "(row, 0)" if len(node["shape"]) == 2 else "(row,)"
-    else:
-        origin = "(row, col)" if len(node["shape"]) == 2 else "(col,)"
-    body.append(f"mt.store_tile(out, {origin}, {result})")
-    return params, body, grid
+        if code == "arith.constant":
+            value = op.attrs["value"]
+            if not isfinite(value):
+                raise ValueError("Non-finite constants in generated DSL expressions are unsupported")
+            names[op.result.name] = str(value)
+            continue
+        if code == "tt.get_program_id":
+            expr = f"mt.program_id({'xyz'.index(op.attrs['axis'])})"
+        elif code == "tt.load_tile":
+            expr = f"mt.load_tile({args[0]}, {offsets(args[1:])}, {op.result.ty.shape})"
+        elif code == "tt.permute":
+            expr = f"mt.permute({args[0]}, {tuple(node['permutation'])})"
+        elif code in ("tt.reshape", "tt.broadcast"):
+            fn = "reshape" if code == "tt.reshape" else "broadcast_to"
+            expr = f"mt.{fn}({args[0]}, {op.result.ty.shape})"
+        elif code.startswith("tt.reduce_"):
+            expr = f"mt.{code.removeprefix('tt.reduce_')}({args[0]}, axis=-1, keepdims=True)"
+        else:
+            expr = _expression(code, args)
+        name = op.result.name[1:]
+        body.append(f"{name} = {expr}")
+        names[op.result.name] = name
+    return params[:-1], body
 
 
 def _launcher(shapes, labels, stages, outputs, views):
@@ -172,13 +152,15 @@ def compile_dsl_graph(plan, trace, shapes, labels, hw, tile, num_stages, swizzle
                                                ("swizzle", swizzle)) if v is not None]
             if attrs:
                 decorator += "(" + ", ".join(attrs) + ")"
-        elif node["op"] == "linalg.transpose":
-            name = f"transpose_{i}"
-            params, body, grid = _transpose(inputs[0], hw)
-        elif node["op"] == "linalg.generic":
-            name = f"{node.get('reduction', 'pointwise')}_{i}"
-            limit = tile[0] if tile and len(tile) == 1 else hw.policy.tile_elems
-            params, body, grid = _vector(node, inputs, limit)
+        elif node["op"] in ("linalg.transpose", "linalg.generic"):
+            if node["op"] == "linalg.transpose":
+                name = f"transpose_{i}"
+                module, grid = Tiles(name, inputs, shape).transpose(node["permutation"], hw.hardware.core.vmem.size_bytes)
+            else:
+                name = f"{node.get('reduction', 'pointwise')}_{i}"
+                limit = tile[0] if tile and len(tile) == 1 else hw.policy.tile_elems
+                module, grid = Tiles(name, inputs, shape).vector(node, limit)
+            params, body = _tile_body(module, node)
         else:
             raise ValueError(f"Unsupported DSL graph stage {node['op']}")
         params.append("out")

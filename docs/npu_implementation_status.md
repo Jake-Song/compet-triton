@@ -52,7 +52,7 @@ DSL은 한 커널 안에서 타일과 누산기를 직접 제어할 수도 있�
 
 | 진입점 | 변환 및 실행 범위 |
 |---|---|
-| [`mt.compile_torch`, `mt.npu_backend`](../minitriton/npu/frontends.py) | 모듈 또는 `ExportedProgram`의 FX 그래프를 Torch-MLIR과 Linalg로 변환한다. 입력은 비어 있지 않은 연속 FP32 CPU 텐서로, 1·2차원 정적 크기를 지원한다. |
+| [`mt.compile_torch`, `mt.npu_backend`](../minitriton/npu/frontends.py) | 모듈 또는 `ExportedProgram`의 FX 그래프를 Torch-MLIR과 Linalg로 변환한다. 입력은 비어 있지 않은 연속 FP32 CPU 텐서로, 1~4차원 정적 크기를 지원한다. |
 | [`mt.DSLBackend`](../minitriton/npu/frontends.py) | 같은 Torch-MLIR 그래프에서 [실행 가능한 DSL](../minitriton/conversion/linalg_to_dsl.py)을 만들고 기존 DSL 파서와 TTIR 패스를 거쳐 바이너리를 연결한다. [재실행 및 소스 편집 테스트](../tests/frontend/test_torch_dsl.py)에서 두 실행 경로를 PyTorch와 대조한다. |
 | [`@mt.jit`](../minitriton/compiler.py) | Python AST → TTIR → 단일 커널. 일반 벡터에는 런타임 길이를 줄 수 있다. 전체 행렬의 `dot`과 표준 타일 루프는 공통 행렬곱 패스를 사용한다. 여러 전체 행렬곱을 연결하는 모델은 PyTorch 경로가 맡는다. |
 | [`load_tile`과 `store_tile`](../minitriton/conversion/tile_program.py) | 일반 GEMM으로 인식되지 않는 명시적 타일 프로그램은 MLIR의 `scf.for`·`scf.if`와 [타일 할당 패스](../minitriton/npu/mlir/TileLowering.cpp)를 거친다. 여러 누산기와 출력을 지원한다. |
@@ -102,7 +102,7 @@ np.testing.assert_array_equal(out, x[::2])
 <a id="l2"></a>
 ### L2. 텐서와 연산자
 
-- **모델**은 FP32 행렬곱, 열·행 브로드캐스트, 원소별 산술과 활성화, 마지막 축 합·평균·최댓값·최솟값, 2D 전치를 지원한다. [단일 토큰과 Softmax 테스트](../tests/frontend/test_torch_transformer.py)는 크기 1인 축의 인덱싱과 최댓값을 먼저 빼는 정규화를 검증한다. 2D 입력의 열별 합계처럼 지원하지 않는 축약은 오류로 처리한다.
+- **모델**은 FP32 행렬곱, 열·행·배치·헤드 브로드캐스트, 원소별 산술과 활성화, 마지막 축 합·평균·최댓값·최솟값, 뷰와 축 순열을 지원한다. 뷰는 원본 버퍼를 참조하고 [다차원 타일 변환](../minitriton/conversion/linalg_tiles.py)은 축 순열과 부분 브로드캐스트에 필요한 주소를 계산한다. [단일 토큰과 Softmax 테스트](../tests/frontend/test_torch_transformer.py)는 크기 1인 축의 인덱싱과 최댓값을 먼저 빼는 정규화를 검증한다. 2D 입력의 열별 합계처럼 지원하지 않는 축약은 오류로 처리한다.
 - **DSL**은 [TTIR 상수 접기·FMA 융합·CSE·DCE](../minitriton/passes/ttir.py), [행 단위 축약과 softmax](../tests/frontend/test_dsl_pipeline.py), 비교·선택 및 초월함수를 지원한다. 단일 출력의 연속 FP32 벡터는 VLIW 경로를 사용한다. [DSL 타일 경로](../minitriton/conversion/tile_program.py)는 다중 출력, 축별 축약, top-k, 스캔, 배치 행렬곱, 임베딩과 원자 연산도 실행한다.
 - **명시적 타일**로 [FlashAttention](../examples/flash_attention.py), [SwiGLU·RMSNorm·LayerNorm과 다중 출력](../tests/frontend/test_dsl_extensions_and_l5_l8.py)을 검증했다. 타일 경계 처리와 연산 순서는 커널 작성자가 결정한다.
 

@@ -128,8 +128,9 @@ print(backend.paths[-1])
 파일을 수정한 후에는 해당 모듈을 새로 불러와 실행하세요. 컴파일된 모델의 바이너리는 그대로 유지됩니다.
 
 [실행 검증](tests/frontend/test_torch_dsl.py)은 GEMM과 bias·ReLU, 전치, 브로드캐스트, 꼬리 타일, 마지막 축 축약과
-안정적인 Softmax를 조합한 단일 헤드 Attention을 포함합니다. 입력은 정적 1·2차원으로 제한되며,
-축약은 행 전체가 VMEM에 들어가야 합니다. 두 PyTorch 백엔드 모두 입력의 자료형과 장치 변환은 모델 호출 전에 수행하세요.
+안정적인 Softmax를 조합한 단일 헤드 Attention을 포함합니다. 정적 1~4차원 입력에서 `view`·`reshape`·`flatten`은
+버퍼를 공유합니다. `transpose`·`permute`는 NPU 타일을 재배치하며, 배치·헤드 축 브로드캐스트와
+마지막 축 축약을 지원합니다. 생성한 DSL의 축약은 행 전체가 VMEM에 들어가야 합니다. 두 PyTorch 백엔드 모두 입력의 자료형과 장치 변환은 모델 호출 전에 수행하세요.
 현재 Torch-MLIR 패스에서 `Tensor.to()`가 생성하는 `_assert_tensor_metadata`를 처리하면 프로세스가 중단되므로
 이 연산을 발견하면 컴파일 오류를 반환합니다. 이미 FP32인 입력의 `.float()`도 같은 검사를 생성할 수 있습니다.
 
