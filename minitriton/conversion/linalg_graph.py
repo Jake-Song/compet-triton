@@ -9,6 +9,7 @@ import numpy as np
 
 from mininpu import Binary, NPUSimulator, Program, disassemble
 from mininpu.stats import GraphStats
+from minitriton.conversion.tile_program import CompiledTileProgram
 from minitriton.ir.elementwise import VPU_OPS
 from minitriton.npu.codegen import machine
 from minitriton.npu.compiler import CompiledNPUKernel, emit_vector_kernel
@@ -72,10 +73,10 @@ class TransposeKernel:
 
 @dataclass(frozen=True)
 class Stage:
-    kernel: CompiledNPUMatMul | CompiledNPUKernel | TransposeKernel
+    kernel: CompiledNPUMatMul | CompiledNPUKernel | CompiledTileProgram | TransposeKernel
     inputs: tuple[int, ...]
     shape: tuple[int, ...]
-    blocks: int = 1
+    blocks: int | tuple[int, ...] = 1
 
 
 def _link(stages, inputs, outputs, views=()):
@@ -158,9 +159,12 @@ def _vector_kernel(node, target, name):
     return emit_vector_kernel(mod, snapshots, params, {})
 
 
-def lower_graph(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy):
+def lower_graph(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy, dsl_inputs=None):
     plan = lower_model(module)
     trace.append(PassSnapshot("linalg.lower_graph", plan["ir"]))
+    if dsl_inputs is not None:
+        from minitriton.conversion.linalg_to_dsl import compile_dsl_graph
+        return compile_dsl_graph(plan, trace, shapes, dsl_inputs, hw, tile, num_stages, swizzle, policy)
     stages = []
     sizes = dict(enumerate(shapes))
     sizes.update({-i: tuple(view["shape"]) for i, view in enumerate(plan["views"], 1)})

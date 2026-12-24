@@ -217,7 +217,7 @@ def compile_npu_ttir_module(
 
 
 def compile_npu_kernel(
-    fn: Callable[..., Any],
+    fn: Callable[..., Any] | str,
     runtime_params: list[ParamSpec],
     constexprs: dict[str, Any],
     *,

@@ -25,7 +25,7 @@ from minitriton.npu import (
     NPUResourceStats, NPUSRAMConfig, NPUSimStats, NPUTargetConfig,
     VectorMemoryPlan, compile_npu_kernel, compile_npu_ttir_module, profile_npu, write_npu_timeline,
 )
-from minitriton.npu.frontends import NPUProgram, compile_torch, npu_backend
+from minitriton.npu.frontends import DSLBackend, NPUProgram, compile_torch, npu_backend
 from minitriton.npu.matmul_npu import (
     CompiledNPUMatMul, DMADescriptor, MatMulCost, MatMulEpilogue, MatMulHints, MatMulPolicy, MatMulTrial,
     MatMulTuningSummary, NPUMatMulHWConfig, NPUMatMulStats, compile_npu_matmul,
@@ -47,6 +47,7 @@ __all__ = [
     "CompiledNPUKernel",
     "CompiledNPUMatMul",
     "DMADescriptor",
+    "DSLBackend",
     "JITFunction",
     "MatMulCost",
     "MatMulEpilogue",

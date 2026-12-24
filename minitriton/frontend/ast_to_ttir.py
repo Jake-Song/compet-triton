@@ -801,18 +801,19 @@ class ASTToTTIRVisitor(ast.NodeVisitor):
 
 
 def parse_python_to_raw_ttir(
-    fn: Callable[..., Any],
+    fn: Callable[..., Any] | str,
     runtime_params: list[ParamSpec],
     constexprs: dict[str, Any],
 ) -> ASTFrontendOutput:
-    """Layer 1 entry point: Python function -> Python AST -> Raw TTIR Module."""
-    raw_src = textwrap.dedent(inspect.getsource(fn))
+    """Parse a JIT function or generated source without executing Python code."""
+    raw_src = textwrap.dedent(fn if isinstance(fn, str) else inspect.getsource(fn))
     tree = ast.parse(raw_src)
     func_defs = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
     if len(func_defs) != 1:
         raise ValueError(f"Expected a single function definition, found {len(func_defs)}")
 
-    visitor = ASTToTTIRVisitor(fn.__name__, runtime_params, constexprs)
+    name = func_defs[0].name if isinstance(fn, str) else fn.__name__
+    visitor = ASTToTTIRVisitor(name, runtime_params, constexprs)
     module = visitor.build_module(func_defs[0])
     return ASTFrontendOutput(
         python_source=raw_src,

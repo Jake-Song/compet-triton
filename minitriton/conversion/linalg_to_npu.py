@@ -19,7 +19,7 @@ def _match_epilogue(module, shapes):
     return None
 
 
-def lower_to_npu(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy=MatMulPolicy()):
+def lower_to_npu(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy=MatMulPolicy(), dsl_inputs=None):
     module.operation.verify()
     trace.append(PassSnapshot("input.linalg", str(module)))
     optimize(module)
@@ -27,7 +27,7 @@ def lower_to_npu(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy
     block = module.body.operations[0].regions[0].blocks[0]
     if tuple(tuple(ir.RankedTensorType(a.type).shape) for a in block.arguments) != shapes:
         raise ValueError(f"Exported program does not match static shapes {shapes}")
-    fast = len(shapes) in (2, 3)
+    fast = dsl_inputs is None and len(shapes) in (2, 3)
     if fast and len(shapes[0]) == 1 and all(s == shapes[0] for s in shapes):
         from minitriton.conversion.vector_to_npu import lower_vector
         vector = lower_vector(module, trace, shapes, tile[0], hw)
@@ -41,7 +41,7 @@ def lower_to_npu(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy
     if epilogue is None:
         from minitriton.conversion.linalg_graph import lower_graph
         return lower_graph(module, trace, shapes, hw=hw, tile=tile, num_stages=num_stages,
-                           swizzle=swizzle, policy=policy)
+                           swizzle=swizzle, policy=policy, dsl_inputs=dsl_inputs)
     (m, k), (_, n), *_ = shapes
     kernel = _compile_matmul("matmul_kernel", m, n, k, tile, num_stages, swizzle, hw, epilogue, module,
                              policy=policy)

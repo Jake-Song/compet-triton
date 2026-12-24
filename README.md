@@ -63,6 +63,7 @@ MXU·VPU·DMA의 SRAM 접근은 기본적으로 사이클별로 계산합니다(
 | 작성 대상 | 진입점 | 컴파일 경로 |
 |---|---|---|
 | 여러 연산이 연결된 모델 | `mt.compile_torch`, `mt.npu_backend` | PyTorch의 FX 그래프 → Torch-MLIR → Linalg → 모델 단위 MLIR 변환 → 커널별 스케줄 |
+| PyTorch에서 실행 가능한 DSL 생성 | `torch.compile(..., backend=mt.DSLBackend())` | 같은 모델 단위 MLIR 변환 → 커널별 `@mt.jit` 소스 → TTIR → NPU 패스 → 공통 ISA |
 | 단일 GEMM, 벡터, 행 단위 축약 | `@mt.jit` | Python AST → TTIR → 네이티브 NPU 패스 |
 | 임베딩, 축별 연산, FP16·BF16, 배치 행렬곱, 원자 연산 | `@mt.jit` | 주소와 자료형을 검사하고 타일별 MLIR을 공통 ISA로 변환 |
 | 여러 타일에 걸친 직접 구현 | `@mt.jit`과 `load_tile`, `store_tile` | 표준 GEMM은 행렬곱 패스를 거치고, 복합 타일은 MLIR의 SCF 영역과 VMEM 할당을 거쳐 공통 ISA로 변환 |
@@ -94,6 +95,41 @@ print(program.npuir)   # 한 함수에 연결된 두 npu.matmul
 
 [DSL 통합 예제](examples/dsl_ops.py)는 FP16 테이블에서 토큰을 조회하고, RMSNorm과 배치 행렬곱을 거쳐 토큰별 상위 두 전문가를 선택합니다.
 `atomic_add`로 선택 횟수를 집계하고 NumPy 기준값과 바이너리 재실행 결과를 대조합니다.
+
+### torch.compile에서 MiniTriton DSL 생성
+
+`mt.DSLBackend`는 TorchDynamo에 직접 등록하는 백엔드입니다. TorchInductor나 Triton 설치가 필요하지 않습니다.
+입력으로 받은 FX 그래프를 수정하지 않고 Torch-MLIR로 가져와서 Linalg 연산을 융합합니다.
+[DSL 생성기](minitriton/conversion/linalg_to_dsl.py)는 단계별 커널을 작성하고, 기존 DSL 파서가 각 커널을 TTIR로 변환합니다.
+실행 시에는 이 커널들을 연결한 MiniNPU 바이너리를 사용합니다. `mt.npu_backend`는 기존 MLIR 직접 변환 경로를 유지합니다.
+
+```python
+import torch
+import minitriton as mt
+from examples.npu_frontends import Projection
+
+backend = mt.DSLBackend(output_dir="build/npu/dsl")
+model = torch.compile(Projection(), backend=backend, fullgraph=True, dynamic=False)
+x, w, bias = torch.randn(7, 13), torch.randn(13, 9), torch.randn(9)
+y = model(x, w, bias)
+torch.testing.assert_close(y, torch.relu(x @ w + bias), atol=1e-4, rtol=1e-4)
+print(backend.source)
+print(backend.paths[-1])
+```
+
+첫 호출 후 `backend.source`에서 가장 최근 소스를 확인할 수 있습니다. 같은 입력 형상으로 재사용하면 새 파일을 만들지 않습니다.
+`output_dir`를 생략하면 메모리에만 보관합니다. 지정하면 기존 파일을 보존하면서 `graph_0.py`, `graph_1.py` 순으로 저장합니다.
+`backend.programs`에는 컴파일한 그래프별로 소스(`dsl_source`), 패스 기록(`pass_trace`), 바이너리(`binary`)가 남습니다.
+모델이나 `ExportedProgram`을 직접 컴파일할 때도 `mt.compile_torch(model, *args, emit_dsl=True)`를 사용할 수 있습니다.
+
+저장한 모듈의 `run(*inputs)`는 `INPUT_NAMES`와 `INPUT_SHAPES` 순서대로 연속 CPU FP32 텐서를 받고 평탄화된 튜플을 반환합니다.
+그래프 입력으로 분리된 가중치와 버퍼도 전달해야 합니다. 파일에는 이 텐서들의 값이 포함되지 않습니다.
+하드웨어와 행렬곱 정책을 지정하려면 `run(*inputs, npu_config=chip, policy=policy)`를 사용하세요.
+파일을 수정한 후에는 해당 모듈을 새로 불러와 실행하세요. 컴파일된 모델의 바이너리는 그대로 유지됩니다.
+
+[실행 검증](tests/frontend/test_torch_dsl.py)은 GEMM과 bias·ReLU, 전치, 브로드캐스트, 꼬리 타일, 마지막 축 축약과
+안정적인 Softmax를 조합한 단일 헤드 Attention을 포함합니다. 입력은 정적 1·2차원으로 제한되며,
+지원하지 않는 모델 연산은 컴파일 오류로 보고합니다. 축약은 행 전체가 VMEM에 들어가야 합니다.
 
 ### 단일 커널의 스케줄 확인
 

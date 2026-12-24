@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mininpu import NPUSimulationOptions
@@ -39,6 +40,20 @@ def _bind(bindings, inputs):
     return tuple(next(user) if value is None else value for value in bindings)
 
 
+def _input_labels(model, exported):
+    import torch
+
+    # Dynamo lifts weights into positional arguments. Export may rename
+    # those to args_0, args_1, ... so retain the original placeholder labels.
+    names = iter(())
+    if isinstance(model, torch.fx.GraphModule):
+        names = (node.name for node in model.graph.nodes if node.op == "placeholder")
+    return tuple(
+        next(names, spec.arg.name) if spec.kind.name == "USER_INPUT" else spec.target
+        for spec in exported.graph_signature.input_specs
+    )
+
+
 @dataclass
 class NPUProgram:
     shapes: tuple[tuple[int, ...], ...]
@@ -50,6 +65,11 @@ class NPUProgram:
     @property
     def linalg(self) -> str:
         return next(s.ir_text for s in self.pass_trace if s.pass_name == "linalg.fuse_elementwise")
+
+    @property
+    def dsl_source(self) -> str | None:
+        """Importable MiniTriton module for programs compiled with emit_dsl=True."""
+        return next((s.ir_text for s in self.pass_trace if s.pass_name == "linalg.emit_dsl"), None)
 
     @property
     def npuir(self) -> str:
@@ -90,8 +110,14 @@ def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=N
                   autotune=False, split_k=None, tail_policy="pad", load_balance=True, memory_policy=None,
                   bank_aware=True, input_reuse="none", output_stages=1, core_mapping="linear",
                   noc_routing="xy", weight_packing=False, multicast=False, prefetch_distance=None,
-                  autotune_top_k=None, hints=None) -> NPUProgram:
-    """Export a module or import an ExportedProgram for static FP32 inference."""
+                  autotune_top_k=None, hints=None, emit_dsl=False) -> NPUProgram:
+    """Export a module or import an ExportedProgram for static FP32 inference.
+
+    With emit_dsl=True, compile the generated @mt.jit kernels through TTIR.
+    The original FX graph remains available on the returned program.
+    """
+    if type(emit_dsl) is not bool:
+        raise TypeError("emit_dsl must be boolean")
     policy = MatMulPolicy(
         cost_model=cost_model, autotune=autotune, split_k=split_k, tail_policy=tail_policy,
         load_balance=load_balance, memory_policy=memory_policy, bank_aware=bank_aware,
@@ -119,8 +145,9 @@ def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=N
     with ir.Context() as context:
         module, trace, exported, bindings = import_torch(model, inputs, context)
         abi = _shapes(_bind(bindings, inputs))
-        kernel = lower_to_npu(module, trace, abi, hw=hw,
-                              tile=tile, num_stages=num_stages, swizzle=swizzle, policy=policy)
+        dsl_inputs = _input_labels(model, exported) if emit_dsl else None
+        kernel = lower_to_npu(module, trace, abi, hw=hw, tile=tile, num_stages=num_stages,
+                              swizzle=swizzle, policy=policy, dsl_inputs=dsl_inputs)
     return NPUProgram(shapes, kernel, trace, exported, bindings)
 
 
@@ -128,3 +155,40 @@ def npu_backend(graph_module, example_inputs):
     """Static inference backend for torch.compile(..., fullgraph=True, dynamic=False)."""
     # Preserve Dynamo's flat result tuple, including shared/multiple outputs.
     return compile_torch(graph_module, *example_inputs)
+
+
+class DSLBackend:
+    """A torch.compile backend that retains each graph's generated MiniTriton source.
+
+    Compilation is lazy. Inspect source after calling the compiled model, or
+    specify output_dir to write an importable module for each specialization.
+    """
+
+    def __init__(self, output_dir=None, **compile_options):
+        self.output_dir = None if output_dir is None else Path(output_dir)
+        self.compile_options = compile_options
+        self.programs: list[NPUProgram] = []
+        self.paths: list[Path] = []
+
+    @property
+    def source(self) -> str:
+        if not self.programs:
+            raise RuntimeError("Run the compiled model before requesting DSL source")
+        return self.programs[-1].dsl_source
+
+    def __call__(self, graph_module, example_inputs):
+        program = compile_torch(graph_module, *example_inputs, emit_dsl=True, **self.compile_options)
+        if self.output_dir is not None:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            index = len(self.paths)
+            while True:
+                path = self.output_dir / f"graph_{index}.py"
+                try:
+                    with path.open("x", encoding="utf-8") as stream:
+                        stream.write(program.dsl_source)
+                    break
+                except FileExistsError:
+                    index += 1
+            self.paths.append(path)
+        self.programs.append(program)
+        return program
