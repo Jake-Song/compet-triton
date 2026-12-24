@@ -10,6 +10,7 @@ import minitriton as mt
 from examples.flash_attention import flash_attention_tiled
 from mininpu import HazardError, NPUSimulationOptions, NPUSimulator
 from minitriton.profiler import _add
+from tests.simulation import INTERVAL
 
 
 @mt.jit
@@ -29,7 +30,7 @@ def test_default_cycle_timing_and_interval_replay():
     assert stats == kernel.run(x, x, out, simulation=NPUSimulationOptions(sram_access_model="cycle"))
     np.testing.assert_array_equal(out, 16)
     out.fill(np.nan)
-    legacy = kernel.run(x, x, out, simulation=NPUSimulationOptions(sram_access_model="interval"))
+    legacy = kernel.run(x, x, out, simulation=INTERVAL)
     assert legacy.sram_access_model == legacy.mxu_input_model == legacy.dma_access_model == "interval"
     assert legacy.mxu_sram_read_bytes == legacy.dma_sram_write_bytes == 0
     assert legacy.total_cycles == kernel.estimated_cost.total_cycles

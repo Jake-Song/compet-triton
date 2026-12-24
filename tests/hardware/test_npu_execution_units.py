@@ -7,8 +7,7 @@ import pytest
 
 import minitriton as mt
 from mininpu import Program, assemble
-
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+from tests.simulation import INTERVAL
 
 
 @mt.jit
@@ -191,7 +190,11 @@ def test_attention_hardware_and_profile(tmp_path):
     kernel = flash_attention_tiled.compile(*args, BM=16, BN=16, SCALE=32**-0.5, npu_config=chip)
     stats = kernel.launch(2, args, trace=True)
     np.testing.assert_array_equal(args[3], q)
-    assert stats.total_cycles > 9352
+    # Compare with the same SFU and default scalar/control timing on this image.
+    baseline = mt.NPUHardwareSpec(core=mt.NPUCoreConfig(vpu=core.vpu))
+    sim = mt.NPUSimulator(baseline).load_binary(kernel.binary).bind_inputs(Q=q, K=kv, V=kv)
+    assert stats.total_cycles > sim.run(grid=2).total_cycles
+    np.testing.assert_array_equal(sim.read_output(), args[3])
     data = timeline_data(kernel)
     assert data["vpuUnits"]["sfu"] == asdict(core.vpu.sfu)
     assert data["control"] == asdict(core.control)

@@ -241,7 +241,7 @@ XY, YX, 적응형 라우팅은 GEMM 스케줄에서 선택한다.
 GEMM은 `WAIT`로 입력 토큰을 소비하고 `WAIT_OUTPUT`으로 출력 슬롯 재사용을 보호한다. 벡터는 DMA와 VPU를 번들로 묶고 `SYNC.BARRIER`에서 완료를 기다린다.
 [모델 실행기](../mininpu/machine.py)는 엔트리를 순차 실행하며 단계 사이의 중간 텐서를 HBM 바인딩으로 넘긴다.
 GEMM은 바이너리의 타일·코어 배정표를 따른다. 별도 작업표가 없는 그리드는 프로그램 순번을 코어 수로 나눈 나머지로 배정한다.
-`check_bits=True`는 지원 명령의 중간값과 최종값을 [정수 기반 참조 실행기](../tests/test_bit_exact.py)와 대조한다. `exp` 등 참조 규칙이 없는 연산은 별도 수치 검증이 필요하다.
+`check_bits=True`는 지원 명령의 중간값과 최종값을 [정수 기반 참조 실행기](../tests/correctness/test_bit_exact.py)와 대조한다. `exp` 등 참조 규칙이 없는 연산은 별도 수치 검증이 필요하다.
 
 <a id="ffn-example"></a>
 ## 5. 컴파일러와 시뮬레이터에서 사용하는 방법
@@ -383,19 +383,19 @@ for width, latency, count in [(128, 1, 1), (16, 12, 1), (16, 12, 2)]:
 
 이 커널은 SFU에서 EXP 16회와 FP 나눗셈 2회를 수행한다. 16레인 유닛을 한 개 더 두면 SFU 계산이 96사이클 줄고 VPU 명령이 88사이클 겹쳐 전체 시간은 184사이클 줄어든다.
 같은 2개 구성에서 `simulation=mt.NPUSimulationOptions(sram_access_model="interval", vpu_pipelining=False)`를 적용하면 9,256사이클이다.
-각 명령의 첫 결과 지연과 다른 유닛의 계산 시간은 유지된다. [실행 유닛 테스트](../tests/test_npu_execution_units.py)에서 개별 명령의 처리 시간과 자원 한도를 검증한다.
+각 명령의 첫 결과 지연과 다른 유닛의 계산 시간은 유지된다. [실행 유닛 테스트](../tests/hardware/test_npu_execution_units.py)에서 개별 명령의 처리 시간과 자원 한도를 검증한다.
 
 ### 시간 모델의 적용 범위
 
 ISA 실행은 기본적으로 사이클 모델을 사용한다. 정적 GEMM 비용과 `sram_access_model="interval"`을 지정한 ISA 실행은 [같은 시간 모델](../mininpu/native/Hardware.h)을 사용한다.
 두 값의 일치는 구현의 일관성을 확인한다. 구간 모델에서 MXU의 SRAM 접근은 [대표 접근 표본](../mininpu/native/BankLayout.h)과 [명령 구간 예약](../mininpu/native/Ports.h)을 사용하며, 사이클별 데이터 공급에 따라 PE를 정지시키지 않는다.
 예를 들어 4×4 출력 고정 배열, M=N=4, K=256, 한 타일, XOR 끔, 4뱅크, 읽기 1·쓰기 8포트, 포트 경합 켬에서 MXU 점유 시간은 322사이클이다.
-포트당 4 B/사이클이고 모든 입력을 MXU 실행 중 VMEM에서 읽는다고 가정하면 최소 512사이클이 필요하다. 같은 바이너리에서 [사이클 모델](../tests/test_npu_sram_cycle.py)의 MXU 명령은 누산기 읽기 4, 배열 전진 262, 입력 대기 257, 결과 쓰기 1로 총 524사이클이다. 별도의 초기화 명령은 1사이클이다.
+포트당 4 B/사이클이고 모든 입력을 MXU 실행 중 VMEM에서 읽는다고 가정하면 최소 512사이클이 필요하다. 같은 바이너리에서 [사이클 모델](../tests/timing/test_npu_sram_cycle.py)의 MXU 명령은 누산기 읽기 4, 배열 전진 262, 입력 대기 257, 결과 쓰기 1로 총 524사이클이다. 별도의 초기화 명령은 1사이클이다.
 
 HBM 행·뱅크 타이밍, 메시의 유한 버퍼와 흐름 제어, 명령 인출·디코드 비용, 스칼라 레지스터 포트 경합, 유한한 동기화 자원은 모델링하지 않는다.
-하드웨어 명세의 변경은 [공통 설정 테스트](../tests/test_npu_target.py)와 [웹 프로파일러 테스트](../tests/test_web_profiler.py)에서 확인한다.
+하드웨어 명세의 변경은 [공통 설정 테스트](../tests/compiler/test_npu_target.py)와 [웹 프로파일러 테스트](../tests/profiler/test_web_profiler.py)에서 확인한다.
 
 ```bash
-.venv/bin/python -m pytest -q tests/test_npu_target.py tests/test_web_profiler.py
+.venv/bin/python -m pytest -q tests/compiler/test_npu_target.py tests/profiler/test_web_profiler.py
 .venv/bin/python -m examples.flash_attention
 ```

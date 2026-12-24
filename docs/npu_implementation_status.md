@@ -59,13 +59,13 @@ DSL은 한 커널 안에서 타일과 누산기를 직접 제어할 수도 있�
 
 [빌드](../README.md#설치와-검증)는 LLVM/MLIR 20.1.2에 Torch-MLIR과 NPU 패스를 맞춘다.
 [Python 바인딩](../minitriton/npu/mlir/Bindings.cpp)은 검증된 Linalg 모듈을 같은 컨텍스트에서 복제해 C++ 패스에 넘긴다.
-[`npu-opt`와 Python 검증기](../tests/test_npu_dialect.py)는 같은 dialect를 사용한다.
-[프런트엔드 테스트](../tests/test_minitriton_frontends.py)는 모듈 전달과 두 입력 경로의 스케줄 일치를 확인한다.
+[`npu-opt`와 Python 검증기](../tests/compiler/test_npu_dialect.py)는 같은 dialect를 사용한다.
+[프런트엔드 테스트](../tests/frontend/test_minitriton_frontends.py)는 모듈 전달과 두 입력 경로의 스케줄 일치를 확인한다.
 
 <a id="stride"></a>
 **주소식과 마스크**를 [TTIR에서 검사](../minitriton/conversion/addressing.py)한다. 연속 블록과 공통 길이 조건을 만족하면 기존 벡터 DMA를 사용한다.
 간격 2, 역순, 간접 인덱스, 서로 다른 읽기·쓰기 마스크는 [인덱스별 접근](../mininpu/native/Indexed.h)으로 실행한다.
-[회귀 테스트](../tests/test_dsl_memory.py)는 아래 사례가 `[0, 2, 4, 6, 8, 10, 12, 14]`를 반환하는지 바이너리 재실행까지 확인한다.
+[회귀 테스트](../tests/frontend/test_dsl_memory.py)는 아래 사례가 `[0, 2, 4, 6, 8, 10, 12, 14]`를 반환하는지 바이너리 재실행까지 확인한다.
 
 <details>
 <summary>원소 간격 2로 읽고 연속 위치에 저장하는 예제</summary>
@@ -96,14 +96,14 @@ np.testing.assert_array_equal(out, x[::2])
 [Linalg 패스](../minitriton/ir/linalg.py)는 정규화, 공통 부분식 제거와 원소별 연산 융합을 수행한다.
 [모델 패스](../minitriton/npu/mlir/Graph.cpp)는 한 함수의 SSA 연결을 유지하며 표준 GEMM을 `npu.matmul`로 바꾼다.
 예를 들어 `h = x @ w`에서 `relu(h + b)`만 반환하면 후처리를 융합할 수 있다. `h`도 반환하면 원본 보존을 위해 후처리를 분리한다.
-[모델 테스트](../tests/test_torch_graph.py)는 분기·합류, 파라미터·버퍼, 공유 값과 중첩 출력을 검증한다.
+[모델 테스트](../tests/frontend/test_torch_graph.py)는 분기·합류, 파라미터·버퍼, 공유 값과 중첩 출력을 검증한다.
 
 <a id="l2"></a>
 ### L2. 텐서와 연산자
 
 - **모델**은 FP32 행렬곱, 열·행 브로드캐스트, 원소별 산술과 활성화, 마지막 축 합·평균, 2D 전치를 지원한다. 2D 입력의 열별 합계처럼 지원하지 않는 축약은 오류로 처리한다.
-- **DSL**은 [TTIR 상수 접기·FMA 융합·CSE·DCE](../minitriton/passes/ttir.py), [행 단위 축약과 softmax](../tests/test_dsl_pipeline.py), 비교·선택 및 초월함수를 지원한다. 단일 출력의 연속 FP32 벡터는 VLIW 경로를 사용한다. [DSL 타일 경로](../minitriton/conversion/tile_program.py)는 다중 출력, 축별 축약, top-k, 스캔, 배치 행렬곱, 임베딩과 원자 연산도 실행한다.
-- **명시적 타일**로 [FlashAttention](../examples/flash_attention.py), [SwiGLU·RMSNorm·LayerNorm과 다중 출력](../tests/test_dsl_extensions_and_l5_l8.py)을 검증했다. 타일 경계 처리와 연산 순서는 커널 작성자가 결정한다.
+- **DSL**은 [TTIR 상수 접기·FMA 융합·CSE·DCE](../minitriton/passes/ttir.py), [행 단위 축약과 softmax](../tests/frontend/test_dsl_pipeline.py), 비교·선택 및 초월함수를 지원한다. 단일 출력의 연속 FP32 벡터는 VLIW 경로를 사용한다. [DSL 타일 경로](../minitriton/conversion/tile_program.py)는 다중 출력, 축별 축약, top-k, 스캔, 배치 행렬곱, 임베딩과 원자 연산도 실행한다.
+- **명시적 타일**로 [FlashAttention](../examples/flash_attention.py), [SwiGLU·RMSNorm·LayerNorm과 다중 출력](../tests/frontend/test_dsl_extensions_and_l5_l8.py)을 검증했다. 타일 경계 처리와 연산 순서는 커널 작성자가 결정한다.
 
 <a id="phases"></a>
 ## NPU 최적화 P1~P6에서 달라진 점과 이후의 통합
@@ -112,12 +112,12 @@ P1~P6는 `a8779c9` 이후 `63f251d`까지 진행한 개발 단계다. 이후에 
 
 | 단계와 관련 계층 | 컴파일러와 튜너가 결정하는 내용 | 시뮬레이터와 프로파일러가 확인하는 내용 | 회귀 테스트 |
 |---|---|---|---|
-| P1 이벤트 엔진 · 공통 | 기존 행렬곱·벡터 실행 경로에 공통 이벤트 기록을 연결한다. | 발행, 자원 점유, 결과 준비 시점을 구분하고 기존 L3·L4 설정의 사이클을 비교한다. | [이벤트](../tests/test_npu_events.py) |
-| P2 SRAM 뱅크와 포트 · L5 | VMEM 한도 내에서 행렬 B의 시작 주소와 벡터 슬롯 간격을 고른다. | 뱅크별 읽기·쓰기 포트 수에 따른 지연과 패딩 효과를 계산한다. | [SRAM](../tests/test_npu_sram.py) |
-| P3 입력 DMA와 재사용 · L4·L6·L8 | VMEM에 유지할 입력과 타일 순회 순서를 정하고 K축 슬롯을 확보한다. | 먼저 비는 채널에 요청을 배정한다. 큐가 가득 찬 시간과 재사용으로 생략한 전송량을 집계한다. | [DMA](../tests/test_npu_dma.py) |
-| P4 출력 파이프라인 · L4·L7 | 출력 슬롯 수를 정하고 비동기 저장을 생성한다. 저장 완료 전 누산기 재사용을 검사한다. | 서로 다른 타일의 행렬곱, 후처리, 저장이 겹치는 구간과 슬롯 대기를 계산한다. | [출력](../tests/test_npu_output_pipeline.py) |
-| P5 물리 코어와 메시 · L8 | 번호순, 메모리 인접순, 홀수 행 역순 배치의 비용을 비교한다. | 공유 HBM 포트와 방향별 메시 링크를 요청 도착 순으로 배정하고 경합 시간을 집계한다. | [패브릭](../tests/test_npu_fabric.py) |
-| P6 프로파일링과 자동 튜닝 · 공통·L3 | MLIR 비용 순위 상위 N개를 실행하고 NumPy로 출력을 검증한 뒤 실행 사이클로 다시 순위를 매긴다. | 자원별 점유율, 대기, 연산과 전송의 중첩 시간, 예측 오차를 HTML 보고서에 표시한다. | [프로파일러](../tests/test_npu_profile.py) |
+| P1 이벤트 엔진 · 공통 | 기존 행렬곱·벡터 실행 경로에 공통 이벤트 기록을 연결한다. | 발행, 자원 점유, 결과 준비 시점을 구분하고 기존 L3·L4 설정의 사이클을 비교한다. | [이벤트](../tests/timing/test_npu_events.py) |
+| P2 SRAM 뱅크와 포트 · L5 | VMEM 한도 내에서 행렬 B의 시작 주소와 벡터 슬롯 간격을 고른다. | 뱅크별 읽기·쓰기 포트 수에 따른 지연과 패딩 효과를 계산한다. | [SRAM](../tests/hardware/test_npu_sram.py) |
+| P3 입력 DMA와 재사용 · L4·L6·L8 | VMEM에 유지할 입력과 타일 순회 순서를 정하고 K축 슬롯을 확보한다. | 먼저 비는 채널에 요청을 배정한다. 큐가 가득 찬 시간과 재사용으로 생략한 전송량을 집계한다. | [DMA](../tests/hardware/test_npu_dma.py) |
+| P4 출력 파이프라인 · L4·L7 | 출력 슬롯 수를 정하고 비동기 저장을 생성한다. 저장 완료 전 누산기 재사용을 검사한다. | 서로 다른 타일의 행렬곱, 후처리, 저장이 겹치는 구간과 슬롯 대기를 계산한다. | [출력](../tests/hardware/test_npu_output_pipeline.py) |
+| P5 물리 코어와 메시 · L8 | 번호순, 메모리 인접순, 홀수 행 역순 배치의 비용을 비교한다. | 공유 HBM 포트와 방향별 메시 링크를 요청 도착 순으로 배정하고 경합 시간을 집계한다. | [패브릭](../tests/hardware/test_npu_fabric.py) |
+| P6 프로파일링과 자동 튜닝 · 공통·L3 | MLIR 비용 순위 상위 N개를 실행하고 NumPy로 출력을 검증한 뒤 실행 사이클로 다시 순위를 매긴다. | 자원별 점유율, 대기, 연산과 전송의 중첩 시간, 예측 오차를 HTML 보고서에 표시한다. | [프로파일러](../tests/profiler/test_npu_profile.py) |
 
 **P6 이후**에는 모델·DSL의 표준 연산을 공통 패스에 연결하고, 벡터·행렬곱·복합 타일·모델의 실행 형식을
 [MiniNPU v1](../mininpu/isa.py)으로 통합했다. 행렬곱 후보 평가와 바이너리 실행은 이제 같은
@@ -144,8 +144,8 @@ P1~P6는 `a8779c9` 이후 `63f251d`까지 진행한 개발 단계다. 이후에 
 [`MatMulHints`](../minitriton/npu/matmul_npu.py)로 탐색 범위 밖의 타일도 제안할 수 있다.
 최저 예상 사이클에서 `slack_percent` 이내인 합법적 후보끼리 우선순위를 조정한다.
 기본 허용폭은 5%다. 명시적으로 고정한 타일·슬롯이나 용량 제약은 그대로 유지한다.
-[DSL 정책과 패널 배정 테스트](../tests/test_dsl_pipeline.py), [타일 선택](../minitriton/npu/mlir/MatmulCost.h),
-[파이프라인 생성](../minitriton/npu/mlir/NPU.cpp), [회귀 테스트](../tests/test_npu_tiling.py)와 [비교 결과](#l3-results)를 참고한다.
+[DSL 정책과 패널 배정 테스트](../tests/frontend/test_dsl_pipeline.py), [타일 선택](../minitriton/npu/mlir/MatmulCost.h),
+[파이프라인 생성](../minitriton/npu/mlir/NPU.cpp), [회귀 테스트](../tests/compiler/test_npu_tiling.py)와 [비교 결과](#l3-results)를 참고한다.
 
 <a id="l4"></a>
 ## L4. 메모리 계층과 버퍼 수명
@@ -170,7 +170,7 @@ P1~P6는 `a8779c9` 이후 `63f251d`까지 진행한 개발 단계다. 이후에 
 
 [수명 계산](../minitriton/npu/mlir/VectorMemory.h), [할당과 스필](../minitriton/npu/mlir/VectorMemory.cpp),
 [주소 검증](../minitriton/npu/mlir/NPUOps.cpp), [행렬 입력 배치](../minitriton/npu/mlir/MatmulCost.h),
-[회귀 테스트](../tests/test_npu_memory.py)와 [비교 결과](#l4-results)를 확인할 수 있다.
+[회귀 테스트](../tests/hardware/test_npu_memory.py)와 [비교 결과](#l4-results)를 확인할 수 있다.
 
 <a id="l5"></a>
 ## L5. 데이터 레이아웃
@@ -188,7 +188,7 @@ P1~P6는 `a8779c9` 이후 `63f251d`까지 진행한 개발 단계다. 이후에 
 | 레이아웃 변환 제거 | 미구현 | 중복 재배열을 제거하거나 생산자가 소비자의 레이아웃으로 직접 쓰게 해야 한다. |
 
 [뱅크 비용](../mininpu/native/BankLayout.h), [전치 단계](../minitriton/conversion/linalg_graph.py), [호스트 패킹](../mininpu/machine.py),
-[주소별 검증](../tests/test_npu_sram.py)과 [정책별 비교](#policy-results)를 참고한다.
+[주소별 검증](../tests/hardware/test_npu_sram.py)과 [정책별 비교](#policy-results)를 참고한다.
 
 <a id="l6"></a>
 ## L6. 데이터 이동
@@ -249,8 +249,8 @@ P1~P6는 `a8779c9` 이후 `63f251d`까지 진행한 개발 단계다. 이후에 
 | 가상 NPU 디스크립터 생성 | 구현 | MiniNPU v1 명령에 VMEM 주소와 토큰을 넣고 전송 형태·좌표·피치를 디스크립터로 인코딩한다. 실물 장치의 명령 형식은 지원하지 않는다. |
 
 [검증기](../minitriton/npu/mlir/NPUOps.cpp)는 주소, 물리 코어 배치와 동기화 ID를 검사한다.
-[시간 모델](../mininpu/native/Timing.h)은 기본적으로 공유 HBM과 링크를 도착 순서대로 배정한다. [경합 조합 테스트](../tests/test_npu_contention.py)는 같은 칩과 바이너리로 HBM, NoC, SRAM 뱅크와 포트 경합을 개별 제어한다.
-[회귀 테스트](../tests/test_dsl_extensions_and_l5_l8.py)의 K=128, BK=16, 입력 2슬롯에서는
+[시간 모델](../mininpu/native/Timing.h)은 기본적으로 공유 HBM과 링크를 도착 순서대로 배정한다. [경합 조합 테스트](../tests/timing/test_npu_contention.py)는 같은 칩과 바이너리로 HBM, NoC, SRAM 뱅크와 포트 경합을 개별 제어한다.
+[회귀 테스트](../tests/frontend/test_dsl_extensions_and_l5_l8.py)의 K=128, BK=16, 입력 2슬롯에서는
 K 타일 8개에 대해 A 2개, B 2개, C 1개로 총 5개의 전송 설정을 얻는다. 이는 `kernel.dma_descriptors`의 개수다.
 바이너리의 디스크립터 표는 K 좌표 등을 포함한 명령별 속성을 기준으로 별도로 중복을 제거한다.
 
@@ -283,7 +283,7 @@ XOR, 단일 코어, 후처리 없음이다. 명령 수는 `len(mininpu.Program.d
 | 512 | 32 | 100 | 22,116 |
 | 2,048 | 128 | 388 | 80,828 |
 
-[명시적 타일의 온라인 softmax 테스트](../tests/test_isa.py)는 ISA 루프를 사용해 N=128과 8,192에서 정적 명령 수와 VMEM 사용량이 같다.
+[명시적 타일의 온라인 softmax 테스트](../tests/correctness/test_isa.py)는 ISA 루프를 사용해 N=128과 8,192에서 정적 명령 수와 VMEM 사용량이 같다.
 
 <a id="l11"></a>
 ### L11. 런타임과 독립 실행
@@ -301,7 +301,7 @@ XOR, 단일 코어, 후처리 없음이다. 명령 수는 `len(mininpu.Program.d
 
 `check_bits=True`를 지정하면 [정수 기반 참조 실행기](../mininpu/_replay.py)가 같은 명령 순서와 반올림 규칙으로 중간 결과와 최종 출력의 비트를 검증한다.
 PE는 기본적으로 곱셈과 덧셈을 따로 반올림하고 `pe_mac="fma"`에서는 한 번 반올림한다. `exp`, `log` 등 참조 규칙이 없는 명령은 검증을 중단한다.
-[수치 회귀 테스트](../tests/test_bit_exact.py)는
+[수치 회귀 테스트](../tests/correctness/test_bit_exact.py)는
 PE의 반올림 위치와 K 누산 순서, FP16·BF16 변환, 중간 결과 및 출력의 1비트 오류 검출을 확인한다.
 
 저장소 루트에서 [설치와 빌드](../README.md#설치와-검증)를 마친 뒤 실행한다. Python 3.11.13으로
@@ -340,14 +340,14 @@ HBM에서 15,092 B를 읽고 2,940 B를 쓴다. 가중치 적재와 채움·비�
 출력 고정은 4조각에 88사이클, 가중치 고정은 1조각에 54사이클을 쓴다. `(8,8,32)`에서는
 출력 고정이 1조각에 46사이클, 가중치 고정이 4조각에 120사이클이다. 이 비교는 뱅크 지연을 제외한 MXU 시간이다.
 
-[PE 테스트](../tests/test_npu_pe_array.py)는 2×2 배열의 직접 계산,
+[PE 테스트](../tests/hardware/test_npu_pe_array.py)는 2×2 배열의 직접 계산,
 Split-K, 비정방 경계, 패킹, 명시적 타일과 모델 연결을 검증한다. 4×4 배열과 `(17,14,19)`에서 두 방식별로
 구간 모델로 108개씩 총 216개 후보를 실행했고, 예상 MXU 시간과 전체 사이클이 모두 실행 결과와 일치했다.
 
 <a id="cost-model"></a>
 ## L3 비용 모델 검증 결과
 
-[후보별 검증 테스트](../tests/test_npu_cost_model.py)는 기본 하드웨어 설정에서 각 입력마다 108개 후보를 개별 컴파일하고 시뮬레이션한다.
+[후보별 검증 테스트](../tests/compiler/test_npu_cost_model.py)는 기본 하드웨어 설정에서 각 입력마다 108개 후보를 개별 컴파일하고 시뮬레이션한다.
 각 후보의 출력을 NumPy 기준값과 대조한 뒤 예상 사이클과 시뮬레이터의 총 사이클, 비용 항목, VMEM 사용량을 비교한다.
 아래 기준 설정은 두 경우 모두 `32×32×16`, 3슬롯, XOR이다.
 
@@ -359,9 +359,9 @@ Split-K, 비정방 경계, 패킹, 명시적 타일과 모델 연결을 검증�
 두 입력에서 216개 후보 모두 예측 사이클이 시뮬레이터와 일치했고 최저 사이클 후보를 놓친 경우는 없었다.
 힌트가 없는 기본 순위에서는 사이클이 같으면 VMEM 사용량이 작은 후보를 고른다. 예를 들어 두 번째 입력의 선택 타일은 3슬롯에서도 5,880사이클이지만 VMEM이 26,688 B 필요하다.
 
-[공유 HBM·NoC 테스트](../tests/test_npu_fabric.py)는 4코어에서 물리 배치 3종, 파이프라인 깊이 3종,
+[공유 HBM·NoC 테스트](../tests/hardware/test_npu_fabric.py)는 4코어에서 물리 배치 3종, 파이프라인 깊이 3종,
 K 분할 4종을 조합한 36개 후보를 모두 실행해 예측 순위와 대기 시간을 검증한다.
-[4코어 Split-K 회귀 테스트](../tests/test_isa.py)의 `M=N=32, K=256`에서는 HBM 점유 시간이 1,088사이클,
+[4코어 Split-K 회귀 테스트](../tests/correctness/test_isa.py)의 `M=N=32, K=256`에서는 HBM 점유 시간이 1,088사이클,
 요청별 HBM 대기 합계가 3,520사이클이고 마지막 저장이 끝나는 시각은 예측과 실행 모두 1,836사이클이다.
 
 컴파일러와 시뮬레이터는 같은 가상 하드웨어 가정을 쓴다. 실제 NPU에서의 예측 정확도는 검증하지 않았다.
@@ -403,7 +403,7 @@ K 분할 4종을 조합한 36개 후보를 모두 실행해 예측 순위와 대
 | 1,536 | 1,536 | 직렬 실행 | 0 | 0 / 0 | 2,404 |
 | 1,024 | 1,024 | 직렬 실행과 스필 | 512 | 4,012 / 4,012 | 4,256 |
 
-[전용 슬롯을 쓰는 기준 설정](../tests/test_npu_memory.py)은 6,144바이트를 사용한다.
+[전용 슬롯을 쓰는 기준 설정](../tests/hardware/test_npu_memory.py)은 6,144바이트를 사용한다.
 1,024바이트 설정에서는 모든 타일이 같은 HBM 임시 공간을 차례로 쓴다.
 마지막 타일은 유효한 107개 원소만 전송하므로 한 방향의 총 전송량은 `1,003 × 4 = 4,012`바이트다.
 
@@ -439,7 +439,7 @@ K 구간별로 패널을 교체하면서 여러 출력의 부분합을 유지하
 <a id="policy-results"></a>
 ## L5~L8 정책별 비교
 
-[정책 테스트](../tests/test_dsl_extensions_and_l5_l8.py)의 입력 크기와 설정을 기준으로 정책을 하나씩 바꿔 실행했다.
+[정책 테스트](../tests/frontend/test_dsl_extensions_and_l5_l8.py)의 입력 크기와 설정을 기준으로 정책을 하나씩 바꿔 실행했다.
 행렬곱은 `(M,N,K)` 순서이며 타일 `32×32×16`, `split_k=1`, HBM 직접 전송, 후처리 없음이다.
 각 행렬곱의 출력은 NumPy와, 벡터는 재배치 전후 출력을 서로 비교했다.
 
@@ -450,14 +450,14 @@ K 구간별로 패널을 교체하면서 여러 출력의 부분합을 유지하
 | 프리페치 거리 0 → 1 → 2 | (32,32,128), 3슬롯, XOR, DMA 큐 깊이 1 | `"auto"`는 거리 1 선택 | 1,796 → 1,348 → 1,412 |
 | VPU 재배치 끔 → 켬 | `wide_branch_tree`, 512원소, 타일 256 | 최대 동시 사용 VMEM 8,192 → 7,168 B | 920 → 984 |
 
-멀티캐스트 비교는 HBM 64 B/사이클, 링크 128 B/사이클이다. [메시 경합 테스트](../tests/test_npu_fabric.py)는 별도로 5코어,
+멀티캐스트 비교는 HBM 64 B/사이클, 링크 128 B/사이클이다. [메시 경합 테스트](../tests/hardware/test_npu_fabric.py)는 별도로 5코어,
 `(81,127,33)`, 2개 입력 DMA 채널과 출력 2슬롯에서 XY·YX·적응형을 비교한다.
 세 후보의 HBM 대기, 링크 대기, 총 사이클이 예측과 일치하고 적응형이 선택된다.
 
 <a id="graph-results"></a>
 ## 모델 단계별 비용
 
-[모델 테스트](../tests/test_torch_graph.py)의 세 그래프를 PyTorch 기준값과 비교하고 연결된 바이너리로 다시 실행했다.
+[모델 테스트](../tests/frontend/test_torch_graph.py)의 세 그래프를 PyTorch 기준값과 비교하고 연결된 바이너리로 다시 실행했다.
 기본 하드웨어와 패딩을 사용했다. HBM 열은 [각 단계의 전송량 합계](../mininpu/stats.py)이며 중간 결과도 포함한다.
 
 | 모델과 입력 | 실행 순서 | 단계별 사이클 | 총 사이클 | HBM 읽기 / 쓰기 (B) |
@@ -504,7 +504,7 @@ CTRL 대기는 생산자와 겹치므로 별도 시간을 더하지 않는다. �
 - `port_stall_cycles`는 다른 유닛을 기다린 시간이며 요청별 대기열 시간에 포함된다. `port_bank`와 `port_access`는 마지막으로 시작을 막은 뱅크와 방향을 표시한다.
 - `stall_reason`은 대표 원인이다. 여러 원인이 겹치면 포트 대기, 자원 대기, 제어 대기, 뱅크 지연, 준비 지연 순으로 표시한다. 요청별 누적 대기는 서로 겹칠 수 있다.
 
-[검증](../tests/test_npu_dependencies.py)과 [웹 설정 비교](../tests/test_web_profiler.py)에서 확인한 예는 다음과 같다.
+[검증](../tests/timing/test_npu_dependencies.py)과 [웹 설정 비교](../tests/profiler/test_web_profiler.py)에서 확인한 예는 다음과 같다.
 웹 기본 행렬곱(64×128×64, 2코어)은 사이클 모델에서 13,724사이클이다. 구간 모델을 선택하고 유닛 간 포트 경합만 끄면 4,928사이클이다.
 경합을 켜고 뱅크당 읽기·쓰기 각 1포트를 쓰면 5,632사이클, 쓰기만 2포트로 바꾸면 4,928사이클이다.
 기본 사이클 모델의 8코어 공유 HBM 구성에서 DMA 64 B/사이클, 링크 128 B/사이클로 고정하고 HBM을 64에서 128 B/사이클로 바꾸면

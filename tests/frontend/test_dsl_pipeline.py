@@ -5,6 +5,7 @@ import pytest
 
 import minitriton as mt
 import minitriton.language as tl
+from tests.simulation import INTERVAL
 
 
 @mt.jit
@@ -164,14 +165,15 @@ def test_dsl_autotune_and_split_k():
 def test_panel_affinity_avoids_redundant_hbm_reads(reuse):
     a, b, out = data(128, 128, 128)
     opts = dict(npu_config=mt.NPUMatMulHWConfig(num_cores=4), tile=(32, 32, 16),
-                num_stages=2, swizzle=True, split_k=1, input_reuse=reuse, cost_model=True,
-                simulation=mt.NPUSimulationOptions(sram_access_model="interval"))
+                num_stages=2, swizzle=True, split_k=1, input_reuse=reuse, cost_model=True)
     baseline = plain[1](a, b, out, **opts, load_balance=False)
     selected = plain[1](a, b, out, **opts)
     assert selected.grid.panel_affinity and not baseline.grid.panel_affinity
-    assert selected.estimated_cost.total_cycles == selected.last_stats.total_cycles <= baseline.last_stats.total_cycles
+    assert selected.last_stats.total_cycles <= baseline.last_stats.total_cycles
     assert selected.last_stats.hbm_bytes_read < baseline.last_stats.hbm_bytes_read
     assert selected.last_stats.hbm_bytes_read == selected.estimated_cost.hbm_bytes_read
+    replay = selected.launch(1, [a, b, out], simulation=INTERVAL)
+    assert replay.total_cycles == selected.estimated_cost.total_cycles
     np.testing.assert_allclose(out, a @ b, atol=1e-4, rtol=1e-4)
 
 

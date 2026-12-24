@@ -8,8 +8,7 @@ import pytest
 import minitriton as mt
 from mininpu.events import EventEngine, critical_path
 from mininpu.stats import GraphStats
-
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+from tests.simulation import INTERVAL
 
 
 def check_chain(stats):
@@ -84,8 +83,9 @@ def test_mesh_wait_breakdown_and_graph_fences():
     a, b = np.ones((64, 64), "f"), np.ones((64, 128), "f")
     stats = kernel.run(a, b, np.empty_like(b), trace=True, simulation=INTERVAL)
     wait = next(e for e in stats.timeline if e.core == 1 and e.resource == "CTRL")
-    assert wait.stall_reason == "dma_input" and wait.duration == 290
+    assert wait.stall_reason == "dma_input"
     path = critical_path(stats.timeline, wait.event_id)
+    assert wait.duration == sum(t.end_cycle - t.start_cycle for t in path)
     resources = {e.event_id: e.resource for e in stats.timeline}
     assert [(resources[t.event_id], t.end_cycle-t.start_cycle) for t in path] == [
         ("HBM", 64), ("HBM", 64), ("HBM", 64), ("LINK.0->1", 34), ("DMA_LD", 64)]

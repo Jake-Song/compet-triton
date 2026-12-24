@@ -5,8 +5,7 @@ import pytest
 
 import minitriton as mt
 from mininpu import NPUSimulator
-
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+from tests.simulation import INTERVAL
 
 
 @mt.jit

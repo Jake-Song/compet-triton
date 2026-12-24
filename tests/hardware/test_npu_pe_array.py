@@ -10,8 +10,7 @@ import pytest
 from mininpu import NPUSimulator, PEUpdate, Program
 import minitriton as mt
 from minitriton.npu.mlir import verify_npu_ir
-
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+from tests.simulation import INTERVAL, replay_interval
 
 
 FLOWS = ("output_stationary", "weight_stationary")
@@ -210,16 +209,16 @@ def test_explicit_tile_dot_uses_the_same_array(flow):
 
 
 @pytest.mark.parametrize("flow", FLOWS)
-@pytest.mark.usefixtures("interval_autotune")
 def test_cost_model_matches_all_executed_candidates(flow):
     hw = mt.NPUMatMulHWConfig(mxu_dim=4, pe_dataflow=flow)
     kernel = mt.compile_npu_matmul(17, 14, 19, hw=hw, tail_policy="shrink", autotune=True)
     assert len(kernel.autotune_results) == len(kernel.cost_candidates) == 108
     for trial in kernel.autotune_results:
-        assert trial.stats.pe_dataflow == flow
+        replay = replay_interval(kernel, trial.candidate)
+        assert replay.pe_dataflow == trial.stats.pe_dataflow == flow
         for field in ("mxu_compute_cycles", "mxu_tiles", "pe_wavefront_cycles", "pe_preload_cycles",
                       "total_cycles"):
-            assert getattr(trial.candidate, field) == getattr(trial.stats, field), field
+            assert getattr(trial.candidate, field) == getattr(replay, field), field
 
 
 @pytest.mark.parametrize("m,k,expected", [(32, 8, (88, 54)), (8, 32, (46, 120))])

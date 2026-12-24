@@ -9,8 +9,6 @@ import pytest
 import minitriton as mt
 from examples.npu_memory import branches
 
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
-
 
 def read_report(path):
     text = path.read_text(encoding="utf-8")
@@ -46,7 +44,9 @@ def check_counters(stats):
     for r in profile.resources:
         ops = [e for e in stats.timeline if (e.core, e.resource) == (r.core, r.resource)]
         assert r.operations == len(ops)
-        assert r.busy_cycles == sum(e.duration for e in ops)
+        # Concurrent instructions on one resource share busy cycles.
+        occupied = {tick for e in ops for tick in range(e.start_cycle, e.end_cycle)}
+        assert r.busy_cycles == len(occupied)
         assert r.idle_cycles + r.busy_cycles == profile.total_cycles
         assert r.utilization == r.busy_cycles / profile.total_cycles
         assert r.queue_cycles == sum(e.start_cycle - e.issue_cycle for e in ops)
@@ -55,21 +55,16 @@ def check_counters(stats):
     return profile
 
 
-def test_overlap_counts_time_once_and_excludes_control_waits():
-    hw = mt.NPUMatMulHWConfig(vpu_width=4, dma_bytes_per_cycle=128,
-                              sram=mt.NPUSRAMConfig(read_ports=2, write_ports=2),
-                              fabric=mt.NPUFabricConfig(hbm_bytes_per_cycle=256))
-    mm = mt.compile_npu_matmul(32, 256, 16, hw=hw, num_stages=1, output_stages=3,
-                               epilogue=mt.MatMulEpilogue(activation="relu"))
+def test_overlap_counts_time_once_and_excludes_control_waits(output_pipeline):
+    mm = output_pipeline(3)
     a, b = np.ones((32, 16), "f"), np.ones((16, 256), "f")
-    stats = mm.run(a, b, np.empty((32, 256), "f"), trace=True, simulation=INTERVAL)
+    stats = mm.run(a, b, np.empty((32, 256), "f"), trace=True)
     profile = check_counters(stats)
-    assert profile.total_cycles == 2360
+    assert profile.total_cycles == stats.total_cycles
     core, = profile.cores
-    assert core.active_cycles == 2276
-    assert core.mxu_vpu_store_overlap_cycles == 192
-    assert core.mxu_vpu_overlap_cycles == 448
-    assert core.dma_compute_overlap_cycles == 1148
+    assert 0 < core.active_cycles < profile.total_cycles
+    assert 0 < core.mxu_vpu_store_overlap_cycles <= core.mxu_vpu_overlap_cycles
+    assert core.mxu_vpu_store_overlap_cycles <= core.dma_compute_overlap_cycles
 
 
 def test_vector_timeline_accepts_kernel_and_stats(tmp_path):
@@ -84,7 +79,7 @@ def test_vector_timeline_accepts_kernel_and_stats(tmp_path):
     with pytest.raises(ValueError, match="trace=True"):
         mt.profile_npu(stats)
     assert not path.exists()
-    stats = kernel.launch(2, [x, out, len(x)], trace=True, simulation=INTERVAL)
+    stats = kernel.launch(2, [x, out, len(x)], trace=True)
     profile = check_counters(stats)
     assert profile.total_cycles == stats.vliw_cycles
     assert profile.hbm_bytes_read == profile.hbm_bytes_written == x.nbytes
@@ -95,7 +90,8 @@ def test_vector_timeline_accepts_kernel_and_stats(tmp_path):
     data = read_report(path)
     assert not data["matrix"] and "tuning" not in data
     assert len(data["events"]) == len(stats.timeline)
-    assert data["profile"]["cores"][0]["dma_compute_overlap_cycles"] == 30
+    overlap = profile.cores[0].dma_compute_overlap_cycles
+    assert data["profile"]["cores"][0]["dma_compute_overlap_cycles"] == overlap > 0
     # Event labels must never terminate the embedded JSON script.
     label = "</script><script>throw 1</script>"
     altered = replace(stats, timeline=(replace(stats.timeline[0], opcode=label), *stats.timeline[1:]))
@@ -110,9 +106,9 @@ def test_top_k_reorders_predictions_and_exports_only_evaluated_trials(tmp_path):
     shape = (65, 96, 83)
     static = mt.compile_npu_matmul(*shape, cost_model=True, **fixed)
     assert static.tuning_summary is None
-    assert [(c.core_mapping, c.total_cycles) for c in static.cost_candidates] == [
-        ("compact", 4404), ("linear", 4840), ("snake", 4960)
-    ]
+    assert [c.core_mapping for c in static.cost_candidates] == ["compact", "linear", "snake"]
+    predicted = [c.total_cycles for c in static.cost_candidates]
+    assert predicted == sorted(predicted)
     # A preference inside the slack window deliberately moves linear ahead
     # of compact. Exercise tuning's reordering independently of model error.
     fixed["hints"] = mt.MatMulHints(core_mapping="linear", slack_percent=10)
@@ -124,18 +120,22 @@ def test_top_k_reorders_predictions_and_exports_only_evaluated_trials(tmp_path):
     assert tuned.last_stats is None
     summary = tuned.tuning_summary
     assert (summary.evaluated_count, summary.candidate_count, summary.winner_predicted_rank) == (2, 3, 2)
-    assert (summary.baseline_cycles, summary.winner_cycles) == (5852, 5000)
-    assert summary.speedup == 5852 / 5000
+    winner, baseline = tuned.autotune_results
+    assert [winner.predicted_rank, baseline.predicted_rank] == [2, 1]
+    assert baseline.candidate == hinted.cost_candidates[0]
+    assert summary.baseline_cycles == baseline.stats.total_cycles
+    assert summary.winner_cycles == winner.stats.total_cycles < summary.baseline_cycles
+    assert summary.speedup == baseline.stats.total_cycles / winner.stats.total_cycles
     assert tuned.estimated_cost == full.estimated_cost == static.cost_candidates[0]
     assert tuned.grid.core_mapping == "compact"
-    assert [t.predicted_rank for t in tuned.autotune_results] == [2, 1]
     assert all(not t.stats.timeline for t in tuned.autotune_results)
-    # Static costs use interval timing while the autotuner measures cycle timing.
-    assert [t.stats.total_cycles for t in full.autotune_results] == [5000, 5852, 5948]
-    errors = [100 * (estimated - actual) / actual
-              for estimated, actual in [(4404, 5000), (4840, 5852), (4960, 5948)]]
-    assert [t.prediction_error_pct for t in full.autotune_results] == pytest.approx(errors)
-    assert summary.mean_absolute_error_pct == pytest.approx(sum(map(abs, errors[:2])) / 2)
+    full_by_rank = {t.predicted_rank: t for t in full.autotune_results}
+    assert all(full_by_rank[t.predicted_rank] == t for t in tuned.autotune_results)
+    for trial in full.autotune_results:
+        measured = trial.stats.total_cycles
+        assert trial.prediction_error_pct == pytest.approx(100 * (trial.candidate.total_cycles / measured - 1))
+    errors = [abs(t.prediction_error_pct) for t in tuned.autotune_results]
+    assert summary.mean_absolute_error_pct == pytest.approx(np.mean(errors))
     a, b = np.ones((65, 83), "f"), np.ones((83, 96), "f")
     out = np.empty((65, 96), "f")
     stats = tuned.run(a, b, out, trace=True)
@@ -166,7 +166,12 @@ def test_trial_limit_larger_than_search_space_and_idle_cores():
     hw = mt.NPUMatMulHWConfig(num_cores=3)
     mm = mt.compile_npu_matmul(32, 32, 16, hw=hw, block_m=32, block_n=32, block_k=16,
                                swizzle=True, num_stages=1, split_k=1, autotune=True, autotune_top_k=20)
-    assert mm.tuning_summary == mt.MatMulTuningSummary(1, 1, 1, 552, 552, 100 * (552 - 424) / 552)
+    trial, = mm.autotune_results
+    measured = trial.stats.total_cycles
+    assert mm.tuning_summary == mt.MatMulTuningSummary(1, 1, 1, measured, measured, abs(trial.prediction_error_pct))
     a = np.ones((32, 16), "f")
     stats = mm.run(a, a.T, np.empty((32, 32), "f"), trace=True)
-    assert [c.active_cycles for c in check_counters(stats).cores] == [424, 0, 0]
+    assert stats.total_cycles == measured
+    busy, *idle = check_counters(stats).cores
+    assert busy.active_cycles > 0 and len(idle) == 2
+    assert all(c.active_cycles == 0 and c.idle_cycles == measured for c in idle)

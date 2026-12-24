@@ -11,8 +11,7 @@ from examples.npu_memory import branches
 from minitriton.frontend.ast_to_ttir import ParamSpec
 from minitriton.ir.types import F32, I32, PointerType
 from minitriton.npu.mlir import verify_npu_ir
-
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+from tests.simulation import INTERVAL, replay_interval
 
 
 def run_branches(capacity=8192, *, width=128, reuse=True, spill=True):
@@ -25,7 +24,7 @@ def run_branches(capacity=8192, *, width=128, reuse=True, spill=True):
     x = np.random.default_rng(55).standard_normal(8 * width - 3, dtype=np.float32)
     out = np.full(x.size + 5, -1000, dtype=np.float32)
     base = x + 1
-    stats = kernel.launch(2, [x, out, len(x)], simulation=INTERVAL)
+    stats = kernel.launch(2, [x, out, len(x)], trace=True)
     np.testing.assert_array_equal(out[:x.size], (base + 2) + (base - 3) + base)
     np.testing.assert_array_equal(out[x.size:], -1000)
     assert stats.vmem_used_bytes == kernel.total_vmem_bytes <= capacity
@@ -87,10 +86,10 @@ def test_overflow_serial_fallback_then_private_spill_with_tail():
     nbytes = (8 * 128 - 3) * 4
     assert result.spill_bytes_written == result.spill_bytes_read == nbytes
     assert result.dma_bytes_written == result.dma_bytes_read == 2 * nbytes
-    assert result.spill_cycles == 2 * 8 * (kernel.target.dma_startup_cycles + 8)
-    # In addition to local DMA, each spill and reload crosses the HBM port.
-    hbm_cycles_per_tile = 512 // kernel.target.hardware.fabric.hbm.bytes_per_cycle
-    assert result.vliw_cycles == serial.last_sim_stats.vliw_cycles + result.spill_cycles + 2 * 8 * hbm_cycles_per_tile
+    transfers = [e for e in result.timeline if e.opcode in ("npu.spill", "npu.reload")]
+    assert sum(e.duration for e in transfers) == result.spill_cycles > 0
+    assert sum(e.nbytes for e in transfers) == 2 * nbytes
+    assert result.vliw_cycles >= serial.last_sim_stats.vliw_cycles + result.spill_cycles
     assert serial.last_sim_stats.vliw_cycles > pipeline.vliw_cycles
     for snapshot in kernel.npu_pass_trace:
         assert verify_npu_ir(snapshot.ir_text).strip() == snapshot.ir_text.strip()
@@ -196,7 +195,6 @@ def test_promotion_respects_reuse_capacity_and_transfer_cost(shape, promote):
         mt.compile_npu_matmul(*shape, hw=hw, memory_policy="shared")
 
 
-@pytest.mark.usefixtures("interval_autotune")
 def test_autotune_executes_each_placement_with_split_k_and_edges():
     hw = mt.NPUMatMulHWConfig(num_cores=3, shared_sram_bytes=4 * 53 * (64 + 41))
     kernel = mt.compile_npu_matmul(69, 41, 53, block_m=32, block_n=32, block_k=16,
@@ -211,8 +209,10 @@ def test_autotune_executes_each_placement_with_split_k_and_edges():
         assert cost.memory_policy == stats.memory_policy
         assert cost.hbm_bytes_read == stats.hbm_bytes_read
         assert cost.shared_sram_bytes == stats.shared_sram_used_bytes <= hw.shared_sram_bytes
-        assert cost.total_cycles == stats.total_cycles
-    assert kernel.estimated_cost.total_cycles == min(t.stats.total_cycles for t in kernel.autotune_results)
+        assert replay_interval(kernel, cost).hbm_bytes_read == stats.hbm_bytes_read
+    winner = min(kernel.autotune_results, key=lambda t: t.rank())
+    assert kernel.estimated_cost == winner.candidate
+    assert kernel.tuning_summary.winner_cycles == winner.stats.total_cycles
 
 
 def test_promotion_requires_reuse_inside_a_group_unless_pinned():

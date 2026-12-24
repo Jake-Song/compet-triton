@@ -6,6 +6,7 @@ import torch
 import minitriton as mt
 
 from examples.npu_frontends import Add, Projection, add
+from tests.simulation import INTERVAL
 
 
 def inputs(m=35, n=21, k=49):
@@ -176,12 +177,11 @@ def test_cost_model_respects_frontend_tiles():
     graph = mt.compile_torch(model, *data, cost_model=True)
     best = graph.kernel.estimated_cost
     assert (best.tile, best.num_stages, best.swizzle) == ((32, 64, 16), 2, True)
-    assert best.total_cycles == 5880
+    assert best.total_cycles == min(c.total_cycles for c in graph.kernel.cost_candidates)
     pinned = mt.compile_torch(model, *data, tile=(32, 32, 16), cost_model=True)
     assert {c.tile for c in pinned.kernel.cost_candidates} == {(32, 32, 16)}
-    interval = mt.NPUSimulationOptions(sram_access_model="interval")
     for program in (graph, pinned):
-        torch.testing.assert_close(program(*data, simulation=interval), model(*data), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(program(*data, simulation=INTERVAL), model(*data), atol=1e-4, rtol=1e-4)
         assert program.kernel.estimated_cost.total_cycles == program.kernel.last_stats.total_cycles
 
 

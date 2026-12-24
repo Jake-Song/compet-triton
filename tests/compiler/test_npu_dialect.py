@@ -101,11 +101,10 @@ def test_vector_reuse_is_decided_in_mlir():
         np.testing.assert_allclose(out, np.maximum(x * y + b, 0.0), atol=1e-6)
 
 
-def test_cli_and_in_process_compiler_share_the_same_dialect():
-    from pathlib import Path
+def test_cli_and_in_process_compiler_share_the_same_dialect(pytestconfig):
     import subprocess
 
     source = mt.compile_npu_matmul(17, 31, 23).npuir
-    driver = Path(__file__).resolve().parents[1] / "build/npu/npu-opt"
+    driver = pytestconfig.rootpath / "build/npu/npu-opt"
     result = subprocess.run([driver], input=source, text=True, capture_output=True, check=True)
     assert result.stdout == verify_npu_ir(source)

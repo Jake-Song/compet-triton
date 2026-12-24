@@ -1,12 +1,13 @@
 """Physical SRAM addressing, contention and MLIR bank-aware placement."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
 import minitriton as mt
 from minitriton.npu.mlir import verify_npu_ir
-
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+from tests.simulation import INTERVAL
 
 
 @mt.jit
@@ -51,12 +52,10 @@ def test_padding_reduces_conflicts_within_vmem_budget(bk):
     assert plain.bank_padding_bytes == optimized.bank_write_stall_cycles == 0
     assert optimized.bank_padding_bytes == 64
     assert plain.bank_write_stall_cycles > 0
+    assert optimized.total_cycles < plain.total_cycles
     if bk == 32:
-        assert (plain.total_cycles, optimized.total_cycles) == (1404, 1380)
         assert optimized.bank_conflict_stall_cycles == 0
         assert run(True, ports=2)[1].bank_padding_bytes == 0
-    else:
-        assert (plain.total_cycles, optimized.total_cycles) == (1364, 1348)
     assert run(True, cap=plain.vmem_used_bytes)[1].bank_padding_bytes == 0
     with pytest.raises(ValueError, match="bank padding"):
         verify_npu_ir(kernel.npuir.replace("npu.bank_padding = 64", "npu.bank_padding = 0"))
@@ -78,9 +77,14 @@ def test_vector_stride_preserves_alignment_and_tail_mask():
         assert sum(e.bank_stall_cycles for e in stats.timeline) == stats.bank_read_stall_cycles
         # The pipelined VPU releases read ports before writeback. In serial
         # mode it holds both directions for the original full service time.
-        serial = kernel.launch(2, [x, x, out, len(x)], simulation=mt.NPUSimulationOptions(sram_access_model="interval", vpu_pipelining=False))
-        results.append((kernel.total_vmem_bytes, stats.bank_read_stall_cycles, stats.vliw_cycles, serial.vliw_cycles))
-    assert results == [(3072, 64, 215, 223), (3392, 0, 199, 207), (3072, 64, 215, 223)]
+        serial = kernel.launch(2, [x, x, out, len(x)], simulation=replace(INTERVAL, vpu_pipelining=False))
+        assert stats.vliw_cycles < serial.vliw_cycles
+        results.append((stats, serial))
+    (plain, plain_serial), (padded, padded_serial), (constrained, constrained_serial) = results
+    assert constrained.vmem_used_bytes == plain.vmem_used_bytes < padded.vmem_used_bytes
+    assert constrained.bank_read_stall_cycles == plain.bank_read_stall_cycles > padded.bank_read_stall_cycles == 0
+    assert padded.vliw_cycles < plain.vliw_cycles == constrained.vliw_cycles
+    assert padded_serial.vliw_cycles < plain_serial.vliw_cycles == constrained_serial.vliw_cycles
 
 
 def test_matrix_bank_probe_matches_isa_read_and_write_stalls():

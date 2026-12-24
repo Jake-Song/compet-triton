@@ -9,8 +9,8 @@ import pytest
 import minitriton as mt
 from mininpu import NPUSimulator, Program
 from minitriton.profiler import _add
+from tests.simulation import INTERVAL
 
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
 
 FLAGS = ("hbm_contention", "noc_contention", "sram_bank_conflicts", "sram_port_contention")
 

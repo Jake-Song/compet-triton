@@ -129,4 +129,4 @@ for settings in ({}, {"autotune_top_k": 4}):
 비교할 때는 형상, 자료형, 입력, 칩을 고정하고 선택된 타일, Split-K, VMEM 점유량, HBM 전송량과 가상 사이클을 기록한다.
 `kernel.tuning_summary`의 `speedup`은 정적 순위 1위와 튜닝 승자의 실행 사이클 비율이다. 위 예제의 첫 번째 기본 설정과 비교하려면 두 실행의 `stats.total_cycles`를 직접 나눈다.
 
-[공통 정책 테스트](../tests/test_npu_target.py) · [GEMM 옵션 테스트](../tests/test_minitriton_matmul_opts.py) · [출력 파이프라인 테스트](../tests/test_npu_output_pipeline.py)
+[공통 정책 테스트](../tests/compiler/test_npu_target.py) · [GEMM 옵션 테스트](../tests/compiler/test_minitriton_matmul_opts.py) · [출력 파이프라인 테스트](../tests/hardware/test_npu_output_pipeline.py)

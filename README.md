@@ -33,6 +33,21 @@ make -C minitriton/npu/mlir
 .venv/bin/python -m pytest
 ```
 
+### 테스트 실행
+
+전체 테스트는 저장소 루트에서 `.venv/bin/python -m pytest`로 실행합니다. 예를 들어 하드웨어와 타이밍만 확인하려면 `.venv/bin/python -m pytest tests/hardware tests/timing`을 사용하세요.
+
+| 디렉터리 | 검증 범위 |
+|---|---|
+| [frontend](tests/frontend/) | MiniTriton DSL과 PyTorch 모델 변환 |
+| [compiler](tests/compiler/) | MLIR 패스, 타일 선택, 정적 비용과 자동 튜닝 |
+| [correctness](tests/correctness/) | 수치 정확성, ISA와 바이너리 재실행 |
+| [hardware](tests/hardware/) | MXU, VPU, SRAM, DMA와 코어 간 통신 |
+| [timing](tests/timing/) | 실행 옵션, 자원 경합, 의존성 및 사이클별 전송 |
+| [profiler](tests/profiler/) | 성능 카운터, 타임라인과 웹 프로파일러 |
+
+기능 테스트는 기본 `cycle` 모델로 실행합니다. 구간 모델의 시간 규칙과 정적 비용을 대조할 때는 [공통 설정](tests/simulation.py)의 `INTERVAL`을 명시합니다. 자동 튜닝은 기본 모델로 실행한 뒤 각 후보를 같은 설정으로 고정하고 구간 모델에서 별도로 검증합니다.
+
 ## PyTorch 모델과 MiniTriton 커널
 
 Transformer 추론을 목표로 행렬곱·벡터·명시적 타일이 [하나의 장치 설정](docs/npu_hardware_spec.md)을 사용합니다.
@@ -83,7 +98,7 @@ print(program.npuir)   # 한 함수에 연결된 두 npu.matmul
 ### 단일 커널의 스케줄 확인
 
 [두 프런트엔드 예제](examples/npu_frontends.py)는 같은 벡터 덧셈의 출력과 메모리 계획을 비교합니다.
-[지원 범위](docs/npu_implementation_status.md#l2)와 [패스별 검증 테스트](tests/test_minitriton_frontends.py)도 참고하세요.
+[지원 범위](docs/npu_implementation_status.md#l2)와 [패스별 검증 테스트](tests/frontend/test_minitriton_frontends.py)도 참고하세요.
 
 ```python
 import torch
@@ -128,7 +143,7 @@ print(kernel.last_sim_stats)
 ```bash
 make -C minitriton/npu/mlir
 .venv/bin/python -m examples.npu_tiling
-.venv/bin/python -m pytest tests/test_npu_tiling.py
+.venv/bin/python -m pytest tests/compiler/test_npu_tiling.py
 ```
 
 ```python
@@ -155,7 +170,7 @@ VMEM 용량을 줄이면서 버퍼 재사용, 직렬 실행, HBM 스필이 필�
 ```bash
 make -C minitriton/npu/mlir
 .venv/bin/python -m examples.npu_memory
-.venv/bin/python -m pytest tests/test_npu_memory.py
+.venv/bin/python -m pytest tests/hardware/test_npu_memory.py
 ```
 
 벡터는 `NPUTargetConfig(allow_spill=True)`로 용량 초과 시 재배치와 스필을 허용합니다.
@@ -225,7 +240,7 @@ print(critical_path(stats.timeline, wait.event_id))  # 실행 시작부터 해�
 ```bash
 make -C minitriton/npu/mlir
 .venv/bin/python -m examples.npu_profile
-.venv/bin/python -m pytest tests/test_npu_profile.py
+.venv/bin/python -m pytest tests/profiler/test_npu_profile.py
 ```
 
 `build/npu/matrix.html`과 `build/npu/vector.html`을 브라우저에서 열면 타일·블록별 실행 구간과

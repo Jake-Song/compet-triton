@@ -10,8 +10,7 @@ import minitriton as mt
 from examples.flash_attention import flash_attention_tiled
 from mininpu import Program
 from minitriton.profiler import _add
-
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+from tests.simulation import INTERVAL
 
 
 @mt.jit

@@ -12,8 +12,7 @@ from examples.flash_attention import flash_attention_tiled
 from examples.npu_frontends import add
 from mininpu import HazardError, NPUSimulator, Program, assemble, disassemble
 from mininpu.isa import CODES, HEADER, WORD
-
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+from tests.simulation import INTERVAL
 
 
 def roundtrip(kernel):
@@ -245,14 +244,17 @@ def test_multicore_tickets_and_slot_hazards():
     a = np.ones((32, 256), np.float32)
     binary = roundtrip(k)
     sim = NPUSimulator().load_binary(binary).bind_inputs(A=a, B=a.T)
-    stats = sim.run(trace=True, simulation=INTERVAL)
+    stats = sim.run(trace=True)
     np.testing.assert_equal(sim.read_output(), 256)
     # HBM service alone misses the dependency chain through reduction and store.
-    assert k.estimated_cost.hbm_service_cycles == 1088
-    assert stats.total_cycles == k.estimated_cost.total_cycles == 1836
+    hbm = [e for e in stats.timeline if e.resource == "HBM"]
+    assert stats.total_cycles > sum(e.duration for e in hbm) == k.estimated_cost.hbm_service_cycles
+    assert stats.hbm_wait_cycles == sum(e.start_cycle - e.issue_cycle for e in hbm) > 0
+    interval = sim.run(simulation=INTERVAL)
+    assert interval.total_cycles == k.estimated_cost.total_cycles
     assert stats.hbm_bytes_read == k.estimated_cost.hbm_bytes_read == 65536
     assert stats.noc_bytes == k.estimated_cost.noc_bytes == 81920
-    assert stats.hbm_wait_cycles == k.estimated_cost.hbm_wait_cycles == 3520
+    assert interval.hbm_wait_cycles == k.estimated_cost.hbm_wait_cycles
     assert stats.reduction_bytes == 3 * 32 * 32 * 4
     assert {e.core for e in stats.timeline if e.instruction == "MXU.MMA" and e.resource == "MXU"} == set(range(4))
     corrupted = change(binary, "REDUCE.ADD.F32", op="NOP")

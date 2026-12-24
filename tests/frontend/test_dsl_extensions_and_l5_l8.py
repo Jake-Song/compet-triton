@@ -10,8 +10,7 @@ from examples.flash_attention import flash_attention_tiled
 import minitriton as mt
 import minitriton.language as tl
 from minitriton.npu.mlir import verify_npu_ir
-
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+from tests.simulation import INTERVAL
 
 
 # ---------------------------------------------------------------------------

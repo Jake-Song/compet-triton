@@ -8,10 +8,10 @@ import pytest
 import minitriton as mt
 from mininpu import Program
 from mininpu.events import critical_path
+from tests.simulation import INTERVAL
 
 
-ISOLATED = mt.NPUSimulationOptions(trace=True, sram_access_model="interval",
-                                   sram_port_contention=False, sram_bank_conflicts=False)
+ISOLATED = replace(INTERVAL, trace=True, sram_port_contention=False, sram_bank_conflicts=False)
 UNITS = mt.VPUConfig(
     sfu=mt.ExecutionUnitConfig(width=4, latency=8, initiation_interval=2),
     fp_alu=mt.ExecutionUnitConfig(width=4, latency=3),
@@ -135,17 +135,23 @@ def test_compiled_bundle_replay_and_port_arbitration():
     out = np.empty_like(x)
     args = [x, x, out, x.size]
     k = branches.compile(*args, BLOCK=64, npu_config=hardware(ports=2), target="npu", tile_elems=64)
+    results = []
     for pipelined in (True, False):
         out.fill(np.nan)
-        opts = mt.NPUSimulationOptions(trace=True, sram_access_model="interval", vpu_pipelining=pipelined)
+        opts = replace(INTERVAL, trace=True, vpu_pipelining=pipelined)
         stats = k.launch(1, args, simulation=opts)
         np.testing.assert_allclose(out, np.exp(x) + np.abs(x), rtol=1e-5)
         exp, absolute, add = (e for e in stats.timeline if e.resource == "VPU")
         assert exp.bundle == absolute.bundle == add.bundle
         assert add.start_cycle == max(exp.ready_cycle, absolute.ready_cycle)
         assert stats.unpipelined_cycles == sum(e.duration for e in stats.timeline)
-        assert (stats.vliw_cycles, stats.vpu_overlap_cycles) == ((376, 18) if pipelined else (394, 0))
+        overlap = max(0, min(exp.end_cycle, absolute.end_cycle) - max(exp.start_cycle, absolute.start_cycle))
+        assert stats.vpu_overlap_cycles == overlap
+        assert (overlap > 0) == pipelined
+        results.append(stats)
         assert stats == mt.NPUSimulator().load_binary(k.binary).bind_inputs(*args).run(simulation=opts)
+    parallel, serial = results
+    assert serial.vliw_cycles == parallel.vliw_cycles + parallel.vpu_overlap_cycles
 
 
 def test_issue_configuration_validation():

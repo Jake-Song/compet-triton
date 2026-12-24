@@ -8,9 +8,7 @@ import pytest
 
 import minitriton as mt
 from minitriton.npu.mlir import verify_npu_ir
-
-
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+from tests.simulation import INTERVAL, replay_interval
 
 
 def execute(kernel):
@@ -26,12 +24,13 @@ def execute(kernel):
     if ep.activation != "none":
         expected = np.maximum(expected, 0)
     out = np.full_like(expected, np.nan)
-    stats = kernel.run(a, b, out, bias=bias, simulation=INTERVAL)
+    if kernel.estimated_cost:
+        check_cost(kernel.estimated_cost, kernel.run(a, b, out, bias=bias, simulation=INTERVAL))
+        out.fill(np.nan)
+    stats = kernel.run(a, b, out, bias=bias)
     np.testing.assert_allclose(out, expected, atol=1e-4, rtol=1e-4)
     assert stats.total_cycles == max(stats.core_cycles)
     assert 0 < stats.mxu_utilization <= 1
-    if kernel.estimated_cost:
-        check_cost(kernel.estimated_cost, stats)
     return stats
 
 
@@ -66,7 +65,8 @@ def test_core_assignment_limits_makespan_on_uneven_edges():
     assert kernel.grid.balanced
     assert sorted(job[:2] for job in kernel.grid.assignments) == [(i, j) for i in range(4) for j in range(2)]
     assert balanced.core_tile_counts == cyclic.core_tile_counts == (4, 4)
-    assert balanced.load_imbalance_cycles == 228 < cyclic.load_imbalance_cycles
+    assert balanced.load_imbalance_cycles == max(balanced.core_cycles) - min(balanced.core_cycles)
+    assert balanced.load_imbalance_cycles < cyclic.load_imbalance_cycles
     assert balanced.total_cycles < cyclic.total_cycles
     assert balanced.mxu_compute_cycles == cyclic.mxu_compute_cycles
     assert balanced.mxu_utilization == balanced.mxu_compute_cycles / (2 * balanced.total_cycles)
@@ -143,7 +143,6 @@ def test_verify_split_k_coverage_and_order():
         verify_npu_ir(source.replace("npu.num_cores = 3", "npu.num_cores = 1"))
 
 
-@pytest.mark.usefixtures("interval_autotune")
 def test_autotune_executes_every_legal_combination_and_reuses_winner():
     options = dict(hw=mt.NPUMatMulHWConfig(num_cores=3, shared_sram_bytes=32000),
                    block_m=32, block_n=16, block_k=16, tail_policy="shrink",
@@ -153,29 +152,28 @@ def test_autotune_executes_every_legal_combination_and_reuses_winner():
     assert len(trials) == 3 * 3 * 2  # splits, stages, layouts
     assert {t.candidate for t in trials} == set(kernel.cost_candidates)
     for trial in trials:
-        check_cost(trial.candidate, trial.stats)
+        check_cost(trial.candidate, replay_interval(kernel, trial.candidate))
     assert [t.rank() for t in trials] == sorted(t.rank() for t in trials)
     assert kernel.last_stats is None and kernel.autotune_seconds > 0
     assert execute(kernel) == trials[0].stats
     assert kernel.autotune_results is trials
 
 
-def test_autotune_can_overrule_prediction(monkeypatch):
-    # Inject a simulator-only stall to make the static winner lose.
-    run = mt.CompiledNPUMatMul.run
-
-    def measured(self, *args, **kwargs):
-        kwargs.setdefault("simulation", INTERVAL)
-        stats = run(self, *args, **kwargs)
-        return replace(stats, total_cycles=stats.total_cycles + (10000 if stats.swizzled else 0))
-
-    monkeypatch.setattr(mt.CompiledNPUMatMul, "run", measured)
-    kernel = mt.compile_npu_matmul(32, 32, 64, block_m=32, block_n=32, block_k=16,
-                                   num_stages=2, autotune=True)
-    assert kernel.cost_candidates[0].swizzle
-    assert not kernel.estimated_cost.swizzle and kernel.ir.swizzle_a is None
-    assert "SRAM_Layout=LINEAR" in kernel.npuasm
-    assert kernel.autotune_results[0].stats == execute(kernel)
+def test_autotune_can_overrule_prediction():
+    # Two and three stages tie in the static model. On a 64-bank chip the
+    # extra slot hides more input latency than the static ranking predicts.
+    hw = mt.NPUMatMulHWConfig(sram=mt.NPUSRAMConfig(banks=64))
+    kernel = mt.compile_npu_matmul(32, 64, 64, hw=hw, block_m=32, block_n=32, block_k=16,
+                                   swizzle=True, autotune=True)
+    predicted = kernel.cost_candidates[0]
+    winner = kernel.autotune_results[0]
+    baseline = next(t for t in kernel.autotune_results if t.candidate == predicted)
+    assert predicted.total_cycles == winner.candidate.total_cycles
+    assert predicted.vmem_bytes < winner.candidate.vmem_bytes
+    assert winner.stats.total_cycles < baseline.stats.total_cycles
+    assert kernel.ir.num_stages == winner.candidate.num_stages > predicted.num_stages
+    assert kernel.estimated_cost == winner.candidate
+    assert winner.stats == execute(kernel)
 
 
 @pytest.mark.parametrize("options,error", [

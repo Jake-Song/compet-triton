@@ -6,8 +6,7 @@ import pytest
 import minitriton as mt
 from minitriton.npu.matmul_npu import MatMulEpilogue
 from minitriton.npu.mlir import verify_npu_ir
-
-INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+from tests.simulation import INTERVAL
 
 
 def check_cost(cost, stats):

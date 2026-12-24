@@ -33,7 +33,7 @@
 `False`는 코어당 VPU 한 곳에서 명령을 순서대로 완료하며 구간 모델에서 포트 경합을 켜면 읽기와 쓰기 포트를 명령 전체 구간에 예약한다. 사이클 모델에서는 직렬로 발행해도 실제 전송 사이클에 포트를 사용한다.
 두 모드 모두 유닛별 명령 처리 시간과 네 가지 경합 옵션을 유지한다. 바이너리의 `control.vpu_issue_width`는 바뀌지 않는다.
 
-[벡터 실행 테스트](../tests/test_npu_vector_pipeline.py)는 구간 모델로 같은 바이너리에서 64원소 `exp(x) + abs(y)`를 계산한다. 뱅크당 읽기·쓰기 포트 각 2개, 발행 폭 2, SFU와 FP ALU 각 4레인이다.
+[벡터 실행 테스트](../tests/hardware/test_npu_vector_pipeline.py)는 구간 모델로 같은 바이너리에서 64원소 `exp(x) + abs(y)`를 계산한다. 뱅크당 읽기·쓰기 포트 각 2개, 발행 폭 2, SFU와 FP ALU 각 4레인이다.
 직렬 모드는 394사이클이 걸린다. 파이프라인을 켜면 EXP와 ABS가 212사이클에 함께 시작하고 ADD가 두 입력을 모두 받은 250사이클에 시작해 전체 실행이 376사이클에 끝난다.
 
 <a id="sram-cycle"></a>
@@ -74,7 +74,7 @@ options = mt.NPUSimulationOptions(
 
 #### FlashAttention 비교
 
-[검증 커널](../tests/test_npu_sram_cycle.py)은 Q 17×32, K와 V 49×32, BM=BN=16이며 VPU 명령 188개를 실행한다. 첫 표에서는 `mxu_input_model="interval", dma_access_model="interval"`로 고정하고 같은 바이너리에서 VPU 시간 모델, 포트와 발행 폭을 바꿨다. 아래 수치는 가상 사이클이다.
+[검증 커널](../tests/timing/test_npu_sram_cycle.py)은 Q 17×32, K와 V 49×32, BM=BN=16이며 VPU 명령 188개를 실행한다. 첫 표에서는 `mxu_input_model="interval", dma_access_model="interval"`로 고정하고 같은 바이너리에서 VPU 시간 모델, 포트와 발행 폭을 바꿨다. 아래 수치는 가상 사이클이다.
 
 | 뱅크당 읽기·쓰기 포트 | 구간 모델 발행 폭 2 | 사이클 모델 직렬 | 사이클 모델 발행 폭 1 | 사이클 모델 발행 폭 2 | 폭 2의 동시 발행 추가 명령 수 |
 |---|---:|---:|---:|---:|---:|
@@ -125,7 +125,7 @@ NoC의 홉 수, 홉 지연과 전송 시간도 유지된다. DMA 채널·큐 한
 `stats.contention`은 실행에 적용된 네 값을 보여 준다. `hbm_wait_cycles`, `link_wait_cycles`, `port_stall_cycles`는 요청별 대기의 합이다.
 같은 시간에 여러 요청이 대기할 수 있어 이 값들의 합은 총 실행 시간과 다르다. 뱅크 읽기 지연은 GEMM에서 `bank_conflict_stall_cycles`, 벡터에서 `bank_read_stall_cycles`에 기록한다. 쓰기 지연은 `bank_write_stall_cycles`다.
 
-[16개 조합 검증](../tests/test_npu_contention.py) 중 구간 모델로 실행한 4코어 FP32 GEMM(64×64×64) 결과다. 타일은 32×32×16, 입력은 3슬롯, DMA는 2채널, VMEM은 8뱅크다. HBM은 128 B/사이클, 링크는 32 B/사이클로 고정했다.
+[16개 조합 검증](../tests/timing/test_npu_contention.py) 중 구간 모델로 실행한 4코어 FP32 GEMM(64×64×64) 결과다. 타일은 32×32×16, 입력은 3슬롯, DMA는 2채널, VMEM은 8뱅크다. HBM은 128 B/사이클, 링크는 32 B/사이클로 고정했다.
 
 | 켠 항목 | HBM 대기 | 링크 대기 | 뱅크 읽기 지연 | 포트 대기 | 총 사이클 |
 |---|---:|---:|---:|---:|---:|
@@ -258,4 +258,4 @@ Transformer의 Q/K/V 투영처럼 표준 GEMM으로 변환되는 구간에서는
 `exp`가 포함된 [Attention 예제](../examples/flash_attention.py)는 `check_bits=False`로 실행하고 같은 입력의 NumPy 출력과 절대·상대 허용 오차 각각 1e-4로 비교한다.
 기록과 참조 계산은 호스트 시간과 메모리 사용량을 늘릴 수 있다. 큰 배열에서는 모든 PE 갱신을 리스트에 보관하지 않고 콜백에서 필요한 통계만 집계한다.
 
-[실행 옵션 테스트](../tests/test_npu_simulation_options.py) · [PE 배열 테스트](../tests/test_npu_pe_array.py) · [비트 검증 테스트](../tests/test_bit_exact.py) · [프로파일러 테스트](../tests/test_npu_profile.py)
+[실행 옵션 테스트](../tests/timing/test_npu_simulation_options.py) · [PE 배열 테스트](../tests/hardware/test_npu_pe_array.py) · [비트 검증 테스트](../tests/correctness/test_bit_exact.py) · [프로파일러 테스트](../tests/profiler/test_npu_profile.py)
