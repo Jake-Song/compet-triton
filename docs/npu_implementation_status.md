@@ -269,7 +269,7 @@ FlashAttention 전용 명령은 없다.
 [ISA 검증기](../mininpu/isa.py)는 바이너리 길이·명령·분기·루프와 연결된 모델의 엔트리 범위를 확인한다.
 [실행기](../mininpu/native/Machine.cpp)는 대기 전 읽기, 출력 슬롯 조기 재사용 등 실행 중 충돌을 검출한다.
 명시적 타일의 스칼라 값에는 순서대로 레지스터 번호를 부여한다. `register_file.scalar_registers`, `control.instruction_capacity`와 `control.loop_stack_depth`가 양수이면 한도를 검사한다.
-[VPU 실행 유닛](npu_hardware_spec.md#vpu)별 처리 시간과 스칼라·분기·루프 지연을 설정할 수 있다. 서로 다른 VPU 명령의 병렬 발행은 지원하지 않는다.
+[VPU 실행 유닛](npu_hardware_spec.md#vpu)별 처리 시간과 스칼라·분기·루프 지연을 설정할 수 있다. [VPU 발행기](../mininpu/native/VectorPipeline.h)는 유닛별 발행 간격과 VMEM 주소 의존성을 검사하고 코어당 기본 2개까지 순서대로 동시 발행한다. 대기 중인 명령을 추월하지 않는다.
 
 표준 행렬곱은 K 루프를 펼친다. `mt.compile_npu_matmul(32, 32, K)`의 기본 설정은 타일 `32×32×16`, 입력 2슬롯,
 XOR, 단일 코어, 후처리 없음이다. 명령 수는 `len(mininpu.Program.decode(kernel.binary).code)`,
@@ -277,9 +277,9 @@ XOR, 단일 코어, 후처리 없음이다. 명령 수는 `len(mininpu.Program.d
 
 | K | K 타일 수 | 정적 명령 수 | 바이너리 (B) |
 |---:|---:|---:|---:|
-| 128 | 8 | 28 | 6,838 |
-| 512 | 32 | 100 | 21,472 |
-| 2,048 | 128 | 388 | 80,184 |
+| 128 | 8 | 28 | 6,858 |
+| 512 | 32 | 100 | 21,492 |
+| 2,048 | 128 | 388 | 80,204 |
 
 [명시적 타일의 온라인 softmax 테스트](../tests/test_isa.py)는 ISA 루프를 사용해 N=128과 8,192에서 정적 명령 수와 VMEM 사용량이 같다.
 
@@ -303,7 +303,7 @@ PE는 기본적으로 곱셈과 덧셈을 따로 반올림하고 `pe_mac="fma"`�
 PE의 반올림 위치와 K 누산 순서, FP16·BF16 변환, 중간 결과 및 출력의 1비트 오류 검출을 확인한다.
 
 저장소 루트에서 [설치와 빌드](../README.md#설치와-검증)를 마친 뒤 실행한다. Python 3.11.13으로
-CPU용 PyTorch에서 전체 테스트 **456개가 통과**했다. 비트 단위 검증을 다루는 테스트 35개를 포함한다.
+CPU용 PyTorch에서 전체 테스트 **469개가 통과**했다. 비트 단위 검증을 다루는 테스트 35개를 포함한다.
 아래 명령은 전체 테스트와 개별 예제를 실행한다.
 
 ```bash
@@ -475,7 +475,7 @@ K 구간별로 패널을 교체하면서 여러 출력의 부분합을 유지하
 | 경로 | 실행 후 통계 | 해석 시 주의할 점 |
 |---|---|---|
 | [행렬곱 MXU](../mininpu/native/Units.h) | `kernel.last_stats`에서 코어별 완료 시각, 연산과 대기, 합산 비용, HBM 전송량, VMEM과 공유 SRAM 사용량 확인 | `mxu_utilization`은 전체 코어 시간 대비 MXU 연산 시간, `pe_utilization`은 그 연산 시간의 PE 슬롯 중 MAC을 수행한 비율이다. `useful_mac_ratio`로 패딩 영향을 확인한다. |
-| [벡터 VPU](../mininpu/native/Units.h) | `kernel.last_sim_stats`에서 DMA 읽기·쓰기, 입력 재전송, 스필 전송량과 비용, 벡터 연산 수와 사이클 확인. `kernel.memory_plan`에 수명, 최대 동시 사용량, 정렬 여백과 스필 공간 기록 | 번들은 모든 명령이 완료되면 끝난다. 명령 내부 뱅크 지연과 선택적으로 켤 수 있는 유닛 간 SRAM 포트 대기를 따로 집계한다. |
+| [벡터 VPU](../mininpu/native/Units.h) | `kernel.last_sim_stats`에서 DMA 읽기·쓰기, 입력 재전송, 스필 전송량과 비용, 벡터 연산 수와 사이클 확인. `kernel.memory_plan`에 수명, 최대 동시 사용량, 정렬 여백과 스필 공간 기록 | 유닛별 파이프라인에서 독립 명령을 겹쳐 실행한다. 번들은 모든 명령이 완료되면 끝난다. 명령 내부 뱅크 지연과 선택적으로 켤 수 있는 유닛 간 SRAM 포트 대기를 따로 집계한다. |
 | [명시적 타일](../minitriton/conversion/tile_program.py) | `kernel.last_sim_stats`의 실행 프로그램 수, MXU·VPU 사이클, HBM 전송량 | 제어 명령은 발행 기록에 남지만 fetch·decode 비용은 제외한다. |
 | [다단계 모델](../mininpu/stats.py) | `program.kernel.last_sim_stats.stages`에 단계별 통계 기록 | `total_cycles`는 단계별 완료 시간의 합이고 `vmem_used_bytes`는 단계별 최댓값이다. |
 

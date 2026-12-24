@@ -54,7 +54,7 @@ const runs=[], form=el("config");
 let current, serial=0;
 function title(d){
   if(d.raw)return "MiniNPU trace";
-  if(d.config)return d.matrix?"MatMul + ReLU":"Vector Add";
+  if(d.config)return d.matrix?"MatMul + ReLU":d.config.parallel_math?"exp(x) + abs(y)":"Vector Add";
   if(d.matrix)return "MatMul";
   if(d.kind==="graph")return "NPU Graph";
   if(d.kind==="tile")return "Tile Program";
@@ -152,7 +152,8 @@ async function simulate(){
 
 // A CLI --trace file has no simulator counters. Only derive observable lane
 // statistics, keeping them separate from complete profile reports.
-function traceData(events,critical_path,contention){
+function traceData({events,critical_path,profile,contention,vpuPipelining,vpuCoissued,vpuOverlap}){
+  critical_path??=profile?.critical_path;
   const units=new Map(), cores=new Set();
   let total=0;
   const available=new Map();
@@ -173,7 +174,7 @@ function traceData(events,critical_path,contention){
   }
   const resources=Array.from(units.values());
   for(const r of resources)r.idle_cycles=total-r.busy_cycles;
-  return {events,raw:true,contention,profile:{total_cycles:total,resources,critical_path,cores:Array.from(cores,core=>({core}))}};
+  return {events,raw:true,contention,vpuPipelining,vpuCoissued,vpuOverlap,profile:{total_cycles:total,resources,critical_path,cores:Array.from(cores,core=>({core}))}};
 }
 el("open").onclick=()=>el("file").click();
 el("file").onchange=async event=>{
@@ -189,7 +190,7 @@ el("file").onchange=async event=>{
       typeof e.resource==="string"&&typeof e.opcode==="string"&&
       [e.start_cycle,e.end_cycle,e.issue_cycle,e.ready_cycle,e.nbytes,e.bank_stall_cycles].every(Number.isSafeInteger)&&
       e.start_cycle>=0&&e.start_cycle<=e.end_cycle))throw Error();
-    const report=data.profile&&!data.raw?data:traceData(data.events,data.critical_path||data.profile?.critical_path,data.contention);
+    const report=data.profile&&!data.raw?data:traceData(data);
     if(!Number.isSafeInteger(report.profile.total_cycles)||report.profile.total_cycles<=0)throw Error();
     record(report,file.name);
   }catch{error("파일을 열 수 없습니다. MiniTriton 보고서 또는 MiniNPU 이벤트 JSON을 선택하세요.")}
@@ -307,6 +308,12 @@ function renderCounters(d,lanes){
     units.set(e.execution_unit,(units.get(e.execution_unit)??0)+cycles);
   }
   if(units.size)metrics("VPU 계산 합계 (사이클)",[...units]);
+  if(units.size&&d.vpuPipelining!=null){
+    const rows=[["파이프라인",d.vpuPipelining?"켜짐":"꺼짐"],["동시 발행 추가 명령",d.vpuCoissued],
+      ["중첩 합계 (사이클)",d.vpuOverlap]];
+    if(d.control?.vpu_issue_width)rows.splice(1,0,["코어당 발행 폭",d.control.vpu_issue_width]);
+    metrics("VPU 발행",rows);
+  }
   if(!d.raw){
     metrics("VMEM과 입력 큐 (사이클)",[
       ["뱅크 읽기 지연",p.bank_read_stall_cycles],["뱅크 쓰기 지연",p.bank_write_stall_cycles],
@@ -358,7 +365,7 @@ function renderComparison(run){
     }
     const a=base.data, b=a.profile;
     const matched=d.config&&a.config&&d.config.kind===a.config.kind&&
-      ["m","n","k","size"].every(k=>d.config[k]===a.config[k]);
+      !!d.config.parallel_math===!!a.config.parallel_math&&["m","n","k","size"].every(k=>d.config[k]===a.config[k]);
     note.textContent=matched?"동일 입력 · 기준 대비 실행 속도 "+(b.total_cycles/total).toFixed(2)+"×":
       "입력 또는 연산이 서로 다르거나 동일 여부를 확인할 수 없습니다.";
     const rows=[];
@@ -368,6 +375,8 @@ function renderComparison(run){
       rows.push([name,x,y,(delta>0?"+":"")+fmt(delta),x?(delta>0?"+":"")+(100*delta/x).toFixed(2)+"%":"—"]);
     }
     diff(a.raw||d.raw?"관측 구간 (cycles)":"실행 시간 (cycles)",b.total_cycles,total);
+    diff("VPU 동시 발행 추가 명령",a.vpuCoissued,d.vpuCoissued);
+    diff("VPU 중첩 합계 (cycles)",a.vpuOverlap,d.vpuOverlap);
     diff("이벤트",a.events.length,d.events.length);
     diff("HBM 읽기 (B)",b.hbm_bytes_read,p.hbm_bytes_read);
     diff("HBM 쓰기 (B)",b.hbm_bytes_written,p.hbm_bytes_written);
@@ -530,7 +539,8 @@ function renderPath(profile,index,jump){
 }
 
 const reasons={dma_input:"입력 DMA 완료",output_slot:"출력 슬롯 반환",dma_queue:"DMA 큐 포화",
-  resource_busy:"자원 사용 중",bank_conflict:"명령 내부 뱅크 충돌",sram_port:"SRAM 포트 경합",latency:"결과 준비 지연"};
+  vpu_dependency:"VMEM 데이터 의존성",vpu_pipeline:"VPU 발행 간격",vpu_issue_order:"선행 명령 발행 대기",
+  vpu_issue_width:"VPU 발행 폭 제한",resource_busy:"자원 사용 중",bank_conflict:"명령 내부 뱅크 충돌",sram_port:"SRAM 포트 경합",latency:"결과 준비 지연"};
 
 function explain(info,e,index,jump){
   if(!e.event_id)return;
@@ -562,6 +572,25 @@ function renderTimeline(d,lanes,peIssues){
     if(!events.has(key(e)))events.set(key(e),[]);
     events.get(key(e)).push(e);
   }
+  // Preserve aggregate VPU utilization in the report. Assign overlapping
+  // instructions to separate display rows even within one pipelined unit.
+  const tracks=lanes.flatMap(lane=>{
+    if(lane.resource!=="VPU"||!d.vpuPipelining)return [lane];
+    const rows=[];
+    for(const e of events.get(key(lane))||[]){
+      const unit=e.execution_unit||"VPU";
+      let row=rows.find(r=>r.unit===unit&&r.end<=e.start_cycle);
+      if(!row){
+        const index=rows.filter(r=>r.unit===unit).length+1;
+        row={...lane,unit,title:unit+(index>1?"·"+index:""),items:[],busy_cycles:0};
+        rows.push(row);
+      }
+      row.items.push(e);
+      row.end=e.end_cycle;
+      row.busy_cycles+=e.end_cycle-e.start_cycle;
+    }
+    return rows;
+  });
   const tiled=d.events.some(e=>e.tile);
   option(core,"모든 코어","all");
   if(lanes.some(r=>r.core===null))option(core,"공유 자원","shared");
@@ -667,7 +696,7 @@ function renderTimeline(d,lanes,peIssues){
       el("peIssue").value=peIssues.indexOf(e);el("peIssue").onchange();el("peTab").click();
     };
     const values=add(info,"div");
-    for(const [k,v] of [["발행",e.issue_cycle],["시작",e.start_cycle],["종료",e.end_cycle],["결과 준비",e.ready_cycle],
+    for(const [k,v] of [["요청",e.issue_cycle],[e.resource==="VPU"?"발행":"시작",e.start_cycle],["종료",e.end_cycle],["결과 준비",e.ready_cycle],
       ["점유",e.end_cycle-e.start_cycle],["대기열",e.start_cycle-e.issue_cycle],["뱅크 지연",e.bank_stall_cycles],
       ["전송 B",e.nbytes],["공유 SRAM 읽기 B",e.shared_bytes],["VMEM 재사용 B",e.reused_bytes]]){
       if(v==null)continue;
@@ -691,16 +720,16 @@ function renderTimeline(d,lanes,peIssues){
       if(!i)tick.style.transform="translateX(6px)";
     }
     let prev;
-    for(const lane of lanes){
+    for(const lane of tracks){
       if(core.value==="shared"&&lane.core!==null)continue;
       if(core.value!=="all"&&core.value!=="shared"&&lane.core!==null&&String(lane.core)!==core.value)continue;
       const row=add(chart,"div",undefined,prev===lane.core?"row":"row group");
       prev=lane.core;
       const title=add(row,"div",undefined,"lane");
-      add(title,"span",label(lane.core));add(title,"b",lane.resource);add(title,"em",pct(lane.busy_cycles/total));
+      add(title,"span",label(lane.core));add(title,"b",lane.title||lane.resource);add(title,"em",pct(lane.busy_cycles/total));
       const track=add(row,"div",undefined,"track");
       track.style.backgroundSize=100/ticks+"% 100%";
-      for(const e of events.get(key(lane))||[]){
+      for(const e of lane.items||events.get(key(lane))||[]){
         const length=e.end_cycle-e.start_cycle;
         if(!length)continue;
         const dim=(onlyPath&&!pathIds.has(e.event_id))||(highlighted&&opName(e)!==highlighted)||(work.value!=="all"&&tag(e)!==work.value)||

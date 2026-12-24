@@ -144,7 +144,7 @@ struct Operand {
 };
 
 inline std::vector<Operand> Machine::operands(const Instruction &i, const Shape &shape, Int arity,
-                                              Shape &sources) {
+                                              Shape &sources, std::vector<VectorAccess> *vectorAccesses) {
   auto &d = i.d;
   Shape addrs{i.a, i.b, i.c, i.token};
   std::vector<Operand> args(4);
@@ -162,7 +162,7 @@ inline std::vector<Operand> Machine::operands(const Instruction &i, const Shape 
     else {
       sources.push_back(addr);
       arg.shape = d.contains("inputs") ? d["inputs"][py::int_(j)].cast<Shape>() : shape;
-      arg.data = view(cid, addr, elements(arg.shape) * words(arg.type));
+      arg.data = view(cid, addr, elements(arg.shape) * words(arg.type), false, vectorAccesses);
     }
   }
   return args;

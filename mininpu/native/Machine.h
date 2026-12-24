@@ -90,9 +90,11 @@ class Timeline {
   std::vector<py::dict> metadata;
   std::map<Key, Int> previous;
   std::vector<Int> ready{0};
+  std::map<Int, Int> lastVectorStart;
 
 public:
   bool trace;
+  Int vectorCoissues = 0, vectorOverlap = 0;
   py::list events, history;
   explicit Timeline(bool trace) : trace(trace) {}
 
@@ -159,7 +161,13 @@ public:
     }
     auto &entry = usage[{id, unit}];
     auto released = entry.second;
-    // Shared transfers can overlap with arbitration off. Their events arrive
+    if (e.unit == T::VPU) {
+      auto [it, first] = lastVectorStart.emplace(id, e.start);
+      if (!first && it->second == e.start) ++vectorCoissues;
+      it->second = e.start;
+      vectorOverlap += std::max<Int>(0, std::min(released, e.end) - e.start);
+    }
+    // Vector instructions and shared transfers can overlap. Their events arrive
     // in start order, so accumulate the union of busy intervals.
     entry.first += std::max<Int>(0, e.end - std::max(e.start, released));
     entry.second = std::max(released, e.end);
@@ -179,7 +187,9 @@ public:
     std::map<Int, Int> edges;
     for (auto source : e.parents) edges[source] = ready.at(source);
     auto &last = previous[{id, unit}];
-    if (last && released > e.issue && released <= e.start) edges[last] = std::max(edges[last], released);
+    if (e.issueBlocker) edges[e.issueBlocker] = std::max(edges[e.issueBlocker], e.issueRelease);
+    if (!e.pipelined && last && released > e.issue && released <= e.start)
+      edges[last] = std::max(edges[last], released);
     if (e.port.cycles) {
       edges[e.port.blocker] = std::max(edges[e.port.blocker], e.start);
       meta["port_stall_cycles"] = e.port.cycles;
@@ -198,6 +208,7 @@ public:
     meta["dependency_ids"] = ids;
     meta["dependency_cycles"] = times;
     if (e.port.cycles) meta["stall_reason"] = "sram_port";
+    else if (e.issueReason) meta["stall_reason"] = e.issueReason;
     else if (e.start > e.issue) meta["stall_reason"] = "resource_busy";
     else if (e.unit == T::InputWait && e.end > e.start) meta["stall_reason"] = "dma_input";
     else if (e.unit == T::OutputWait) meta["stall_reason"] = "output_slot";
@@ -291,6 +302,7 @@ class Machine {
   py::object onPEUpdate, onResult;
   Counters stats;
   std::map<string, VectorUnit> vectorUnits;
+  bool vectorPipelining = false;
   Int branchLatency = 0, loopLatency = 0, aluLatency = 0, mulLatency = 0, divLatency = 0;
   std::vector<Instruction> code;
   std::vector<Core> cores;
@@ -317,12 +329,14 @@ class Machine {
 
   // All VMEM spans include physical row padding. Pending inputs prohibit any
   // access. Pending output stores prohibit overwriting their accumulator.
-  float *view(Int owner, Int addr, Int count, bool write = false) {
+  float *view(Int owner, Int addr, Int count, bool write = false,
+              std::vector<VectorAccess> *vectorAccesses = nullptr) {
     auto &c = cores.at(owner);
     if (addr < 0 || addr % 4 || count < 1 || count > Int(c.vmem.size()) - addr / 4)
       throw Overflow("VMEM out of bounds at PC " + std::to_string(pc));
     Span range{addr, addr + count * 4};
     if (owner == cid) clock.ports.add(hw.layout, write, addr / 4, count);
+    if (vectorAccesses && vectorPipelining) vectorAccesses->push_back({range.lo, range.hi, write});
     if (timeline.trace) accesses.append(py::make_tuple(write ? "W" : "R", addr, range.hi));
     for (auto &[_, input] : c.inputs)
       for (auto span : input.spans)
@@ -332,7 +346,8 @@ class Machine {
         throw Hazard("Output slot still in flight at PC " + std::to_string(pc));
     if (c.bundleId >= 0) {
       auto &op = code.at(pc).op;
-      auto unit = op.find("DMA.") == 0 ? op : op.substr(0, op.find('.'));
+      // Typed vector operations (e.g. TRANSPOSE) also use the VPU scoreboard.
+      auto unit = vectorAccesses ? "VPU" : (op.find("DMA.") == 0 ? op : op.substr(0, op.find('.')));
       for (auto &a : c.bundle)
         if (a.pc != pc && a.unit != unit && (a.writer || write) && range.overlaps(a.span))
           throw Hazard("Conflicting VLIW access at PC " + std::to_string(pc));
@@ -382,7 +397,8 @@ class Machine {
   void dma(const Instruction &i);
   void indexed(const Instruction &i);
   void blocked(const Instruction &i);
-  std::vector<Operand> operands(const Instruction &i, const Shape &shape, Int arity, Shape &sources);
+  std::vector<Operand> operands(const Instruction &i, const Shape &shape, Int arity, Shape &sources,
+                                std::vector<VectorAccess> *vectorAccesses = nullptr);
   void mxu(const Instruction &i);
   void network(const Instruction &i);
   void vector(const Instruction &i);

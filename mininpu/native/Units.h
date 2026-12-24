@@ -247,9 +247,10 @@ void Machine::vector(const Instruction &i) {
   auto shape = d["shape"].cast<Shape>();
   Int n = elements(shape);
   auto type = laneType(strval(d, "dtype", "f32"));
-  auto dst = view(cid, i.dst, n * words(type), true);
+  std::vector<VectorAccess> vectorAccesses;
+  auto dst = view(cid, i.dst, n * words(type), true, &vectorAccesses);
   Shape sources;
-  auto args = operands(i, shape, num(d, "arity"), sources);
+  auto args = operands(i, shape, num(d, "arity"), sources, &vectorAccesses);
   auto &x = args[0];
   // Comparison outputs are predicates, so classify them by input type.
   auto operandType = name.find("cmp") == 0 ? x.type : type;
@@ -362,6 +363,10 @@ void Machine::vector(const Instruction &i) {
   stats.writeBank += write;
   stats.vpu += cycles;
   mark("npu.vpu_" + name, read + write, 0, 0, -1, {}, unitName);
-  clock.issue(cid, Timing::VPU, cycles, 0, 0, d.contains("bundle"));
+  if (vectorPipelining)
+    clock.issueVector(cid, cycles, d.contains("bundle"),
+                      {unitName, unit.latency, unit.interval, std::move(vectorAccesses)});
+  else
+    clock.issue(cid, Timing::VPU, cycles, 0, 0, d.contains("bundle"));
 }
 } // namespace npu

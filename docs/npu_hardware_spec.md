@@ -35,7 +35,7 @@ NPUHardwareSpec
 |---|---|---|---|
 | 칩 | `name`, `num_cores` | `minitpu-mxu-v1`, 1코어 | [NPUHardwareSpec](../mininpu/hardware.py) |
 | 코어 | `core.mxu` | 16×16, 처리량 모드 | [MXUConfig](../mininpu/hardware.py) |
-| 코어 | `core.control` | 분기·루프 지연 0, 용량 제한 없음 | [ControlUnitConfig](../mininpu/hardware.py) |
+| 코어 | `core.control` | VPU 발행 폭 2, 분기·루프 지연 0, 용량 제한 없음 | [ControlUnitConfig](../mininpu/hardware.py) |
 | 코어 | `core.scalar` | ALU·곱셈·나눗셈 지연 0 | [ScalarUnitConfig](../mininpu/hardware.py) |
 | 코어 | `core.register_file` | 스칼라 레지스터 수 제한 없음 | [RegisterFileConfig](../mininpu/hardware.py) |
 | 코어 | `core.vpu` | 6종 각각 128레인 × 1개, 지연·발행 간격 각 1사이클 | [VPUConfig](../mininpu/hardware.py) |
@@ -94,8 +94,20 @@ Split-K는 코어별 부분합을 첫 코어에 모아 합산하고 후처리와
 | `reduction` | 축약, scan, sort, argsort, top-k. 그룹 처리 시간에 축약 트리 깊이를 더한다. |
 | `permutation` | 전치, 복사, reshape, reindex, concatenate, VMEM gather/scatter 등 |
 
-[실행기](../mininpu/native/Units.h)는 유닛별 처리 시간을 계산한다. 명령 간 발행은 코어당 하나의 `VPU` 자원에서 직렬화한다.
-`count`는 한 명령의 처리 폭을 늘린다. 서로 다른 유닛의 독립 명령 동시 실행이나 파이프라인 간 전달은 아직 모델링하지 않는다.
+#### 코어별 명령 발행과 결과 준비
+
+[실행기](../mininpu/native/Units.h)가 명령별 처리 시간을 계산하고 [발행기](../mininpu/native/VectorPipeline.h)가 여섯 종류의 유닛별로 다음 발행 가능 시각을 관리한다.
+한 사이클에 `core.control.vpu_issue_width`개까지 명령 순서대로 발행한다. 앞선 명령이 대기하면 뒤의 명령도 기다린다.
+`count`개 유닛은 한 명령의 그룹을 나눠 처리한다. 명령을 추가로 받는 슬롯 수는 발행 폭이 정한다.
+
+- 다른 종류의 유닛은 VMEM 의존성과 포트 여유가 허용하면 같은 사이클에 시작한다.
+- 같은 종류는 첫 명령을 시작하고 `그룹 수 × initiation_interval + 축약 트리 지연 + 뱅크 지연` 후 다음 독립 명령을 받을 수 있다. 예를 들어 지연 8, 발행 간격 2인 SFU가 두 그룹을 받으면 결과는 10사이클 뒤에 준비되고 다음 명령은 4사이클 뒤부터 받을 수 있다.
+- 실제 VMEM 바이트 범위가 일부라도 겹치고 한쪽이 쓰기이면 선행 명령 완료를 기다린다. 쓰기 후 읽기(RAW), 읽기 후 쓰기(WAR), 쓰기 후 쓰기(WAW)에 적용한다. 두 명령이 같은 입력을 읽을 때는 포트 제약만 남는다. 중간 결과 전달은 모델링하지 않는다.
+- 포트 경합을 켜면 명령 시작부터 읽기 포트를, 시작 후 `latency − 1`부터 쓰기 포트를 예약한다. 각 구간 길이는 `명령 처리 시간 − latency + 1`이다. 두 구간 중 한쪽이라도 포트가 부족하면 명령 시작을 늦춘다. 그룹 사이의 빈 사이클도 예약 구간에 포함한다.
+
+적용 범위는 벡터 커널의 같은 VLIW 번들과 명시적 타일의 연속 VPU 명령이다. 번들 경계와 명시적 타일의 후속 동기 명령은 먼저 시작한 명령 중 가장 늦게 끝나는 결과까지 기다린다.
+표준 GEMM의 후처리와 Split-K 부분합 덧셈은 기존 행렬곱 스케줄을 따른다.
+
 `trace=True`로 실행하면 `NPUEvent.execution_unit`에서 각 VPU 명령이 사용한 유닛을 확인할 수 있다. 웹 프로파일러의 **성능 카운터**는 유닛별 계산 사이클을 모든 코어에 걸쳐 합산하며 뱅크 지연은 제외한다.
 
 기존 `VPUConfig(width=32, op_latency=3)`은 여섯 종류에 각각 `width=32, count=1, latency=4, initiation_interval=1`을 적용한다.
@@ -148,6 +160,7 @@ GEMM의 A/B 비동기 입력에 HBM 직접 전송이 포함되면 시작 지연�
 
 | 구성요소 | 필드 | 동작 |
 |---|---|---|
+| `control` | `vpu_issue_width` | 코어당 한 사이클에 발행 가능한 VPU 명령 수다. 기본 2이며 양의 정수다. 1로 설정해도 서로 다른 사이클에 발행한 명령은 겹칠 수 있다. |
 | `control` | `branch_latency` | `BR`을 실행할 때 분기 결과에 관계없이 한 번 부과한다. |
 | `control` | `loop_latency` | `LOOP` 진입과 `ENDLOOP` 실행마다 부과한다. 반복 횟수가 K이면 총 K+1번이다. |
 | `control` | `loop_stack_depth` | 동시에 중첩할 수 있는 ISA 루프 수다. |
@@ -156,7 +169,7 @@ GEMM의 A/B 비동기 입력에 HBM 직접 전송이 포함되면 시작 지연�
 | `scalar` | `mul_latency`, `div_latency` | 스칼라 `MUL`과 `DIV`·`REM`의 시간이다. |
 | `register_file` | `scalar_registers` | 코어별 스칼라 레지스터 슬롯 수다. 번호는 0부터 시작한다. |
 
-모든 필드의 기본값은 0이다. 지연 0은 별도 사이클을 부과하지 않고, 용량 0은 한도를 두지 않는다.
+`vpu_issue_width`를 제외한 표의 필드는 기본값이 0이다. 지연 0은 별도 사이클을 부과하지 않고, 용량 0은 한도를 두지 않는다.
 양의 지연을 주면 [명령 실행기](../mininpu/native/Machine.cpp)는 해당 코어에서 명령 완료를 기다린다. 타임라인의 `CONTROL`과 `SCALAR`가 이 시간을 나타낸다. `CTRL`은 기존 DMA·출력 대기 구간이다.
 [ISA 검증기](../mininpu/isa.py)는 정적 명령 수, 루프 깊이, 스칼라 레지스터 번호를 검사한다. 하드웨어를 바꿔 재실행할 때도 한도를 검사한다.
 한도를 초과하면 오류를 보고한다. 레지스터 재할당이나 자동 스필은 지원하지 않는다. 실행 중 반복 횟수까지 세는 `NPUSimulationOptions.max_steps`는 별도 안전 한도다.
@@ -340,9 +353,10 @@ for width, latency, count in [(128, 1, 1), (16, 12, 1), (16, 12, 2)]:
 |---:|---:|---:|---:|---:|
 | 128 | 1 | 1 | 32 | 8,986 |
 | 16 | 12 | 1 | 398 | 9,352 |
-| 16 | 12 | 2 | 302 | 9,256 |
+| 16 | 12 | 2 | 302 | 9,168 |
 
-이 커널은 SFU에서 EXP 16회와 FP 나눗셈 2회를 수행한다. 16레인 유닛을 한 개 더 두면 96사이클이 줄어든다.
+이 커널은 SFU에서 EXP 16회와 FP 나눗셈 2회를 수행한다. 16레인 유닛을 한 개 더 두면 SFU 계산이 96사이클 줄고 VPU 명령이 88사이클 겹쳐 전체 시간은 184사이클 줄어든다.
+같은 2개 구성에서 `simulation=mt.NPUSimulationOptions(vpu_pipelining=False)`를 적용하면 9,256사이클이다.
 각 명령의 첫 결과 지연과 다른 유닛의 계산 시간은 유지된다. [실행 유닛 테스트](../tests/test_npu_execution_units.py)에서 개별 명령의 처리 시간과 자원 한도를 검증한다.
 
 ### 시간 모델의 적용 범위

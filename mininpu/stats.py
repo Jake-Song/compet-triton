@@ -4,7 +4,10 @@ from .events import NPUEvent, NPUResourceStats
 
 
 @dataclass(frozen=True, kw_only=True)
-class _MemoryStats:
+class _ExecutionStats:
+    vpu_pipelining: bool = True
+    vpu_coissued_instructions: int = 0
+    vpu_overlap_cycles: int = 0
     hbm_wait_cycles: int = 0
     link_wait_cycles: int = 0
     noc_bytes: int = 0
@@ -12,7 +15,7 @@ class _MemoryStats:
 
 
 @dataclass(frozen=True)
-class NPUSimStats(_MemoryStats):
+class NPUSimStats(_ExecutionStats):
     blocks_executed: int
     vliw_cycles: int
     unpipelined_cycles: int
@@ -40,7 +43,7 @@ class NPUSimStats(_MemoryStats):
 
 
 @dataclass(frozen=True, kw_only=True)
-class _PEStats(_MemoryStats):
+class _PEStats(_ExecutionStats):
     pe_dataflow: str = "throughput"
     mxu_dim: int = 16
     pe_wavefront_cycles: int = 0
@@ -146,6 +149,18 @@ class TileProgramStats(_PEStats):
 @dataclass(frozen=True)
 class GraphStats:
     stages: tuple
+
+    @property
+    def vpu_pipelining(self):
+        return all(s.vpu_pipelining for s in self.stages)
+
+    @property
+    def vpu_coissued_instructions(self):
+        return sum(s.vpu_coissued_instructions for s in self.stages)
+
+    @property
+    def vpu_overlap_cycles(self):
+        return sum(s.vpu_overlap_cycles for s in self.stages)
 
     @property
     def contention(self):

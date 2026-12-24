@@ -25,7 +25,7 @@
     </div>
     <div class="segment">
       <label><input type="radio" name="kind" value="matrix" checked>행렬곱</label>
-      <label><input type="radio" name="kind" value="vector">벡터 덧셈</label>
+      <label><input type="radio" name="kind" value="vector">벡터 연산</label>
     </div>
     <fieldset id="matrix">
       <div class="fields">
@@ -52,6 +52,9 @@
       </label>
     </fieldset>
     <fieldset id="vector" hidden disabled>
+      <label class="check"><input type="checkbox" name="parallel_math">exp(x) + abs(y) 사용 (기본 x + y)</label>
+      <label>VPU 발행 폭<select name="vpu_issue_width"><option>1</option><option selected>2</option><option>4</option></select></label>
+      <label class="check"><input type="checkbox" name="vpu_pipelining" checked>VPU 파이프라인과 동시 발행</label>
       <label>벡터 길이<input type="number" name="size" min="1" max="32768" value="1003" required></label>
       <label>타일 원소 수<select name="chunk"><option>64</option><option selected>128</option><option>256</option><option>512</option></select></label>
     </fieldset>

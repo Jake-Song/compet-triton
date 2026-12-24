@@ -29,6 +29,8 @@ Machine::Machine(py::dict header, py::list instructions, py::dict cfg, py::dict 
     vectorUnits.emplace(item.first.cast<string>(), unit);
   }
   auto control = cfg["control"].cast<py::dict>(), scalar = cfg["scalar"].cast<py::dict>();
+  vectorPipelining = simulationFlag(cfg, "vpu_pipelining");
+  clock.vectorIssueWidth = num(control, "vpu_issue_width", 2);
   branchLatency = num(control, "branch_latency");
   loopLatency = num(control, "loop_latency");
   aluLatency = num(scalar, "alu_latency");
@@ -81,6 +83,7 @@ void Machine::dispatch(Int limit) {
     Int next = pc + 1;
     if (op == "HALT") break;
     auto service = [&](Timing::Unit unit, Int cycles) {
+      clock.drainVectors(cid);
       if (!cycles) return;
       mark(unit == Timing::Control ? "npu.control" : "npu.scalar");
       clock.issue(cid, unit, cycles);
@@ -161,6 +164,7 @@ void Machine::dispatch(Int limit) {
     }
     pc = next;
   }
+  for (auto id : ids) clock.drainVectors(id);
   for (auto id : ids)
     if (!cores[id].inputs.empty() || !cores[id].bundle.empty())
       throw Hazard("HALT with unsynchronized DMA or bundle");
@@ -223,6 +227,7 @@ py::dict Machine::counters(const MatrixMetrics &matrix) {
       "history"_a = timeline.history, "events"_a = timeline.events, "resources"_a = timeline.resources(),
       "core_cycles"_a = clock.clocks(), "counts"_a = counts, "queue"_a = clock.queueWait,
       "port_stalls"_a = clock.portStalls,
+      "vpu_coissues"_a = timeline.vectorCoissues, "vpu_overlap"_a = timeline.vectorOverlap,
       "wait"_a = clock.inputWait, "output_wait"_a = clock.outputWait, "hbm_wait"_a = clock.hbmWait,
       "link_wait"_a = clock.linkWait, "link_bytes"_a = clock.nocBytes, "read"_a = (s.read + matrix.hbmRead),
       "written"_a = s.written, "compute"_a = matrix.mxu, "bank"_a = (s.bank + matrix.bank),

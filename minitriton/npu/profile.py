@@ -160,7 +160,8 @@ def timeline_data(source) -> dict:
     data = dict(profile=asdict(report), matrix=matrix, events=[asdict(e) for e in stats.timeline],
                 vmem=stats.vmem_used_bytes, capacity=stats.vmem_capacity_bytes,
                 contention=stats.contention, hbmWait=stats.hbm_wait_cycles, linkWait=stats.link_wait_cycles,
-                noc=stats.noc_bytes)
+                noc=stats.noc_bytes, vpuPipelining=stats.vpu_pipelining,
+                vpuCoissued=stats.vpu_coissued_instructions, vpuOverlap=stats.vpu_overlap_cycles)
     if isinstance(stats, GraphStats):
         data.update(kind="graph", stageCount=len(stats.stages))
     elif isinstance(stats, TileProgramStats):

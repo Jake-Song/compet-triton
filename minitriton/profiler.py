@@ -20,6 +20,14 @@ def _add(x, y, out, n, BLOCK_SIZE: mt.constexpr):
     mt.store(out + i, a + b, mask=i < n)
 
 
+@mt.jit
+def _parallel_math(x, y, out, n, BLOCK_SIZE: mt.constexpr):
+    i = mt.program_id(0) * BLOCK_SIZE + mt.arange(0, BLOCK_SIZE)
+    a = mt.load(x + i, mask=i < n)
+    b = mt.load(y + i, mask=i < n)
+    mt.store(out + i, mt.exp(a) + mt.abs(b), mask=i < n)
+
+
 # Keep browser jobs bounded even when requests bypass the form.
 _COMMON = dict(channels=(1, 2, 4), bandwidth=(16, 32, 64, 128, 256))
 _DEVICE = dict(cores=(1, 2, 4, 8))
@@ -42,6 +50,8 @@ def simulate(config: dict) -> dict:
     matrix = config["kind"] == "matrix"
     fields = _COMMON | (_MATRIX if matrix else _VECTOR)
     optional = _MEMORY | _MESH | dict(fabric=(False, True)) | (dict(outputs=(1, 2, 3)) if matrix else _DEVICE)
+    if not matrix:
+        optional.update(vpu_issue_width=(1, 2, 4), vpu_pipelining=(False, True), parallel_math=(False, True))
     optional.update({name: (False, True) for name in CONTENTION_FIELDS})
     fields.update({k: v for k, v in optional.items() if k in config})
     if config.keys() != fields.keys() | {"kind"}:
@@ -62,6 +72,7 @@ def simulate(config: dict) -> dict:
     # Older reports had one switch for the fabric and one for SRAM ports.
     simulation = mt.NPUSimulationOptions(
         trace=True,
+        vpu_pipelining=config.get("vpu_pipelining", True),
         hbm_contention=config.get("hbm_contention", config.get("fabric", True)),
         noc_contention=config.get("noc_contention", config.get("fabric", True)),
         sram_bank_conflicts=config.get("sram_bank_conflicts", True),
@@ -72,7 +83,8 @@ def simulate(config: dict) -> dict:
     layout = mt.NPUSRAMConfig(banks=config.get("banks", 32), read_ports=config.get("reads", 1),
                               write_ports=config.get("writes", 1))
     mxu = mt.MXUConfig(dim=config["dim"], dataflow=config["flow"]) if matrix else mt.MXUConfig()
-    core = mt.NPUCoreConfig(dma=dma, vmem=mt.VMEMConfig(layout=layout), mxu=mxu)
+    control = mt.ControlUnitConfig(vpu_issue_width=config.get("vpu_issue_width", 2))
+    core = mt.NPUCoreConfig(dma=dma, vmem=mt.VMEMConfig(layout=layout), mxu=mxu, control=control)
     hw = mt.NPUHardwareSpec(num_cores=cores, core=core, fabric=fabric)
     if matrix:
         m, n, k = config["m"], config["n"], config["k"]
@@ -93,10 +105,14 @@ def simulate(config: dict) -> dict:
         n = config["size"]
         x, y = (rng.standard_normal(n, dtype=np.float32) for _ in range(2))
         out = np.full_like(x, np.nan)
-        kernel = _add.compile(x, y, out, n, BLOCK_SIZE=512, target="npu", npu_config=hw,
-                              tile_elems=config["chunk"])
+        parallel = config.get("parallel_math", False)
+        op = _parallel_math if parallel else _add
+        kernel = op.compile(x, y, out, n, BLOCK_SIZE=512, target="npu", npu_config=hw, tile_elems=config["chunk"])
         kernel.launch((n + 511) // 512, [x, y, out, n], simulation=simulation)
-        np.testing.assert_array_equal(out, x + y)
+        if parallel:
+            np.testing.assert_allclose(out, np.exp(x) + np.abs(y), rtol=1e-5)
+        else:
+            np.testing.assert_array_equal(out, x + y)
     return dict(timeline_data(kernel), config=config)
 
 

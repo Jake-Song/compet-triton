@@ -2,7 +2,7 @@
 
 2026-12-24 · [하드웨어 명세](npu_hardware_spec.md) · [컴파일러 정책 명세](npu_compiler_policy_spec.md) · [구현 현황](npu_implementation_status.md)
 
-[`NPUSimulationOptions`](../mininpu/options.py)는 한 번의 실행에서 계산할 경합, 수집할 기록, 수치 검증 방식과 명령 수 한도를 정한다.
+[`NPUSimulationOptions`](../mininpu/options.py)는 한 번의 실행에서 VPU 발행 방식, 계산할 경합, 수집할 기록, 수치 검증 방식과 명령 수 한도를 정한다.
 같은 바이너리를 반복 실행하면서 옵션만 바꿀 수 있다. 실행 옵션은 하드웨어 헤더와 JIT 컴파일 캐시 키에 들어가지 않는다.
 
 ## 1. 옵션과 기본값
@@ -13,6 +13,7 @@
 | `noc_contention` | `bool = True` | 각 홉에서 같은 방향의 링크를 사용 중인 전송이 끝나기를 기다린다. |
 | `sram_bank_conflicts` | `bool = True` | 한 명령의 동시 접근이 뱅크별 포트 수를 초과하면 추가 처리 시간을 부과한다. |
 | `sram_port_contention` | `bool = True` | 같은 코어의 다른 명령이 해당 VMEM 뱅크의 읽기 또는 쓰기 포트를 점유하면 기다린다. |
+| `vpu_pipelining` | `bool = True` | [VPU 실행 유닛](npu_hardware_spec.md#vpu)별 파이프라인과 코어별 동시 발행을 계산한다. |
 | `trace` | `bool = False` | 명령 실행 이력과 자원별 타임라인을 저장한다. |
 | `check_bits` | `bool = False` | 정수 기반 참조 실행기와 중간 결과 및 최종 출력의 비트를 대조한다. |
 | `max_steps` | `int = 10_000_000` | 한 엔트리에서 실행할 수 있는 명령 수를 제한한다. 1 이상 2⁶³−1 이하의 정수다. |
@@ -20,6 +21,15 @@
 
 옵션 객체는 불변이며 필드는 키워드로 지정한다. `simulation=options`와 개별 키워드를 함께 주면 `None`이 아닌 개별 값이 우선한다.
 예를 들어 `simulation=options, trace=False`는 한 번만 기록을 끈다. 기존 콜백을 제거하려면 `dataclasses.replace(options, on_pe_update=None)`으로 새 객체를 만든다.
+
+### VPU 실행 방식 비교
+
+`vpu_pipelining=True`는 하드웨어의 발행 폭과 유닛별 발행 간격을 적용한다.
+`False`는 코어당 VPU 한 곳에서 명령을 순서대로 완료하며 포트 경합을 켰을 때 읽기와 쓰기 포트를 명령 전체 구간에 예약한다.
+두 모드 모두 유닛별 명령 처리 시간과 네 가지 경합 옵션을 유지한다. 바이너리의 `control.vpu_issue_width`는 바뀌지 않는다.
+
+[벡터 실행 테스트](../tests/test_npu_vector_pipeline.py)는 같은 바이너리에서 64원소 `exp(x) + abs(y)`를 계산한다. 뱅크당 읽기·쓰기 포트 각 2개, 발행 폭 2, SFU와 FP ALU 각 4레인이다.
+직렬 모드는 394사이클이 걸린다. 파이프라인을 켜면 EXP와 ABS가 212사이클에 함께 시작하고 ADD가 두 입력을 모두 받은 250사이클에 시작해 전체 실행이 376사이클에 끝난다.
 
 ### 경합 항목별 비교
 
@@ -54,8 +64,9 @@ NoC의 홉 수, 홉 지연과 전송 시간도 유지된다. DMA 채널·큐 한
 | [DSL](../minitriton/compiler.py) `kernel[grid](...)` 및 컴파일 후 `kernel.launch(...)` | `simulation=options` | `trace`, `check_bits` |
 | [독립 실행 CLI](../mininpu/__main__.py) `python -m mininpu run` | 개별 플래그 사용 | `--trace 파일명`, `--check-bits`, 아래 경합 플래그 |
 
-CLI에서는 `--no-hbm-contention`, `--no-noc-contention`, `--no-sram-bank-conflicts`, `--no-sram-port-contention`을 조합한다.
+CLI에서는 `--no-vpu-pipelining`, `--no-hbm-contention`, `--no-noc-contention`, `--no-sram-bank-conflicts`, `--no-sram-port-contention`을 조합한다.
 `--trace` JSON의 `contention`에 선택한 설정이 남는다. 웹 프로파일러의 **경합 시뮬레이션**에서도 네 항목을 따로 조절한다.
+`vpuPipelining`, `vpuCoissued`, `vpuOverlap`은 실행 방식, 동시 발행 추가 명령 수, 중첩 사이클 합계를 나타낸다. 웹의 **벡터 연산**에서 발행 폭과 실행 방식을 조정할 수 있다.
 모델의 모든 엔트리에 같은 실행 옵션이 적용된다.
 
 `grid`는 실행할 프로그램의 개수와 차원을 정하는 호출 인자다. 독립 실행기의 기본값은 1이며 바이너리에 고정된 그리드가 우선한다.
@@ -71,8 +82,8 @@ CLI에서는 `--no-hbm-contention`, `--no-noc-contention`, `--no-sram-bank-confl
 
 | 이벤트 필드 | 해석 |
 |---|---|
-| `issue_cycle` | 명령이 발행된 시점 |
-| `start_cycle`, `end_cycle` | 자원을 점유한 반개구간. 점유 시간은 `end_cycle - start_cycle`이다. |
+| `issue_cycle` | 자원 사용을 요청한 시점. 같은 VPU 명령 구간은 요청 시점을 공유한다. |
+| `start_cycle`, `end_cycle` | 자원을 점유한 반개구간. VPU는 `start_cycle`에 실제 발행한다. 점유 시간은 `end_cycle - start_cycle`이다. |
 | `ready_cycle` | 결과를 사용할 수 있는 시점. 자원 점유 종료보다 늦을 수 있다. |
 | `execution_unit` | VPU 명령을 처리한 [실행 유닛](npu_hardware_spec.md#vpu). 다른 자원은 `None`이다. |
 | `dependency_ids`, `stall_reason` | 선행 이벤트와 대기 원인 |
@@ -80,6 +91,16 @@ CLI에서는 `--no-hbm-contention`, `--no-noc-contention`, `--no-sram-bank-confl
 [`profile_npu(stats)`](../minitriton/npu/profile.py)는 비어 있지 않은 타임라인으로 자원 대기, 중첩과 임계 경로를 계산한다.
 [실행 통계](../mininpu/stats.py)에서 표준 GEMM과 명시적 타일은 `total_cycles`, 벡터는 `vliw_cycles`를 읽는다.
 여러 코어가 동시에 실행되면 가장 늦게 끝난 코어가 해당 단계의 시간을 결정한다. 그래프의 `GraphStats.total_cycles`는 순차 실행한 단계 시간의 합이다. `stages`에서 각 단계의 통계를 확인한다.
+
+### VPU 중첩과 대기 원인
+
+`stats.vpu_pipelining`은 적용한 모드다. 아래 두 통계는 추적을 꺼도 계산하며 코어별로 구한 뒤 합산한다.
+
+- `vpu_coissued_instructions`는 같은 사이클에 시작한 명령 중 첫 명령을 제외한 수다. 한 번에 세 개를 발행하면 2가 증가한다.
+- `vpu_overlap_cycles`는 명령별 점유 시간의 합에서 VPU가 하나 이상 동작한 구간의 길이를 뺀 값이다. 세 명령이 같은 한 사이클 동안 실행되면 2가 증가한다. DMA 등과 겹치므로 전체 실행 시간 단축량은 별도로 비교한다.
+
+`stall_reason`에 VMEM 의존성(`vpu_dependency`), 같은 유닛의 발행 간격(`vpu_pipeline`), 선행 명령의 발행 순서(`vpu_issue_order`), 코어 발행 폭(`vpu_issue_width`)을 기록한다.
+포트가 추가 대기를 일으키면 `sram_port`와 `port_stall_cycles`를 기록한다. `dependency_cycles`는 선행 명령이 해당 제약을 해제한 시각이다. 같은 유닛이 다음 명령을 받는 시각은 선행 명령의 결과 준비보다 빠를 수 있다.
 
 ## 4. 비트 검증과 PE 관찰
 

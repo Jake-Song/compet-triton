@@ -95,15 +95,18 @@ class VPUConfig:
 
 @dataclass(frozen=True)
 class ControlUnitConfig:
-    """Branch and loop service cycles. Zero capacities mean unbounded in v1."""
+    """In-order vector issue and control timing. Zero capacities mean unbounded in v1."""
 
     branch_latency: int = 0
     loop_latency: int = 0
     loop_stack_depth: int = 0
     instruction_capacity: int = 0
+    vpu_issue_width: int = 2
 
     def __post_init__(self):
         _check_fields(self)
+        if not self.vpu_issue_width:
+            raise ValueError("vpu_issue_width must be positive")
 
 
 @dataclass(frozen=True)

@@ -135,3 +135,16 @@ def test_web_contention_controls_and_hardware_are_separate(workload):
     assert data["sram"]["banks"] == 8 and "port_contention" not in data["sram"]
     for field in flags:
         assert request("/api/run", dict(settings, **{field: 1}))[0] == 400
+
+
+def test_vector_pipeline_comparison():
+    workload = dict(VECTOR, parallel_math=True, reads=2, writes=2)
+    data = simulate(dict(workload, vpu_issue_width=2))
+    assert data["vpuPipelining"] is True
+    assert data["control"]["vpu_issue_width"] == 2
+    assert data["vpuCoissued"] == data["vpuOverlap"] == 8
+    for config in (dict(workload, vpu_pipelining=False), dict(workload, vpu_issue_width=1)):
+        other = simulate(config)
+        assert other["vpuCoissued"] == other["vpuOverlap"] == 0
+        assert data["contention"] == other["contention"]
+        assert data["profile"]["hbm_bytes_read"] == other["profile"]["hbm_bytes_read"]

@@ -74,8 +74,11 @@ def test_vector_stride_preserves_alignment_and_tail_mask():
         assert all(b.offset_bytes % 64 == 0 for b in kernel.memory_plan.buffers)
         assert stats.dma_bytes_written == x.nbytes
         assert sum(e.bank_stall_cycles for e in stats.timeline) == stats.bank_read_stall_cycles
-        results.append((kernel.total_vmem_bytes, stats.bank_read_stall_cycles, stats.vliw_cycles))
-    assert results == [(3072, 64, 223), (3392, 0, 207), (3072, 64, 223)]
+        # The pipelined VPU releases read ports before writeback. In serial
+        # mode it holds both directions for the original full service time.
+        serial = kernel.launch(2, [x, x, out, len(x)], simulation=mt.NPUSimulationOptions(vpu_pipelining=False))
+        results.append((kernel.total_vmem_bytes, stats.bank_read_stall_cycles, stats.vliw_cycles, serial.vliw_cycles))
+    assert results == [(3072, 64, 215, 223), (3392, 0, 199, 207), (3072, 64, 215, 223)]
 
 
 def test_matrix_bank_probe_matches_isa_read_and_write_stalls():

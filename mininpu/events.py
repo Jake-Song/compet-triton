@@ -41,7 +41,11 @@ class PEUpdate(NamedTuple):
 
 @dataclass(frozen=True, slots=True)
 class NPUEvent:
-    """A resource is occupied on [start_cycle, end_cycle). Its result can arrive later."""
+    """A request at issue_cycle occupies a resource on [start_cycle, end_cycle).
+
+    Vector instructions issue to a pipeline at start_cycle after arbitration.
+    Results can become available later than the end of resource occupancy.
+    """
 
     core: int | None  # None denotes a shared resource.
     resource: str

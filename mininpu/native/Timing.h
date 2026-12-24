@@ -2,7 +2,7 @@
 #pragma once
 
 #include "Hardware.h"
-#include "Ports.h"
+#include "VectorPipeline.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -88,6 +88,9 @@ public:
     Id id = 0;
     Parents parents{};
     PortDelay port{};
+    Id issueBlocker = 0, issueRelease = 0;
+    const char *issueReason = nullptr;
+    bool pipelined = false;
   };
   // Trace edges use emission IDs. A command may emit several events as it
   // crosses HBM, links and a local DMA channel, all with the same ISA tag.
@@ -113,7 +116,7 @@ private:
     Phase phase = Issue;
     int64_t start = 0, src = 0, dst = 0;
     bool yFirst = false;
-    Id tag = 0;
+    Id tag = 0, vectorIndex = -1;
     int64_t latency = 0;
     PortUse ports{};
     Parents sources{};
@@ -128,7 +131,8 @@ private:
     PortCalendar calendar;
     std::optional<Id> blocked;
     int64_t active = 0;
-    std::vector<Id> pending;
+    std::vector<Id> pending, vectorResults;
+    VectorPipeline pipeline;
     std::vector<int64_t> channels;
     int64_t free[Store + 1] = {};
   };
@@ -145,6 +149,7 @@ private:
   std::deque<Ticket> tickets{{0, {}}};
   // Keep indices stable and avoid copying large grids during graph growth.
   std::deque<Task> tasks;
+  std::deque<VectorCommand> vectors;
   std::map<std::pair<int64_t, int64_t>, Link> links;
   // Arrival order, including simultaneous wakeups, determines FIFO arbitration.
   using Wakeup = std::tuple<int64_t, Id, Id>;
@@ -203,6 +208,33 @@ private:
   }
 
 public:
+  int64_t vectorIssueWidth = 2;
+
+  // Vector commands in the same region share its input ticket. Work outside
+  // a bundle waits for the entire region, not just the last command issued.
+  void issueVector(int64_t core, int64_t cycles, bool bundled, VectorCommand command) {
+    auto &c = cores.at(core);
+    auto &t = append(VPU, core, cycles);
+    t.ports = ports;
+    t.deps.push_back(c.tail);
+    t.vectorIndex = vectors.size();
+    vectors.push_back(std::move(command));
+    (bundled ? c.pending : c.vectorResults).push_back(t.done);
+  }
+
+  void drainVectors(int64_t core) {
+    auto &c = cores.at(core);
+    if (c.vectorResults.empty()) return;
+    if (c.vectorResults.size() == 1) {
+      c.tail = c.vectorResults.front();
+      c.vectorResults.clear();
+    } else {
+      auto &join = append(Join, core);
+      join.deps.swap(c.vectorResults);
+      c.tail = join.done;
+    }
+  }
+
   Id issue(int64_t core, Unit unit, int64_t cycles, int64_t bytes = 0, int64_t direct = 0, bool async = false,
            Id after = 0, int64_t peer = 0, int64_t latency = 0) {
     auto &c = cores.at(core);
@@ -258,6 +290,7 @@ public:
       }
       return ready;
     }
+    drainVectors(core);
     if (unit == Peer && (peer < 0 || peer >= Id(cores.size()))) throw std::invalid_argument("Invalid peer");
     if (after < 0 || after >= Id(tickets.size())) throw std::invalid_argument("Invalid completion ticket");
     auto &t = append(unit, core, cycles, bytes, direct);
@@ -305,6 +338,7 @@ public:
       }
       return;
     }
+    for (auto id : ids) drainVectors(id);
     auto &t = append(Join, 0);
     for (auto id : ids)
       t.deps.push_back(cores.at(id).tail);
@@ -430,6 +464,23 @@ private:
         return;
       }
       case Local: {
+        if (t.vectorIndex >= 0) {
+          auto &cmd = vectors[t.vectorIndex];
+          auto issue = c.pipeline.schedule(cmd, now, t.cycles, vectorIssueWidth, tracing ? emitted + 1 : 0,
+                                           c.calendar, layout, t.ports, t.sources);
+          auto end = issue.start + t.cycles;
+          Event e{t.tag, VPU, t.core, now, issue.start, end, end, 0};
+          e.pipelined = true;
+          e.port = issue.port;
+          e.issueBlocker = issue.blocker;
+          e.issueRelease = issue.release;
+          e.issueReason = issue.reason;
+          portStalls += issue.port.cycles;
+          emit(std::move(e), t.sources);
+          t.phase = Done;
+          events.emplace(end, sequence++, id);
+          return;
+        }
         int64_t ready = reserve(c, t.tag, t.core, t.unit, now, t.cycles, t.start + t.latency, t.bytes, true, t.sources, t.ports);
         t.phase = Done;
         if (t.unit == Store) {

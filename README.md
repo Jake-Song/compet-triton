@@ -38,6 +38,7 @@ make -C minitriton/npu/mlir
 Transformer 추론을 목표로 행렬곱·벡터·명시적 타일이 [하나의 장치 설정](docs/npu_hardware_spec.md)을 사용합니다.
 [NPUHardwareSpec](mininpu/hardware.py)에 코어별 제어 유닛·스칼라 연산기·레지스터 파일·MXU·VPU·VMEM·DMA와 칩 공용 SRAM·HBM·NoC를 정의합니다.
 [VPU 실행 유닛](docs/npu_hardware_spec.md#vpu)은 FP ALU, 정수 ALU, FMA, SFU, 축약, 재배열의 여섯 종류입니다. 예를 들어 `mt.VPUConfig(sfu=mt.ExecutionUnitConfig(width=16, latency=12, count=2))`로 SFU만 바꿀 수 있습니다.
+코어당 VPU 발행 폭은 `mt.ControlUnitConfig(vpu_issue_width=2)`로 지정합니다. 같은 바이너리를 `mt.NPUSimulationOptions(vpu_pipelining=False)`로 다시 실행하면 직렬 실행과 비교할 수 있습니다.
 같은 `chip = mt.NPUHardwareSpec()`을 PyTorch와 행렬곱에는 `hw=chip`, DSL에는 `npu_config=chip`으로 전달하세요.
 [컴파일 정책](minitriton/npu/target.py)은 `mt.NPUTargetConfig(hardware=chip, policy=mt.NPUCompilerPolicy(tile_elems=128))`로 지정합니다.
 [실행 옵션](mininpu/options.py)은 `simulation=mt.NPUSimulationOptions(trace=True)`로 실행할 때 전달합니다. 같은 바이너리에서 HBM 포트, NoC 링크, 명령 내부 SRAM 뱅크 충돌과 유닛 간 SRAM 포트 경합을 각각 켜거나 끌 수 있습니다. 기본값은 모두 켜짐입니다.
@@ -177,7 +178,8 @@ HBM 전송량은 160 KiB로 유지됩니다. **경합 시뮬레이션**에서 �
   아래 명령 표에서 행을 선택하면 해당 명령이 강조됩니다. **성능 카운터**에는 코어별 중첩 시간과 자원별 대기가 표시됩니다.
 - **PE 배열**에서는 출력 고정 또는 가중치 고정 모드의 MXU 명령을 사이클별로 살펴볼 수 있습니다.
   **입력 재사용 자동 튜닝**은 타일과 스테이지 설정을 유지하고 재사용 후보를 최대 3개 실행합니다.
-- 웹에서 실행할 수 있는 연산은 행렬곱과 ReLU(`M, N, K` 각각 1~256), 벡터 덧셈(길이 1~32,768)입니다.
+- 웹에서 실행할 수 있는 연산은 행렬곱과 ReLU(`M, N, K` 각각 1~256), 벡터 덧셈과 `exp(x) + abs(y)`(길이 1~32,768)입니다.
+- **벡터 연산**에서 `exp(x) + abs(y)`를 선택하고 읽기·쓰기 포트를 각각 2개로 설정하면 SFU와 FP ALU의 동시 발행을 확인할 수 있습니다. **VPU 발행 폭**을 1로 바꿔 비교해 보세요.
   [로컬 서버](minitriton/profiler.py)는 고정 시드로 입력을 생성하고 C++ 시뮬레이터의 결과를 NumPy와 대조합니다.
 - 다른 커널은 아래의 `mt.write_npu_timeline`으로 저장한 HTML을 **열기**로 불러오세요.
   `python -m mininpu run`의 `--trace` JSON도 열 수 있습니다. 이 경우 관측 구간은 마지막 종료·준비 시각까지이며

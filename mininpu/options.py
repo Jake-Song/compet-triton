@@ -10,7 +10,7 @@ CONTENTION_FIELDS = ("hbm_contention", "noc_contention", "sram_bank_conflicts", 
 
 @dataclass(frozen=True, kw_only=True)
 class NPUSimulationOptions:
-    """Per-launch contention models, observation, verification and instruction budget."""
+    """Per-launch vector issue, contention models, observation, verification and instruction budget."""
 
     trace: bool = False
     check_bits: bool = False
@@ -20,13 +20,14 @@ class NPUSimulationOptions:
     noc_contention: bool = True
     sram_bank_conflicts: bool = True
     sram_port_contention: bool = True
+    vpu_pipelining: bool = True
 
     def contention(self) -> dict[str, bool]:
-        """Only these flags cross the native timing boundary."""
+        """Resource contention switches, independent of the vector issue model."""
         return {name: getattr(self, name) for name in CONTENTION_FIELDS}
 
     def __post_init__(self):
-        for name in ("trace", "check_bits", *CONTENTION_FIELDS):
+        for name in ("trace", "check_bits", "vpu_pipelining", *CONTENTION_FIELDS):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
         if type(self.max_steps) is not int or not 1 <= self.max_steps <= 2**63 - 1:

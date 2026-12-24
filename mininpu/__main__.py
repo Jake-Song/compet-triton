@@ -25,6 +25,8 @@ def main():
             for field in CONTENTION_FIELDS:
                 cmd.add_argument("--" + field.replace("_", "-"), action=argparse.BooleanOptionalAction,
                                  default=True, help="Include this source of contention (default: enabled)")
+            cmd.add_argument("--vpu-pipelining", action=argparse.BooleanOptionalAction, default=True,
+                             help="Enable pipelined vector execution and concurrent issue")
             cmd.add_argument("--check-bits", action="store_true", help="Verify results with the integer reference")
         cmd.add_argument("output", type=Path)
     opts = parser.parse_args()
@@ -42,13 +44,16 @@ def main():
                     values[key] = value if value.ndim else value.item()
         sim.bind_inputs(values)
         options = NPUSimulationOptions(trace=opts.trace is not None, check_bits=opts.check_bits,
+                                       vpu_pipelining=opts.vpu_pipelining,
                                        **{field: getattr(opts, field) for field in CONTENTION_FIELDS})
         stats = sim.run(grid=opts.grid, simulation=options)
         with opts.output.open("wb") as f:
             np.savez(f, **{str(key): sim.read_output(key) for key in sim.h["outputs"]})
         if opts.trace:
             opts.trace.write_text(
-                json.dumps(dict(contention=stats.contention, issued=sim.history, events=[asdict(e) for e in stats.timeline],
+                json.dumps(dict(contention=stats.contention, vpuPipelining=stats.vpu_pipelining,
+                                vpuCoissued=stats.vpu_coissued_instructions, vpuOverlap=stats.vpu_overlap_cycles,
+                                issued=sim.history, events=[asdict(e) for e in stats.timeline],
                                 critical_path=[asdict(step) for step in critical_path(stats.timeline)]))
             )
         if opts.check_bits:

@@ -11,7 +11,7 @@ from .events import PE_DATAFLOWS, PEUpdate, decode_events, decode_resources, val
 from .fabric import NPUFabricConfig
 from .hardware import NPUHardwareSpec, normalize_core_config
 from .isa import Program
-from .options import NPUSimulationOptions
+from .options import CONTENTION_FIELDS, NPUSimulationOptions
 from .sram import NPUSRAMConfig
 from .stats import GraphStats, NPUMatMulStats, NPUSimStats, TileProgramStats
 
@@ -213,7 +213,7 @@ class NPUSimulator:
         except ImportError as exc:
             raise RuntimeError("Build the C++ simulator with make -C mininpu") from exc
         config = self._prepare(grid)
-        config["simulation"] = options.contention()
+        config["simulation"] = dict(options.contention(), vpu_pipelining=options.vpu_pipelining)
         detailed = config.get("pe_dataflow", "throughput") != "throughput"
         if check_bits:
             from ._replay import Replay
@@ -279,7 +279,10 @@ class NPUSimulator:
             hbm_wait_cycles=s.hbm_wait,
             link_wait_cycles=s.link_wait,
             noc_bytes=s.link_bytes,
-            contention=config["simulation"],
+            contention={k: config["simulation"][k] for k in CONTENTION_FIELDS},
+            vpu_pipelining=config["simulation"]["vpu_pipelining"],
+            vpu_coissued_instructions=s.vpu_coissues,
+            vpu_overlap_cycles=s.vpu_overlap,
             resource_stats=resources,
             timeline=decode_events(s.events),
         )
@@ -287,7 +290,7 @@ class NPUSimulator:
             return NPUSimStats(
                 prod(self.grid),
                 max(clocks),
-                sum(x.busy_cycles for x in resources if x.resource != "CTRL"),
+                sum(x.busy_cycles for x in resources if x.resource != "CTRL") + s.vpu_overlap,
                 s.read,
                 s.written,
                 s.vectors,
