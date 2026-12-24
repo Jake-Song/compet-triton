@@ -30,6 +30,13 @@ def import_torch(model, inputs, context: ir.Context):
     importer = FxImporter(context=context)
     importer.import_stateless_graph(program.graph, func_name="main")
     module = importer.module
+    # The pinned Torch-MLIR pipeline aborts on metadata assertions emitted
+    # for Tensor.to(), even for a cast to the current dtype. Reject the
+    # operation before running the pass to preserve its checks.
+    block = module.body.operations[0].regions[0].blocks[0]
+    if any(op.operation.name == "torch.aten._assert_tensor_metadata" for op in block.operations):
+        raise ValueError("Unsupported tensor metadata assertion in Torch-MLIR. "
+                         "Move explicit dtype/device casts outside the compiled FP32 model.")
     trace = [PassSnapshot("torch.export", str(program.graph)), PassSnapshot("torch.mlir", str(module))]
     pipeline = "builtin.module(torch-function-to-torch-backend-pipeline,torch-backend-to-linalg-on-tensors-backend-pipeline)"
     passmanager.PassManager.parse(pipeline).run(module.operation)

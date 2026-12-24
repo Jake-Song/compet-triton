@@ -166,3 +166,17 @@ def test_unsupported_graph_does_not_create_source(tmp_path):
     with pytest.raises(ValueError, match="Unsupported Linalg reduction"):
         backend(Columns(), inputs((3, 8)))
     assert not backend.programs and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("emit_dsl", [False, True])
+def test_explicit_dtype_cast_reports_error_before_torch_mlir_pipeline(emit_dsl):
+    class Cast(torch.nn.Module):
+        def forward(self, x):
+            return x.to(torch.float16)
+
+    args = inputs((3, 5))
+    exported = torch.export.export(Cast(), args)
+    before = str(exported.graph)
+    with pytest.raises(ValueError, match="metadata assertion"):
+        mt.compile_torch(exported, *args, emit_dsl=emit_dsl)
+    assert str(exported.graph) == before

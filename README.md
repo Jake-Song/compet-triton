@@ -129,7 +129,9 @@ print(backend.paths[-1])
 
 [실행 검증](tests/frontend/test_torch_dsl.py)은 GEMM과 bias·ReLU, 전치, 브로드캐스트, 꼬리 타일, 마지막 축 축약과
 안정적인 Softmax를 조합한 단일 헤드 Attention을 포함합니다. 입력은 정적 1·2차원으로 제한되며,
-지원하지 않는 모델 연산은 컴파일 오류로 보고합니다. 축약은 행 전체가 VMEM에 들어가야 합니다.
+축약은 행 전체가 VMEM에 들어가야 합니다. 두 PyTorch 백엔드 모두 입력의 자료형과 장치 변환은 모델 호출 전에 수행하세요.
+현재 Torch-MLIR 패스에서 `Tensor.to()`가 생성하는 `_assert_tensor_metadata`를 처리하면 프로세스가 중단되므로
+이 연산을 발견하면 컴파일 오류를 반환합니다. 이미 FP32인 입력의 `.float()`도 같은 검사를 생성할 수 있습니다.
 
 ### 단일 커널의 스케줄 확인
 
