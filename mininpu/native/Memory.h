@@ -49,7 +49,7 @@ void Machine::linear(const Instruction &i) {
   } else {
     buf = mem[d["hbm_param"]].cast<Array>();
     if (num(d, "scalar") || num(d, "broadcast_row")) {
-      start = idx;
+      start = num(d, "repeat") ? 0 : idx;
       valid = 1;
     }
     if (start < 0) throw std::invalid_argument("Negative linear offset");

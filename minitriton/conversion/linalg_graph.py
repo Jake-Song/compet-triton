@@ -130,7 +130,7 @@ def _vector_kernel(node, target, name):
     builder = VectorBuilder(width)
     params = [f"arg{i}" for i in range(len(node["loads"]))]
     values = [
-        builder.load(param, repeat=kind == "repeat", broadcast_row=kind == "row")
+        builder.load(param, repeat=kind in ("repeat", "scalar"), broadcast_row=kind in ("row", "scalar"))
         for param, kind in zip(params, node["loads"], strict=True)
     ]
     for op in node["body"]:

@@ -100,6 +100,22 @@ LogicalResult lowerGraph(ModuleOp module) {
 using llvm::json::Array;
 using llvm::json::Object;
 
+// Torch-MLIR can replace a unit loop index with a constant zero. Only
+// accept that equivalent spelling when the referenced extent really is one.
+static bool matchesIndex(AffineExpr expr, unsigned axis, int64_t extent) {
+  return expr == getAffineDimExpr(axis, expr.getContext()) ||
+         (extent == 1 && expr == getAffineConstantExpr(0, expr.getContext()));
+}
+
+static bool directMap(AffineMap map, ArrayRef<int64_t> dims) {
+  if (map.getNumDims() != dims.size() || map.getNumResults() != dims.size())
+    return false;
+  for (auto [axis, size] : llvm::enumerate(dims))
+    if (!matchesIndex(map.getResult(axis), axis, size))
+      return false;
+  return true;
+}
+
 // Decode the scalar block of a row-parallel map. IDs start with the input
 // block arguments. The destination is deliberately unbound for pointwise ops.
 static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
@@ -108,14 +124,14 @@ static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
     return op.emitError("Unsupported Linalg map rank or arity");
   auto maps = op.getIndexingMapsArray();
   auto *ctx = op.getContext();
-  auto row = getAffineDimExpr(0, ctx), col = getAffineDimExpr(1, ctx);
+  auto row = getAffineDimExpr(0, ctx);
   auto singleton = AffineMap::get(2, 0, {row, getAffineConstantExpr(0, ctx)}, ctx);
   bool reduce = op.getNumReductionLoops() != 0;
   if (reduce) {
     auto init = op.getOutputs().front().getDefiningOp<linalg::FillOp>();
     if (rank != 2 || op.getNumReductionLoops() != 1 ||
         op.getIteratorTypesArray()[1] != utils::IteratorType::reduction ||
-        !init || !zero(init.getInputs().front()) || !maps.front().isIdentity() ||
+        !init || !zero(init.getInputs().front()) || !directMap(maps.front(), shape(op.getInputs().front())) ||
         (maps.back() != singleton && maps.back() != AffineMap::get(2, 0, row)))
       return op.emitError("Unsupported Linalg reduction, expected last-axis sum");
   } else if (!maps.back().isIdentity()) {
@@ -129,14 +145,23 @@ static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
   auto &block = op.getRegion().front();
   llvm::DenseMap<Value, int64_t> ids;
   for (unsigned i = 0; i < count; ++i) {
-    if (maps[i].isIdentity())
-      loads.push_back("direct");
-    else if (rank == 2 && maps[i] == AffineMap::get(2, 0, col))
-      loads.push_back("repeat");
-    else if (rank == 2 && maps[i] == singleton)
-      loads.push_back("row");
-    else
-      return op.emitError("Unsupported Linalg broadcast");
+    auto input = shape(op.getInputs()[i]);
+    auto map = maps[i];
+    if (input.empty() || input.size() > rank)
+      return op.emitError("Unsupported Linalg input rank");
+    bool repeat = input.size() < rank, scalar = false;
+    for (auto [j, size] : llvm::enumerate(input)) {
+      unsigned axis = rank - input.size() + j;
+      if (size == dims[axis] && matchesIndex(map.getResult(j), axis, size))
+        continue;
+      if (size != 1 || map.getResult(j) != getAffineConstantExpr(0, ctx))
+        return op.emitError("Unsupported Linalg broadcast");
+      if (axis == rank - 1)
+        scalar = true;
+      else
+        repeat = true;
+    }
+    loads.push_back(scalar ? (repeat ? "scalar" : "row") : (repeat ? "repeat" : "direct"));
     ids[block.getArgument(i)] = i;
   }
   auto result = block.getTerminator()->getOperand(0);

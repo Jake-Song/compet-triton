@@ -250,7 +250,7 @@ class Replay:
         else:
             array = self.mem[d["hbm_param"]].reshape(-1)
             if d.get("scalar") or d.get("broadcast_row"):
-                start, valid = self.pid[0], 1
+                start, valid = (0 if d.get("repeat") else self.pid[0]), 1
         region = array[start : start + valid]
         if i.op in ("DMA.LD.ASYNC", "DMA.RELOAD"):
             out = np.full(count, d.get("other", 0), np.float32)
