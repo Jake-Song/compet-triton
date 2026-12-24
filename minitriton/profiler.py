@@ -51,6 +51,8 @@ def simulate(config: dict) -> dict:
     fields = _COMMON | (_MATRIX if matrix else _VECTOR)
     optional = _MEMORY | _MESH | dict(fabric=(False, True)) | (dict(outputs=(1, 2, 3)) if matrix else _DEVICE)
     if not matrix:
+        optional.update(sram_access_model=("interval", "cycle"), port_width_bytes=(4, 8, 16),
+                        read_latency=range(1, 17), write_latency=range(1, 17))
         optional.update(vpu_issue_width=(1, 2, 4), vpu_pipelining=(False, True), parallel_math=(False, True))
     optional.update({name: (False, True) for name in CONTENTION_FIELDS})
     fields.update({k: v for k, v in optional.items() if k in config})
@@ -72,6 +74,7 @@ def simulate(config: dict) -> dict:
     # Older reports had one switch for the fabric and one for SRAM ports.
     simulation = mt.NPUSimulationOptions(
         trace=True,
+        sram_access_model=config.get("sram_access_model", "interval"),
         vpu_pipelining=config.get("vpu_pipelining", True),
         hbm_contention=config.get("hbm_contention", config.get("fabric", True)),
         noc_contention=config.get("noc_contention", config.get("fabric", True)),
@@ -81,7 +84,8 @@ def simulate(config: dict) -> dict:
     dma = mt.DMAConfig(channels=config["channels"], bytes_per_cycle=config["bandwidth"],
                        queue_depth=config.get("queue", 3), startup_cycles=config.get("startup", mt.DMAConfig.startup_cycles))
     layout = mt.NPUSRAMConfig(banks=config.get("banks", 32), read_ports=config.get("reads", 1),
-                              write_ports=config.get("writes", 1))
+                              write_ports=config.get("writes", 1), port_width_bytes=config.get("port_width_bytes", 4),
+                              read_latency=config.get("read_latency", 1), write_latency=config.get("write_latency", 1))
     mxu = mt.MXUConfig(dim=config["dim"], dataflow=config["flow"]) if matrix else mt.MXUConfig()
     control = mt.ControlUnitConfig(vpu_issue_width=config.get("vpu_issue_width", 2))
     core = mt.NPUCoreConfig(dma=dma, vmem=mt.VMEMConfig(layout=layout), mxu=mxu, control=control)

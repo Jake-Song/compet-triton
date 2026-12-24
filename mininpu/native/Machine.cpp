@@ -22,8 +22,9 @@ Machine::Machine(py::dict header, py::list instructions, py::dict cfg, py::dict 
     auto width = num(d, "width"), count = num(d, "count");
     if (width < 1 || count < 1 || width > INT32_MAX / count)
       throw std::invalid_argument("Invalid VPU lane count");
-    VectorUnit unit{width * count, num(d, "latency"), num(d, "initiation_interval")};
-    if (std::min(unit.latency, unit.interval) < 1 ||
+    VectorUnit unit{width * count, num(d, "latency"), num(d, "initiation_interval"),
+                    num(d, "operand_buffer_depth", 1), num(d, "result_buffer_depth", 1)};
+    if (std::min({unit.latency, unit.interval, unit.operands, unit.results}) < 1 ||
         std::max(unit.latency, unit.interval) > INT32_MAX)
       throw std::invalid_argument("Invalid VPU pipeline");
     vectorUnits.emplace(item.first.cast<string>(), unit);
@@ -223,15 +224,18 @@ py::dict Machine::counters(const MatrixMetrics &matrix) {
   for (auto &c : cores)
     counts.push_back(c.count);
   auto &s = stats;
+  auto &vpu = clock.vpuService;
   return py::dict(
       "history"_a = timeline.history, "events"_a = timeline.events, "resources"_a = timeline.resources(),
       "core_cycles"_a = clock.clocks(), "counts"_a = counts, "queue"_a = clock.queueWait,
       "port_stalls"_a = clock.portStalls,
+      "vpu_read_words"_a = vpu.readWords, "vpu_write_words"_a = vpu.writeWords,
+      "vpu_input_wait"_a = vpu.inputWait, "vpu_output_stall"_a = vpu.outputStall,
       "vpu_coissues"_a = timeline.vectorCoissues, "vpu_overlap"_a = timeline.vectorOverlap,
       "wait"_a = clock.inputWait, "output_wait"_a = clock.outputWait, "hbm_wait"_a = clock.hbmWait,
       "link_wait"_a = clock.linkWait, "link_bytes"_a = clock.nocBytes, "read"_a = (s.read + matrix.hbmRead),
-      "written"_a = s.written, "compute"_a = matrix.mxu, "bank"_a = (s.bank + matrix.bank),
-      "bank_write"_a = (s.writeBank + matrix.writeStalls), "vectors"_a = s.vectors, "vpu"_a = s.vpu,
+      "written"_a = s.written, "compute"_a = matrix.mxu, "bank"_a = (s.bank + matrix.bank + vpu.readBank),
+      "bank_write"_a = (s.writeBank + matrix.writeStalls + vpu.writeBank), "vectors"_a = s.vectors, "vpu"_a = s.vpu,
       "spill_read"_a = s.spillRead, "spill_written"_a = s.spillWritten, "spill_cycles"_a = s.spillCycles,
       "reread"_a = s.reread, "shared_read"_a = s.shared, "peak_shared"_a = matrix.sharedBytes,
       "stage"_a = matrix.staging, "multicast_saved"_a = matrix.multicastSaved, "reused"_a = matrix.reused,

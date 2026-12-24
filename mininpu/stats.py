@@ -5,6 +5,11 @@ from .events import NPUEvent, NPUResourceStats
 
 @dataclass(frozen=True, kw_only=True)
 class _ExecutionStats:
+    sram_access_model: str = "interval"
+    vpu_sram_read_bytes: int = 0
+    vpu_sram_write_bytes: int = 0
+    vpu_input_wait_cycles: int = 0
+    vpu_output_stall_cycles: int = 0
     vpu_pipelining: bool = True
     vpu_coissued_instructions: int = 0
     vpu_overlap_cycles: int = 0
@@ -149,6 +154,26 @@ class TileProgramStats(_PEStats):
 @dataclass(frozen=True)
 class GraphStats:
     stages: tuple
+
+    @property
+    def sram_access_model(self):
+        return self.stages[0].sram_access_model if self.stages else "interval"
+
+    @property
+    def vpu_sram_read_bytes(self):
+        return sum(s.vpu_sram_read_bytes for s in self.stages)
+
+    @property
+    def vpu_sram_write_bytes(self):
+        return sum(s.vpu_sram_write_bytes for s in self.stages)
+
+    @property
+    def vpu_input_wait_cycles(self):
+        return sum(s.vpu_input_wait_cycles for s in self.stages)
+
+    @property
+    def vpu_output_stall_cycles(self):
+        return sum(s.vpu_output_stall_cycles for s in self.stages)
 
     @property
     def vpu_pipelining(self):

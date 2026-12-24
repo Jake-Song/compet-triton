@@ -1,7 +1,7 @@
 // Per-core, in-order issue of independent vector instructions. Address ranges
 // are physical VMEM bytes, so reuse and partial aliases survive ISA lowering.
 #pragma once
-#include "Ports.h"
+#include "VectorMemory.h"
 #include <algorithm>
 #include <cstdint>
 #include <map>
@@ -22,12 +22,14 @@ struct VectorCommand {
   std::string_view unit;
   int64_t latency, interval;
   std::vector<VectorAccess> accesses;
+  VectorTraffic traffic{};
 };
 
 struct VectorIssue {
   int64_t start, blocker = 0, release = 0;
   const char *reason = nullptr;
   PortDelay port{};
+  VectorService service{};
 };
 
 class VectorPipeline {
@@ -40,11 +42,12 @@ class VectorPipeline {
   };
   std::vector<Live> active;
   std::map<std::string_view, Release> available;
-  Release last;
+  std::map<std::string_view, VectorOutput> outputs;
+  Release last, serial;
   int64_t issued = 0;
 
 public:
-  VectorIssue schedule(VectorCommand &cmd, int64_t now, int64_t cycles, int64_t width,
+  VectorIssue schedule(VectorCommand &cmd, int64_t now, int64_t &cycles, int64_t width,
                        int64_t event, PortCalendar &calendar, const BankLayout &layout,
                        const PortUse &ports, std::vector<int64_t> &parents) {
     VectorIssue result{now};
@@ -70,11 +73,21 @@ public:
         break;
       }
     }
+    if (cmd.traffic.serial) wait(serial, "resource_busy");
     wait(last, "vpu_issue_order");
     if (issued == width) wait({last.cycle + 1, last.event}, "vpu_issue_width");
     auto &pipe = available[cmd.unit];
     wait(pipe, "vpu_pipeline");
-    if (layout.contend) {
+    int64_t next = 0;
+    if (layout.cycle) {
+      calendar.beginVector(now);
+      VectorMemory memory(calendar, layout, result.start, event, result.port, result.service);
+      result.service.compute = cycles;
+      auto end = memory.run(cmd.traffic, cmd.latency, cmd.interval, outputs[cmd.unit], next);
+      cycles = end - result.start;
+      if (cmd.traffic.serial) serial = {end, event};
+      cmd.traffic = {};
+    } else if (layout.contend) {
       // Inputs enter first. Outputs reach the write ports after the initial
       // latency. Reserve both windows atomically, including any bank stalls.
       auto offset = cmd.latency - 1;
@@ -85,7 +98,7 @@ public:
     last = {result.start, event};
     // After accepting the final group, this unit can take another command
     // one initiation interval later, even if its last result is not ready.
-    pipe = {result.start + cycles - cmd.latency + cmd.interval, event};
+    pipe = {layout.cycle ? next : result.start + cycles - cmd.latency + cmd.interval, event};
     active.push_back({{result.start + cycles, event}, std::move(cmd.accesses)});
     return result;
   }

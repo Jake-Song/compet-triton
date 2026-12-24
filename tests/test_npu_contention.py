@@ -27,7 +27,8 @@ def test_explicit_memory_hardware_and_legacy_header_replay():
     image = Program.decode(mt.compile_npu_matmul(32, 32, 64).binary)
     hw = image.header["hw"]
     assert hw["fabric"] == chip.fabric.v1_config()
-    assert hw["sram"] == dict(banks=32, read_ports=1, write_ports=1, lanes=16)
+    assert hw["sram"] == dict(banks=32, read_ports=1, write_ports=1, lanes=16,
+                              port_width_bytes=4, read_latency=1, write_latency=1)
     x = np.ones((32, 64), "f")
 
     def run():

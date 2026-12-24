@@ -161,6 +161,7 @@ def timeline_data(source) -> dict:
                 vmem=stats.vmem_used_bytes, capacity=stats.vmem_capacity_bytes,
                 contention=stats.contention, hbmWait=stats.hbm_wait_cycles, linkWait=stats.link_wait_cycles,
                 noc=stats.noc_bytes, vpuPipelining=stats.vpu_pipelining,
+                sramAccessModel=stats.sram_access_model,
                 vpuCoissued=stats.vpu_coissued_instructions, vpuOverlap=stats.vpu_overlap_cycles)
     if isinstance(stats, GraphStats):
         data.update(kind="graph", stageCount=len(stats.stages))

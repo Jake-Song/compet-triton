@@ -7,6 +7,7 @@ namespace npu {
 
 struct VectorUnit {
   int64_t lanes, latency, interval;
+  int64_t operands = 1, results = 1;
   int64_t groups(int64_t elements) const { return elements ? 1 + (elements - 1) / lanes : 0; }
   int64_t cycles(int64_t groups) const { return groups ? latency + (groups - 1) * interval : 0; }
 };

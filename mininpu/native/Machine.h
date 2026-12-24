@@ -190,8 +190,27 @@ public:
     if (e.issueBlocker) edges[e.issueBlocker] = std::max(edges[e.issueBlocker], e.issueRelease);
     if (!e.pipelined && last && released > e.issue && released <= e.start)
       edges[last] = std::max(edges[last], released);
+    if (e.service) {
+      const auto &s = *e.service;
+      meta["bank_stall_cycles"] = s.readBank + s.writeBank;
+      meta["vpu_sram_read_bytes"] = 4 * s.readWords;
+      meta["vpu_sram_write_bytes"] = 4 * s.writeWords;
+      meta["vpu_input_wait_cycles"] = s.inputWait;
+      meta["vpu_output_stall_cycles"] = s.outputStall;
+      meta["vpu_compute_cycles"] = s.compute;
+      py::tuple groups(s.groups.size()), transfers(s.transfers.size());
+      size_t index = 0;
+      for (auto [fetch, compute, write, done] : s.groups)
+        groups[index++] = py::make_tuple(fetch, compute, write, done);
+      index = 0;
+      for (auto &[tick, amounts] : s.transfers)
+        transfers[index++] = py::make_tuple(tick, amounts[0], amounts[1]);
+      meta["vpu_groups"] = groups;
+      meta["sram_transfers"] = transfers;
+    }
     if (e.port.cycles) {
-      edges[e.port.blocker] = std::max(edges[e.port.blocker], e.start);
+      // In cycle mode arbitration can also stall an already issued group.
+      if (e.port.blocker) edges[e.port.blocker] = std::max(edges[e.port.blocker], e.start);
       meta["port_stall_cycles"] = e.port.cycles;
       meta["port_bank"] = e.port.bank;
       meta["port_access"] = e.port.write ? "W" : "R";
@@ -245,7 +264,11 @@ inline FabricSpec fabricSpec(const py::dict &cfg, Int count) {
 
 inline BankLayout bankLayout(const py::dict &d) {
   BankLayout layout{num(d, "banks"), num(d, "read_ports"), num(d, "write_ports"), num(d, "lanes")};
-  if (!layout.valid() || !layout.banks) throw std::invalid_argument("Invalid SRAM layout");
+  layout.portWords = num(d, "port_width_bytes", 4) / 4;
+  layout.readLatency = num(d, "read_latency", 1);
+  layout.writeLatency = num(d, "write_latency", 1);
+  if (!layout.valid() || !layout.banks || layout.portWords < 1 ||
+      layout.readLatency < 1 || layout.writeLatency < 1) throw std::invalid_argument("Invalid SRAM layout");
   return layout;
 }
 
@@ -253,6 +276,8 @@ inline BankLayout runtimeLayout(const py::dict &cfg) {
   if (!cfg.contains("sram") || cfg["sram"].is_none()) return {};
   auto layout = bankLayout(cfg["sram"].cast<py::dict>());
   layout.contend = simulationFlag(cfg, "sram_port_contention");
+  layout.cycle = cfg.contains("simulation") &&
+                 strval(cfg["simulation"].cast<py::dict>(), "sram_access_model") == "cycle";
   layout.conflicts = simulationFlag(cfg, "sram_bank_conflicts");
   return layout;
 }
@@ -336,7 +361,7 @@ class Machine {
       throw Overflow("VMEM out of bounds at PC " + std::to_string(pc));
     Span range{addr, addr + count * 4};
     if (owner == cid) clock.ports.add(hw.layout, write, addr / 4, count);
-    if (vectorAccesses && vectorPipelining) vectorAccesses->push_back({range.lo, range.hi, write});
+    if (vectorAccesses && (vectorPipelining || hw.layout.cycle)) vectorAccesses->push_back({range.lo, range.hi, write});
     if (timeline.trace) accesses.append(py::make_tuple(write ? "W" : "R", addr, range.hi));
     for (auto &[_, input] : c.inputs)
       for (auto span : input.spans)

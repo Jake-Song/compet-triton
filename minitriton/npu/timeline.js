@@ -128,7 +128,7 @@ function record(data,name=title(data)){
 async function simulate(){
   const config={};
   for(const [key,value] of new FormData(form)){
-    config[key]=["kind","tile","flow"].includes(key)?value:Number(value);
+    config[key]=["kind","tile","flow","sram_access_model"].includes(key)?value:Number(value);
   }
   for(const box of form.querySelectorAll("input[type=checkbox]:enabled"))config[box.name]=box.checked;
   error("");
@@ -152,7 +152,7 @@ async function simulate(){
 
 // A CLI --trace file has no simulator counters. Only derive observable lane
 // statistics, keeping them separate from complete profile reports.
-function traceData({events,critical_path,profile,contention,vpuPipelining,vpuCoissued,vpuOverlap}){
+function traceData({events,critical_path,profile,contention,sramAccessModel,vpuPipelining,vpuCoissued,vpuOverlap}){
   critical_path??=profile?.critical_path;
   const units=new Map(), cores=new Set();
   let total=0;
@@ -174,7 +174,7 @@ function traceData({events,critical_path,profile,contention,vpuPipelining,vpuCoi
   }
   const resources=Array.from(units.values());
   for(const r of resources)r.idle_cycles=total-r.busy_cycles;
-  return {events,raw:true,contention,vpuPipelining,vpuCoissued,vpuOverlap,profile:{total_cycles:total,resources,critical_path,cores:Array.from(cores,core=>({core}))}};
+  return {events,raw:true,contention,sramAccessModel,vpuPipelining,vpuCoissued,vpuOverlap,profile:{total_cycles:total,resources,critical_path,cores:Array.from(cores,core=>({core}))}};
 }
 el("open").onclick=()=>el("file").click();
 el("file").onchange=async event=>{
@@ -304,10 +304,16 @@ function renderCounters(d,lanes){
   const units=new Map();
   for(const e of d.events){
     if(e.resource!=="VPU"||!e.execution_unit)continue;
-    const cycles=e.end_cycle-e.start_cycle-e.bank_stall_cycles;
+    const cycles=e.vpu_compute_cycles||e.end_cycle-e.start_cycle-e.bank_stall_cycles;
     units.set(e.execution_unit,(units.get(e.execution_unit)??0)+cycles);
   }
   if(units.size)metrics("VPU 계산 합계 (사이클)",[...units]);
+  if(d.sramAccessModel==="cycle"&&d.events.some(e=>e.vpu_groups?.length)){
+    const sum=field=>d.events.reduce((n,e)=>n+(e[field]||0),0);
+    metrics("사이클별 VPU SRAM",[
+      ["읽기 (B)",sum("vpu_sram_read_bytes")],["쓰기 (B)",sum("vpu_sram_write_bytes")],
+      ["입력 대기 (cy)",sum("vpu_input_wait_cycles")],["결과 버퍼 대기 (cy)",sum("vpu_output_stall_cycles")]]);
+  }
   if(units.size&&d.vpuPipelining!=null){
     const rows=[["파이프라인",d.vpuPipelining?"켜짐":"꺼짐"],["동시 발행 추가 명령",d.vpuCoissued],
       ["중첩 합계 (사이클)",d.vpuOverlap]];
@@ -701,6 +707,14 @@ function renderTimeline(d,lanes,peIssues){
       ["전송 B",e.nbytes],["공유 SRAM 읽기 B",e.shared_bytes],["VMEM 재사용 B",e.reused_bytes]]){
       if(v==null)continue;
       const part=add(values,"span",k+" ");add(part,"b",fmt(v));
+    }
+    if(e.vpu_groups?.length){
+      const details=add(info,"details");
+      add(details,"summary","VPU 그룹과 사이클별 SRAM 전송");
+      const group=add(details,"pre","그룹  읽기 요청  계산 시작  쓰기 요청  준비 완료");
+      group.textContent+="\n"+e.vpu_groups.map((row,i)=>[i,...row.map(t=>t+e.start_cycle)].join("      ")).join("\n");
+      const transfers=add(details,"pre","사이클  읽기 (B)  쓰기 (B)");
+      transfers.textContent+="\n"+e.sram_transfers.map(([t,r,w])=>[t+e.start_cycle,r*4,w*4].join("      ")).join("\n");
     }
     explain(info,e,index,jump);
   }

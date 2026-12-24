@@ -53,6 +53,10 @@
     </fieldset>
     <fieldset id="vector" hidden disabled>
       <label class="check"><input type="checkbox" name="parallel_math">exp(x) + abs(y) 사용 (기본 x + y)</label>
+      <label>VPU SRAM 접근<select name="sram_access_model"><option value="interval">명령 구간</option><option value="cycle">사이클별</option></select></label>
+      <label>포트당 바이트 / 사이클<select name="port_width_bytes"><option>4</option><option>8</option><option>16</option></select></label>
+      <label>SRAM 읽기 지연<input name="read_latency" type="number" min="1" max="16" value="1" required></label>
+      <label>SRAM 쓰기 지연<input name="write_latency" type="number" min="1" max="16" value="1" required></label>
       <label>VPU 발행 폭<select name="vpu_issue_width"><option>1</option><option selected>2</option><option>4</option></select></label>
       <label class="check"><input type="checkbox" name="vpu_pipelining" checked>VPU 파이프라인과 동시 발행</label>
       <label>벡터 길이<input type="number" name="size" min="1" max="32768" value="1003" required></label>

@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from .events import PEUpdate
 
@@ -21,6 +22,7 @@ class NPUSimulationOptions:
     sram_bank_conflicts: bool = True
     sram_port_contention: bool = True
     vpu_pipelining: bool = True
+    sram_access_model: Literal["interval", "cycle"] = "interval"
 
     def contention(self) -> dict[str, bool]:
         """Resource contention switches, independent of the vector issue model."""
@@ -30,6 +32,8 @@ class NPUSimulationOptions:
         for name in ("trace", "check_bits", "vpu_pipelining", *CONTENTION_FIELDS):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
+        if self.sram_access_model not in ("interval", "cycle"):
+            raise ValueError("sram_access_model must be 'interval' or 'cycle'")
         if type(self.max_steps) is not int or not 1 <= self.max_steps <= 2**63 - 1:
             raise ValueError("max_steps must be a positive 64-bit integer")
         if self.on_pe_update is not None and not callable(self.on_pe_update):

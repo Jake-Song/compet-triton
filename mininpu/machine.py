@@ -213,7 +213,8 @@ class NPUSimulator:
         except ImportError as exc:
             raise RuntimeError("Build the C++ simulator with make -C mininpu") from exc
         config = self._prepare(grid)
-        config["simulation"] = dict(options.contention(), vpu_pipelining=options.vpu_pipelining)
+        config["simulation"] = dict(options.contention(), vpu_pipelining=options.vpu_pipelining,
+                                    sram_access_model=options.sram_access_model)
         detailed = config.get("pe_dataflow", "throughput") != "throughput"
         if check_bits:
             from ._replay import Replay
@@ -280,6 +281,11 @@ class NPUSimulator:
             link_wait_cycles=s.link_wait,
             noc_bytes=s.link_bytes,
             contention={k: config["simulation"][k] for k in CONTENTION_FIELDS},
+            sram_access_model=config["simulation"]["sram_access_model"],
+            vpu_sram_read_bytes=s.vpu_read_words * 4,
+            vpu_sram_write_bytes=s.vpu_write_words * 4,
+            vpu_input_wait_cycles=s.vpu_input_wait,
+            vpu_output_stall_cycles=s.vpu_output_stall,
             vpu_pipelining=config["simulation"]["vpu_pipelining"],
             vpu_coissued_instructions=s.vpu_coissues,
             vpu_overlap_cycles=s.vpu_overlap,

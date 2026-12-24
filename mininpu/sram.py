@@ -13,8 +13,18 @@ class NPUSRAMConfig:
     read_ports: int = 1
     write_ports: int = 1
     lanes: int = 16
+    port_width_bytes: int = 4
+    read_latency: int = 1
+    write_latency: int = 1
 
     def __post_init__(self):
+        if (type(self.port_width_bytes) is not int or self.port_width_bytes % 4
+                or not 4 <= self.port_width_bytes <= 1024):
+            raise ValueError("port_width_bytes must be a multiple of 4 in [4, 1024]")
+        for field in ("read_latency", "write_latency"):
+            value = getattr(self, field)
+            if type(value) is not int or not 1 <= value <= 2**31 - 1:
+                raise ValueError(f"{field} must be a positive 32-bit integer")
         if any(
             type(v) is not int or not 1 <= v <= 256
             for v in (self.banks, self.read_ports, self.write_ports, self.lanes)

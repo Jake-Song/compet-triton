@@ -127,7 +127,12 @@ struct Operand {
   const float *data = nullptr;
   Shape shape;
   Type type = Type::F32;
-  Number at(Int index) const { return data ? readLane(data, index, type) : constant; }
+  VectorTraffic *traffic = nullptr;
+  Int wordBase = 0;
+  Number at(Int index) const {
+    if (traffic) traffic->read(wordBase + index * words(type), words(type));
+    return data ? readLane(data, index, type) : constant;
+  }
   Number get(Int index, const Shape &out) const {
     if (!data) return constant;
     if (shape == out) return at(index);
@@ -162,6 +167,7 @@ inline std::vector<Operand> Machine::operands(const Instruction &i, const Shape 
     else {
       sources.push_back(addr);
       arg.shape = d.contains("inputs") ? d["inputs"][py::int_(j)].cast<Shape>() : shape;
+      arg.wordBase = addr / 4;
       arg.data = view(cid, addr, elements(arg.shape) * words(arg.type), false, vectorAccesses);
     }
   }

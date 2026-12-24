@@ -81,6 +81,15 @@ class NPUEvent:
     port_bank: int | None = None
     port_access: str | None = None
     execution_unit: str | None = None
+    vpu_compute_cycles: int = 0
+    vpu_sram_read_bytes: int = 0
+    vpu_sram_write_bytes: int = 0
+    vpu_input_wait_cycles: int = 0
+    vpu_output_stall_cycles: int = 0
+    # Group timestamps relative to start_cycle: fetch, execute, write request, ready.
+    vpu_groups: tuple[tuple[int, int, int, int], ...] = ()
+    # (relative cycle, words read, words written) for occupied SRAM cycles.
+    sram_transfers: tuple[tuple[int, int, int], ...] = ()
 
     @property
     def duration(self) -> int:

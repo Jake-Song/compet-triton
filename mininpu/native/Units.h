@@ -258,11 +258,44 @@ void Machine::vector(const Instruction &i) {
   auto unitName = vectorUnitName(name, integerLane);
   const auto &unit = vectorUnits.at(unitName);
   Int groups = unit.groups(n), tree = 0;
+  VectorTraffic traffic;
+  if (hw.layout.cycle) {
+    traffic.banks = hw.layout.banks;
+    traffic.lanes = unit.lanes;
+    traffic.dst = i.dst / 4;
+    traffic.words = words(type);
+    traffic.elements = n;
+    traffic.operandDepth = unit.operands;
+    traffic.resultDepth = unit.results;
+    traffic.serial = !vectorPipelining;
+    traffic.reads.resize(groups);
+    for (auto &arg : args)
+      if (arg.data) arg.traffic = &traffic;
+    // Overlapping remaps cannot write an early group over a future input.
+    for (const auto &access : vectorAccesses)
+      if (!access.write && access.conflicts(vectorAccesses.front()) &&
+          (access.lo != i.dst || access.hi != i.dst + 4 * n * words(type) ||
+           std::string_view(unitName) == "permutation"))
+        traffic.deferredWrite = true;
+  }
   std::vector<Number> result(n);
   if (name.find("reduce_") == 0 || i.op == "SCAN" || i.op == "SORT" ||
       i.op == "TOPK" || i.op == "ARGSORT") {
     Int valid = length < 0 ? -1 : std::max<Int>(0, length - idx * block);
     Lines lines(x, d, valid);
+    if (hw.layout.cycle) {
+      // Stage each source once in axis traversal order. Host sort/comparison
+      // code may visit an element many times in its own scratch storage.
+      x.traffic = nullptr;
+      traffic.deferredWrite = true;
+      groups = unit.groups(elements(x.shape));
+      traffic.reads.resize(groups);
+      for (Int g = 0; g < lines.outer * lines.inner; ++g)
+        for (Int j = 0; j < lines.active; ++j) {
+          traffic.select(g * lines.width + j);
+          traffic.read(x.wordBase + lines.offset(g, lines.width, j) * words(x.type), words(x.type));
+        }
+    }
     collective(name, d, x, result, lines);
     // Typed collectives issue one vector per input group before the tree.
     // Legacy v1 reductions were billed by destination width.
@@ -276,9 +309,15 @@ void Machine::vector(const Instruction &i) {
     if (!x.data || n != (scatter ? size : updates))
       throw std::invalid_argument("Invalid gather/scatter shape");
     IndexMap locate(d, indexShape, size, args[1]);
-    if (scatter)
-      for (Int j = 0; j < size; ++j) result[j] = x.at(j);
+    if (scatter) {
+      traffic.deferredWrite = true;
+      for (Int j = 0; j < size; ++j) {
+        traffic.select(j);
+        result[j] = x.at(j);
+      }
+    }
     for (Int j = 0; j < updates; ++j) {
+      traffic.select(scatter ? j % size : j);
       Int pos = locate(args[1], j, indexShape);
       if (pos < 0 || pos >= size) throw std::out_of_range("Index outside tensor");
       if (scatter) result[pos] = args[2].get(j, indexShape);
@@ -300,6 +339,7 @@ void Machine::vector(const Instruction &i) {
         rest /= shape[k];
       }
       if (offset < 0 || offset >= size) throw std::out_of_range("Slice outside tensor");
+      traffic.select(j);
       result[j] = x.at(offset);
     }
   } else if (i.op == "CAT") {
@@ -312,14 +352,17 @@ void Machine::vector(const Instruction &i) {
         n/(left+right)*left != elements(x.shape) || n/(left+right)*right != elements(args[1].shape))
       throw std::invalid_argument("Incompatible concatenation");
     for (Int j = 0; j < n; ++j) {
+      traffic.select(j);
       Int outer = j/(left+right), col = j%(left+right);
       result[j] = col < left ? x.at(outer*left+col) : args[1].at(outer*right+col-left);
     }
   } else if (i.op == "TRANSPOSE") {
     if (!x.data || x.shape.size() != 2 || shape != Shape{x.shape[1], x.shape[0]})
       throw std::invalid_argument("Invalid transpose");
-    for (Int j = 0; j < n; ++j)
+    for (Int j = 0; j < n; ++j) {
+      traffic.select(j);
       result[j] = x.at((j % shape[1]) * shape[0] + j / shape[1]);
+    }
   } else if (i.op == "VFILL") {
     std::fill(result.begin(), result.end(), literal(d["value"]));
   } else if (i.op == "VRANGE") {
@@ -328,12 +371,16 @@ void Machine::vector(const Instruction &i) {
     Int size = elements(x.shape);
     if (!x.data || (i.op == "RESHAPE" ? size != n : size % n != 0))
       throw std::invalid_argument("Invalid reshape or reduction result");
-    for (Int j = 0; j < n; ++j) result[j] = x.at(j * (size / n));
+    for (Int j = 0; j < n; ++j) {
+      traffic.select(j);
+      result[j] = x.at(j * (size / n));
+    }
   } else {
     bool integer =
         i.op == "ADD" || i.op == "SUB" || i.op == "MUL" || i.op == "DIV" || i.op == "REM" ||
         i.op == "SHL" || i.op == "AND" || i.op == "OR" || i.op == "XOR";
     for (Int j = 0; j < n; ++j) {
+      traffic.select(j);
       auto a = x.get(j, shape), b = args[1].get(j, shape);
       if (integer || name.find("cmp") == 0)
         result[j] = scalar(integer ? i.op : name, a, b);
@@ -355,17 +402,18 @@ void Machine::vector(const Instruction &i) {
     for (Int j = 0; j < n; ++j) writeLane(dst, j, type, result[j]);
   }
   if (type == Type::F32 || type == Type::BF16 || type == Type::F16) report(dst, 1, n, n);
-  auto read = hw.bankPenalty * contiguous(hw.layout, sources, n, false, unit.lanes);
-  auto write = hw.bankPenalty * contiguous(hw.layout, {i.dst}, n, true, unit.lanes);
+  auto read = hw.layout.cycle ? 0 : hw.bankPenalty * contiguous(hw.layout, sources, n, false, unit.lanes);
+  auto write = hw.layout.cycle ? 0 : hw.bankPenalty * contiguous(hw.layout, {i.dst}, n, true, unit.lanes);
   auto cycles = unit.cycles(groups) + tree + read + write;
   stats.vectors += groups + tree;
   stats.bank += read;
   stats.writeBank += write;
   stats.vpu += cycles;
   mark("npu.vpu_" + name, read + write, 0, 0, -1, {}, unitName);
-  if (vectorPipelining)
+  traffic.tree = tree;
+  if (vectorPipelining || hw.layout.cycle)
     clock.issueVector(cid, cycles, d.contains("bundle"),
-                      {unitName, unit.latency, unit.interval, std::move(vectorAccesses)});
+                      {unitName, unit.latency, unit.interval, std::move(vectorAccesses), std::move(traffic)});
   else
     clock.issue(cid, Timing::VPU, cycles, 0, 0, d.contains("bundle"));
 }

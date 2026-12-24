@@ -25,6 +25,8 @@ def main():
             for field in CONTENTION_FIELDS:
                 cmd.add_argument("--" + field.replace("_", "-"), action=argparse.BooleanOptionalAction,
                                  default=True, help="Include this source of contention (default: enabled)")
+            cmd.add_argument("--sram-access-model", choices=("interval", "cycle"), default="interval",
+                             help="VPU SRAM timing model (default: interval)")
             cmd.add_argument("--vpu-pipelining", action=argparse.BooleanOptionalAction, default=True,
                              help="Enable pipelined vector execution and concurrent issue")
             cmd.add_argument("--check-bits", action="store_true", help="Verify results with the integer reference")
@@ -44,6 +46,7 @@ def main():
                     values[key] = value if value.ndim else value.item()
         sim.bind_inputs(values)
         options = NPUSimulationOptions(trace=opts.trace is not None, check_bits=opts.check_bits,
+                                       sram_access_model=opts.sram_access_model,
                                        vpu_pipelining=opts.vpu_pipelining,
                                        **{field: getattr(opts, field) for field in CONTENTION_FIELDS})
         stats = sim.run(grid=opts.grid, simulation=options)
@@ -52,6 +55,7 @@ def main():
         if opts.trace:
             opts.trace.write_text(
                 json.dumps(dict(contention=stats.contention, vpuPipelining=stats.vpu_pipelining,
+                                sramAccessModel=stats.sram_access_model,
                                 vpuCoissued=stats.vpu_coissued_instructions, vpuOverlap=stats.vpu_overlap_cycles,
                                 issued=sim.history, events=[asdict(e) for e in stats.timeline],
                                 critical_path=[asdict(step) for step in critical_path(stats.timeline)]))

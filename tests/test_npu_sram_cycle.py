@@ -1,0 +1,222 @@
+"""Cycle-level VPU operand supply, writeback and integration with the ISA."""
+
+from collections import Counter
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+import minitriton as mt
+from mininpu import Program
+from mininpu.events import critical_path
+from minitriton.profiler import simulate
+
+
+CYCLE = mt.NPUSimulationOptions(trace=True, sram_access_model="cycle")
+EXP = ("VPU.VEXP.F32", 2048, 0)
+ADD = ("VPU.VADD.F32", 3072, 0, 1024)
+FMA = ("VPU.VFMA.F32", 4096, 0, 512, 1024)
+
+
+def image(*ops, n=128, layout=mt.NPUSRAMConfig(), unit=mt.ExecutionUnitConfig()):
+    chip = mt.NPUHardwareSpec(core=mt.NPUCoreConfig(
+        vmem=mt.VMEMConfig(layout=layout),
+        vpu=mt.VPUConfig(sfu=unit, fp_alu=unit, fma=unit, permutation=unit)))
+    p = Program(dict(name="sram", hw=chip.v1_config(), args=[], outputs=[], counters="tile", vmem=8192))
+    for opcode, *args in ops:
+        desc = dict(shape=[n], arity=len(args) - 1)
+        if isinstance(args[-1], dict):
+            extra = args.pop()
+            desc.update(arity=len(args) - 1, **extra)
+        p.emit(opcode, *args, desc=desc)
+    p.emit("HALT")
+    return mt.NPUSimulator().load_binary(p.encode())
+
+
+def check_transfers(stats, capacity):
+    traffic = Counter()
+    total_read = total_write = 0
+    for e in stats.timeline:
+        if e.resource != "VPU":
+            continue
+        assert e.vpu_groups
+        assert all(0 <= fetch <= execute <= write <= ready <= e.duration
+                   for fetch, execute, write, ready in e.vpu_groups)
+        assert sum(r * 4 for _, r, _ in e.sram_transfers) == e.vpu_sram_read_bytes
+        assert sum(w * 4 for _, _, w in e.sram_transfers) == e.vpu_sram_write_bytes
+        total_read += e.vpu_sram_read_bytes
+        total_write += e.vpu_sram_write_bytes
+        for t, r, w in e.sram_transfers:
+            assert 0 <= t < e.duration
+            traffic[e.core, e.start_cycle + t, "read"] += r
+            traffic[e.core, e.start_cycle + t, "write"] += w
+    assert (total_read, total_write) == (stats.vpu_sram_read_bytes, stats.vpu_sram_write_bytes)
+    assert max(traffic.values()) <= capacity
+    path = critical_path(stats.timeline)
+    assert sum(s.end_cycle - s.start_cycle for s in path) == stats.total_cycles
+
+
+@pytest.mark.parametrize("command,read_ticks", [(EXP, 4), (ADD, 8), (FMA, 12)])
+def test_absolute_bandwidth_and_latency(command, read_ticks):
+    sim = image(command)
+    stats = sim.run(simulation=CYCLE)
+    e, = stats.timeline
+    assert e.vpu_groups == ((0, read_ticks, read_ticks + 1, read_ticks + 5),)
+    assert stats.total_cycles == read_ticks + 5
+    assert stats.vpu_input_wait_cycles == read_ticks
+    assert stats.vpu_compute_cycles == 1
+    assert stats.bank_read_stall_cycles == stats.port_stall_cycles == 0
+    check_transfers(stats, 32)
+    assert stats == sim.run(simulation=replace(CYCLE, trace=False))
+    ideal = sim.run(simulation=replace(CYCLE, sram_bank_conflicts=False, sram_port_contention=False))
+    assert ideal.total_cycles == stats.total_cycles
+    assert sim.run().sram_access_model == "interval"
+
+
+def test_partial_grants_and_delayed_consumer():
+    # EXP reads banks 0..3. Independent ABS reads 2..5, so banks 4,5
+    # can deliver immediately. Both instructions are issued on cycle zero.
+    abs_op = ("VPU.VABS.F32", 3072, 8)
+    consume = ("VPU.VADD.F32", 4096, 2048, 3072)
+    sim = image(EXP, abs_op, consume, n=4, layout=mt.NPUSRAMConfig(banks=8))
+    stats = sim.run(simulation=CYCLE)
+    exp, absolute, add = stats.timeline
+    assert exp.start_cycle == absolute.start_cycle == 0
+    assert absolute.sram_transfers[:2] == ((0, 2, 0), (1, 2, 0))
+    assert absolute.port_stall_cycles == 1
+    assert add.start_cycle == absolute.ready_cycle == 4
+    assert add.stall_reason == "vpu_dependency"
+    check_transfers(stats, 8)
+    serial = sim.run(simulation=replace(CYCLE, vpu_pipelining=False))
+    assert serial.timeline[1].start_cycle == exp.ready_cycle
+    assert serial.vpu_coissued_instructions == 0
+    ideal = sim.run(simulation=replace(CYCLE, sram_port_contention=False))
+    assert ideal.timeline[1].vpu_groups == ((0, 1, 2, 3),)
+    assert ideal.port_stall_cycles == 0
+    assert ideal.bank_read_stall_cycles == 1  # Both inputs to ADD still alias banks.
+
+
+def test_physical_stride_and_port_width():
+    # A stride of four words on four banks routes the full vector to bank 0.
+    reindex = ("REINDEX", 1024, 0, dict(inputs=[[16]], strides=[4]))
+    layout = mt.NPUSRAMConfig(banks=4)
+    sim = image(reindex, layout=layout, n=4)
+    stats = sim.run(simulation=CYCLE)
+    assert stats.vpu_input_wait_cycles == 4 and stats.bank_read_stall_cycles == 3
+    assert stats.total_cycles == 6
+    assert sim.run(simulation=replace(CYCLE, sram_bank_conflicts=False)).total_cycles == 3
+    for key, value in (("read_ports", 2), ("port_width_bytes", 8)):
+        wider = image(reindex, layout=replace(layout, **{key: value}), n=4).run(simulation=CYCLE)
+        assert wider.total_cycles == 4
+        assert wider.bank_read_stall_cycles == 1
+
+
+def test_fifo_credits_survive_group_and_instruction_boundaries():
+    slow = mt.NPUSRAMConfig(read_latency=3)
+    narrow = mt.ExecutionUnitConfig(width=4)
+    deep = replace(narrow, operand_buffer_depth=3)
+    assert image(EXP, layout=slow, n=12, unit=narrow).run(simulation=CYCLE).total_cycles == 11
+    assert image(EXP, layout=slow, n=12, unit=deep).run(simulation=CYCLE).total_cycles == 7
+    slow = mt.NPUSRAMConfig(write_latency=5)
+    for ops, n in [([EXP], 8), ([EXP, ("VPU.VEXP.F32", 3072, 32)], 4)]:
+        stalled = image(*ops, layout=slow, n=n, unit=narrow).run(simulation=CYCLE)
+        free = image(*ops, layout=slow, n=n, unit=replace(narrow, result_buffer_depth=2)).run(simulation=CYCLE)
+        assert stalled.vpu_output_stall_cycles > 0 and stalled.total_cycles == 12
+        assert free.vpu_output_stall_cycles == 0 and free.total_cycles < stalled.total_cycles
+        check_transfers(stalled, 32)
+
+
+def test_broadcast_integer_and_constant_traffic():
+    op = ("ADD", 2048, 0, 1024, dict(dtype="i64", inputs=[[1], [4]], input_types=["i64", "i64"]))
+    stats = image(op, n=4).run(simulation=CYCLE)
+    assert stats.vpu_sram_read_bytes == 64 and stats.vpu_sram_write_bytes == 32
+    assert stats.vpu_input_wait_cycles == 5  # Four broadcast loads plus one colliding word per bank.
+    fill = image(("VFILL", 0, dict(value=1)), n=4).run(simulation=CYCLE)
+    assert fill.vpu_sram_read_bytes == 0
+    assert fill.timeline[0].vpu_groups == ((0, 0, 1, 2),)
+
+
+def test_attention_same_binary_issue_and_data_supply():
+    from examples.flash_attention import flash_attention_tiled
+
+    rng = np.random.default_rng(7)
+    q, k, v = (rng.standard_normal((rows, 32), dtype=np.float32) for rows in (17, 49, 49))
+    kernel = flash_attention_tiled.compile(q, k, v, np.empty_like(q), 17, 49, 32,
+                                           BM=16, BN=16, SCALE=32**-0.5)
+    scores = (q @ k.T) * 32**-0.5
+    weights = np.exp(scores - scores.max(axis=1, keepdims=True))
+    expected = (weights / weights.sum(axis=1, keepdims=True)) @ v
+    for ports in (1, 2):
+        layout = mt.NPUSRAMConfig(read_ports=ports, write_ports=ports)
+        chip = mt.NPUHardwareSpec(core=mt.NPUCoreConfig(vmem=mt.VMEMConfig(layout=layout)))
+        sim = mt.NPUSimulator(chip).load_binary(kernel.binary).bind_inputs(Q=q, K=k, V=v)
+        stats = sim.run(grid=2, simulation=CYCLE)
+        np.testing.assert_allclose(sim.read_output(), expected, atol=1e-4, rtol=1e-4)
+        check_transfers(stats, 32 * ports)
+        assert stats.vpu_coissued_instructions > 0
+        if ports == 2:
+            exp, sub = [e for e in stats.timeline if e.pc in (42, 43)][:2]
+            assert exp.start_cycle == sub.start_cycle
+            assert exp.vpu_sram_read_bytes + sub.vpu_sram_read_bytes == 1152
+            assert exp.vpu_groups[0][1] == 2 and sub.vpu_groups[0][1] == 5
+            assert sub.ready_cycle - exp.start_cycle == 8
+
+
+def test_web_sram_timing_and_bundle():
+    config = dict(kind="vector", size=1003, chunk=128, channels=2, bandwidth=64,
+                  parallel_math=True, sram_access_model="cycle")
+    data = simulate(config)
+    assert data["sramAccessModel"] == "cycle"
+    assert any(e["sram_transfers"] and e["vpu_groups"] for e in data["events"])
+    assert simulate(dict(config, port_width_bytes=8))["sram"]["port_width_bytes"] == 8
+    with pytest.raises(ValueError):
+        simulate(dict(config, sram_access_model="other"))
+
+
+def test_reject_invalid_cycle_settings():
+    for cls, option, value in [(mt.NPUSimulationOptions, "sram_access_model", "invalid"),
+                               (mt.NPUSRAMConfig, "port_width_bytes", 6),
+                               (mt.NPUSRAMConfig, "read_latency", 0),
+                               (mt.NPUSRAMConfig, "write_latency", True),
+                               (mt.ExecutionUnitConfig, "result_buffer_depth", 0),
+                               (mt.ExecutionUnitConfig, "operand_buffer_depth", False)]:
+        with pytest.raises(ValueError, match=option):
+            cls(**{option: value})
+
+
+def test_dma_and_vector_share_the_same_calendar():
+    config = dict(kind="vector", size=1003, chunk=128, channels=2, bandwidth=64,
+                  parallel_math=True, sram_access_model="cycle")
+    events = simulate(config)["events"]
+    # Every tile here touches all 32 banks. A DMA reserves one port per
+    # bank for its transfer beats, excluding the channel startup latency.
+    vpu, dma = set(), set()
+    for e in events:
+        start = e["start_cycle"]
+        if e["resource"].startswith("DMA"):
+            direction = "W" if e["resource"].startswith("DMA_LD") else "R"
+            dma.update((start + beat, direction) for beat in range((e["nbytes"] + 63) // 64))
+        for tick, reads, writes in e["sram_transfers"]:
+            if reads:
+                vpu.add((start + tick, "R"))
+            if writes:
+                vpu.add((start + tick, "W"))
+    assert vpu and dma and vpu.isdisjoint(dma)
+    assert any(e["port_stall_cycles"] for e in events if e["resource"].startswith("DMA"))
+    other = simulate(dict(config, sram_port_contention=False))
+    assert all(not e["port_stall_cycles"] for e in other["events"])
+
+
+def test_cycle_mode_replays_legacy_hardware_and_preserves_binary():
+    sim = image(EXP, ADD)
+    baseline = sim.run(simulation=CYCLE)
+    program = sim.program
+    hw = program.header["hw"]
+    for field in ("read_latency", "write_latency", "port_width_bytes"):
+        del hw["sram"][field]
+    for unit in hw["vpu_units"].values():
+        del unit["operand_buffer_depth"], unit["result_buffer_depth"]
+    old = program.encode()
+    replay = mt.NPUSimulator().load_binary(old)
+    assert replay.run(simulation=CYCLE) == baseline
+    assert replay.program.encode() == old

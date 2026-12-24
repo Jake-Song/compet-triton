@@ -37,6 +37,8 @@ class ExecutionUnitConfig:
     latency: int = 1
     count: int = 1
     initiation_interval: int = 1
+    operand_buffer_depth: int = 1
+    result_buffer_depth: int = 1
 
     def __post_init__(self):
         _check_fields(self, 1)

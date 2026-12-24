@@ -39,7 +39,7 @@ NPUHardwareSpec
 | 코어 | `core.scalar` | ALU·곱셈·나눗셈 지연 0 | [ScalarUnitConfig](../mininpu/hardware.py) |
 | 코어 | `core.register_file` | 스칼라 레지스터 수 제한 없음 | [RegisterFileConfig](../mininpu/hardware.py) |
 | 코어 | `core.vpu` | 6종 각각 128레인 × 1개, 지연·발행 간격 각 1사이클 | [VPUConfig](../mininpu/hardware.py) |
-| 코어 | `core.vmem` | 64 KiB, 뱅크 충돌당 4사이클 | [VMEMConfig](../mininpu/hardware.py) |
+| 코어 | `core.vmem` | 64 KiB, 뱅크 구간 모델에서 충돌당 4사이클 | [VMEMConfig](../mininpu/hardware.py) |
 | 코어 | `core.vmem.layout` | 32뱅크, 읽기·쓰기 각 1포트, 16레인 | [NPUSRAMConfig](../mininpu/sram.py) |
 | 코어 | `core.dma` | 입력 1채널, 64 B/사이클, 시작 지연 100사이클 | [DMAConfig](../mininpu/hardware.py) |
 | 칩 공용 | `shared_sram` | 용량 0 B, 활성화 시 256 B/사이클 | [SharedSRAMConfig](../mininpu/hardware.py) |
@@ -80,8 +80,10 @@ Split-K는 코어별 부분합을 첫 코어에 모아 합산하고 후처리와
 | `count` | 1 | 한 명령에 병렬로 투입할 같은 종류의 유닛 수 |
 | `latency` | 1 | 첫 그룹을 발행한 뒤 첫 결과가 나올 때까지의 사이클 |
 | `initiation_interval` | 1 | 같은 명령에서 다음 그룹을 발행하기까지의 사이클 |
+| `operand_buffer_depth` | 1 | 사이클 모델에서 한 유닛 종류가 입력을 모을 수 있는 그룹 수 |
+| `result_buffer_depth` | 1 | 사이클 모델에서 쓰기 완료를 기다릴 수 있는 결과 그룹 수 |
 
-네 값은 모두 양의 정수다. 한 그룹의 처리 폭은 `width × count`다. N개 원소를 처리하는 그룹 수는 `ceil(N / (width × count))`다.
+여섯 값은 모두 양의 정수다. 한 그룹의 처리 폭은 `width × count`다. N개 원소를 처리하는 그룹 수는 `ceil(N / (width × count))`다.
 기본 시간은 `latency + (그룹 수 − 1) × initiation_interval`이다. 16레인 SFU 한 개에 지연 12, 발행 간격 1을 주면 1,024개 원소의 EXP는 64그룹, 75사이클이 걸린다.
 동일한 SFU를 두 개 두면 32그룹, 43사이클이다. 뱅크 지연과 포트 대기는 별도로 계산한다.
 
@@ -99,6 +101,8 @@ Split-K는 코어별 부분합을 첫 코어에 모아 합산하고 후처리와
 [실행기](../mininpu/native/Units.h)가 명령별 처리 시간을 계산하고 [발행기](../mininpu/native/VectorPipeline.h)가 여섯 종류의 유닛별로 다음 발행 가능 시각을 관리한다.
 한 사이클에 `core.control.vpu_issue_width`개까지 명령 순서대로 발행한다. 앞선 명령이 대기하면 뒤의 명령도 기다린다.
 `count`개 유닛은 한 명령의 그룹을 나눠 처리한다. 명령을 추가로 받는 슬롯 수는 발행 폭이 정한다.
+
+아래는 기본 구간 모델의 규칙이다. [사이클 모델](npu_simulation_options_spec.md#sram-cycle)에서는 발행 후에 입력 공급, 계산과 결과 쓰기가 단계별로 진행된다.
 
 - 다른 종류의 유닛은 VMEM 의존성과 포트 여유가 허용하면 같은 사이클에 시작한다.
 - 같은 종류는 첫 명령을 시작하고 `그룹 수 × initiation_interval + 축약 트리 지연 + 뱅크 지연` 후 다음 독립 명령을 받을 수 있다. 예를 들어 지연 8, 발행 간격 2인 SFU가 두 그룹을 받으면 결과는 10사이클 뒤에 준비되고 다음 명령은 4사이클 뒤부터 받을 수 있다.
@@ -119,7 +123,7 @@ Split-K는 코어별 부분합을 첫 코어에 모아 합산하고 후처리와
 
 `core.vmem.size_bytes`는 소프트웨어가 배치할 수 있는 로컬 메모리의 한도다.
 머신은 바이트 오프셋의 4바이트 정렬과 범위를 검사한다. 벡터와 명시적 타일 할당기는 64바이트 경계를 사용한다.
-`core.vmem.bank_conflict_penalty`는 명령 내부에서 추가 서비스 라운드마다 부과하는 지연이다.
+`core.vmem.bank_conflict_penalty`는 구간 모델에서 명령 내부의 추가 서비스 라운드마다 부과하는 지연이다.
 
 모든 코어에 `core.vmem.layout`이 있다. 기본값은 `NPUSRAMConfig()`다.
 
@@ -127,9 +131,16 @@ Split-K는 코어별 부분합을 첫 코어에 모아 합산하고 후처리와
 |---|---:|---|
 | `banks` | 32 | 뱅크 번호는 `(바이트 주소 // 4) % banks` |
 | `read_ports`, `write_ports` | 각각 1 | 뱅크별 읽기·쓰기 포트 수 |
-| `lanes` | 16 | 동시 접근을 계산하는 그룹 폭 |
+| `lanes` | 16 | 구간 모델에서 동시 접근을 표본화하는 그룹 폭 |
+| `port_width_bytes` | 4 | 포트 하나가 한 사이클에 처리할 바이트 수. 4~1,024 범위의 4의 배수 |
+| `read_latency` | 1 | 읽기 요청을 처리한 뒤 데이터가 도착하기까지의 사이클 |
+| `write_latency` | 1 | 쓰기 요청을 처리한 뒤 결과를 읽을 수 있기까지의 사이클 |
 
-정수 필드는 1~256이다. GEMM과 벡터는 같은 배치를 사용한다. GEMM은 A와 B를 함께 읽는 표본으로, 벡터는 연속 접근 그룹으로 [뱅크 충돌](../mininpu/native/BankLayout.h)을 계산한다.
+뱅크 수, 방향별 포트 수와 `lanes`는 1~256이다. 포트 폭과 읽기·쓰기 지연은 VPU 사이클 모델에 적용하며 지연은 양의 32비트 정수다.
+포트 폭을 늘려도 주소를 뱅크에 배정하는 단위는 4 B다. 각 뱅크가 한 사이클에 처리할 워드 수는 방향별로 `포트 수 × port_width_bytes / 4`다. 읽기와 쓰기는 독립적이다.
+
+GEMM과 벡터는 같은 배치를 사용한다. GEMM은 A와 B를 함께 읽는 표본으로, 벡터는 연속 접근 그룹으로 [뱅크 충돌](../mininpu/native/BankLayout.h)을 계산한다.
+VPU 사이클 모델에서는 [메모리 요청 처리기](../mininpu/native/VectorMemory.h)가 실제 레인 주소로 그룹별 뱅크 요청을 만든다. 이때 `bank_conflict_penalty`를 더하지 않는다.
 서로 다른 명령의 [포트 예약](../mininpu/native/Ports.h)은 별도로 계산한다. 두 계산은 [실행 옵션](npu_simulation_options_spec.md)에서 독립적으로 선택한다.
 
 [명시적 타일의 자료형](../mininpu/native/Lanes.h)에 따라 HBM 전송량과 VMEM 점유량이 다르다.
@@ -362,7 +373,7 @@ for width, latency, count in [(128, 1, 1), (16, 12, 1), (16, 12, 2)]:
 ### 시간 모델의 적용 범위
 
 정적 GEMM 비용과 기본 옵션의 ISA 실행은 [같은 시간 모델](../mininpu/native/Hardware.h)을 사용한다.
-두 값의 일치는 구현의 일관성을 확인한다. SRAM은 [대표 접근 표본](../mininpu/native/BankLayout.h)과 [명령 구간 예약](../mininpu/native/Ports.h)을 사용하며, 사이클별 데이터 공급에 따라 PE를 정지시키지 않는다.
+두 값의 일치는 구현의 일관성을 확인한다. MXU의 SRAM 접근은 [대표 접근 표본](../mininpu/native/BankLayout.h)과 [명령 구간 예약](../mininpu/native/Ports.h)을 사용하며, 사이클별 데이터 공급에 따라 PE를 정지시키지 않는다.
 예를 들어 4×4 출력 고정 배열, M=N=4, K=256, 한 타일, XOR 끔, 4뱅크, 읽기 1·쓰기 8포트, 포트 경합 켬에서 MXU 점유 시간은 322사이클이다.
 포트당 4 B/사이클이고 모든 입력을 MXU 실행 중 VMEM에서 읽는다고 가정하면 최소 512사이클이 필요하다. 이 구성에서는 현재 모델이 공급 제약을 과소평가한다.
 

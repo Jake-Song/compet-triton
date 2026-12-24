@@ -91,12 +91,14 @@ public:
     Id issueBlocker = 0, issueRelease = 0;
     const char *issueReason = nullptr;
     bool pipelined = false;
+    const VectorService *service = nullptr;
   };
   // Trace edges use emission IDs. A command may emit several events as it
   // crosses HBM, links and a local DMA channel, all with the same ISA tag.
   bool tracing = false, localHandles = false;
   PortUse ports;
   int64_t portStalls = 0;
+  VectorService vpuService;
   std::function<void(const Event &)> observe;
   Id tag = 0;
 
@@ -471,6 +473,10 @@ private:
           auto end = issue.start + t.cycles;
           Event e{t.tag, VPU, t.core, now, issue.start, end, end, 0};
           e.pipelined = true;
+          if (layout.cycle) {
+            e.service = &issue.service;
+            vpuService.accumulate(issue.service);
+          }
           e.port = issue.port;
           e.issueBlocker = issue.blocker;
           e.issueRelease = issue.release;

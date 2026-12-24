@@ -9,6 +9,8 @@ namespace npu {
 struct BankLayout {
   int64_t banks = 0, reads = 1, writes = 1, lanes = 16;
   bool optimize = false, contend = false, conflicts = true;
+  int64_t portWords = 1, readLatency = 1, writeLatency = 1;
+  bool cycle = false;
 
   bool valid() const {
     return banks >= 0 && banks <= 256 && std::min({reads, writes, lanes}) > 0 &&
