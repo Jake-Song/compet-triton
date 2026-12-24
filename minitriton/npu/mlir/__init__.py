@@ -15,7 +15,7 @@ def _run(source, mode="", *, pattern="", options=None) -> str:
             return native.run_text(source, mode)
         return native.run_module(source, mode, pattern, options or {})
     except ValueError as exc:
-        if "overflow" in str(exc):
+        if "overflow" in str(exc).partition("\n")[0]:
             raise MemoryError(str(exc)) from exc
         raise
 

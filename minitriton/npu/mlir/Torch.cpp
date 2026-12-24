@@ -7,6 +7,7 @@
 #include "torch-mlir-dialects/Dialect/TMTensor/IR/TMTensorOps.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchTypes.h"
+#include "torch-mlir/Dialect/Torch/Utils/Utils.h"
 #include <cmath>
 #include <limits>
 
@@ -17,6 +18,47 @@ namespace npu {
 namespace Torch = mlir::torch::Torch;
 
 static BaseTensorType tensorType(Value v) { return cast<BaseTensorType>(v.getType()); }
+
+static bool none(Value v) { return isa<Torch::NoneType>(v.getType()); }
+
+static bool cpu(Value device) {
+  std::string name;
+  return none(device) || (matchPattern(device, m_TorchConstantDevice(name)) && name == "cpu");
+}
+
+static bool zeroOrNone(Value value) {
+  int64_t n;
+  return none(value) || (matchPattern(value, m_TorchConstantInt(&n)) && n == 0);
+}
+
+// Tensor.to() inserts a metadata guard that the pinned backend pipeline
+// cannot legalize safely. Discharge only predicates proven by the static
+// tensor type and the contiguous, strided CPU ABI. A stride assertion on
+// an intermediate view cannot be proven from its value type.
+static LogicalResult checkMetadata(Aten_AssertTensorMetadataOp op) {
+  auto type = tensorType(op.getA());
+  int64_t dtype;
+  SmallVector<int64_t> size;
+  if (!type.hasDtype() || !graphLane(type.getDtype()) ||
+      (!none(op.getSize()) && (!type.hasSizes() || !matchPattern(op.getSize(), m_TorchListOfConstantInts(size)) ||
+                               ArrayRef<int64_t>(size) != type.getSizes())) ||
+      !none(op.getStride()) || !cpu(op.getDevice()) || !zeroOrNone(op.getLayout()) ||
+      (!none(op.getDtype()) && (!matchPattern(op.getDtype(), m_TorchConstantInt(&dtype)) ||
+                                dtype != int64_t(getScalarTypeForType(type.getDtype())))))
+    return op.emitError("cannot prove tensor metadata assertion for the static CPU input");
+  op.erase();
+  return success();
+}
+
+static Value convert(OpBuilder &b, Location loc, Value value, Type dtype) {
+  auto type = tensorType(value);
+  if (type.getDtype() == dtype)
+    return value;
+  auto target = type.getWithSizesAndDtype(type.getSizes(), dtype);
+  Value id = b.create<ConstantIntOp>(loc, b.getI64IntegerAttr(int64_t(getScalarTypeForType(dtype))));
+  Value off = b.create<ConstantBoolOp>(loc, false);
+  return b.create<AtenToDtypeOp>(loc, target, value, id, off, off, b.create<ConstantNoneOp>(loc));
+}
 
 static Type shaped(Value x, ArrayRef<int64_t> shape) {
   auto type = tensorType(x);
@@ -57,6 +99,7 @@ static LogicalResult rmsNorm(OperatorOp op) {
     return op.emitError("RMSNorm shape must match the trailing input dimensions");
   OpBuilder b(op);
   auto loc = op.getLoc();
+  x = convert(b, loc, x, b.getF32Type());
   Value none = b.create<ConstantNoneOp>(loc);
   if (isa<Torch::NoneType>(eps.getType()))
     eps = b.create<ConstantFloatOp>(loc, b.getF64FloatAttr(std::numeric_limits<float>::epsilon()));
@@ -75,8 +118,11 @@ static LogicalResult rmsNorm(OperatorOp op) {
   Value inv = b.create<AtenRsqrtOp>(loc, reduced, shifted);
   Value result = b.create<AtenMulTensorOp>(loc, x.getType(), x, inv);
   result = reshape(b, loc, result, dims);
-  if (!isa<Torch::NoneType>(weight.getType()))
-    result = b.create<AtenMulTensorOp>(loc, op->getResult(0).getType(), result, weight);
+  if (!isa<Torch::NoneType>(weight.getType())) {
+    weight = convert(b, loc, weight, b.getF32Type());
+    result = b.create<AtenMulTensorOp>(loc, result.getType(), result, weight);
+  }
+  result = convert(b, loc, result, tensorType(op->getResult(0)).getDtype());
   op->getResult(0).replaceAllUsesWith(result);
   op.erase();
   return success();
@@ -142,11 +188,16 @@ static LogicalResult attention(AtenScaledDotProductAttentionOp op) {
   v = expand(v, true);
   if (!k || !v)
     return op.emitError("query heads must be divisible by key and value heads");
+  q = convert(b, loc, q, b.getF32Type());
+  k = convert(b, loc, k, b.getF32Type());
+  v = convert(b, loc, v, b.getF32Type());
   if (scale != 1.0) {
     Value factor = b.create<ConstantFloatOp>(loc, b.getF64FloatAttr(scale));
     q = b.create<AtenMulScalarOp>(loc, q.getType(), q, factor);
   }
   if (!isa<Torch::NoneType>(mask.getType())) {
+    if (!tensorType(mask).getDtype().isInteger(1))
+      mask = convert(b, loc, mask, b.getF32Type());
     auto dims = output;
     dims.back() = kDims[kDims.size() - 2];
     mask = broadcast(b, loc, mask, dims);
@@ -154,19 +205,91 @@ static LogicalResult attention(AtenScaledDotProductAttentionOp op) {
   Value unit = b.create<ConstantFloatOp>(loc, b.getF64FloatAttr(1.0));
   Value disabled = b.create<ConstantBoolOp>(loc, false);
   Value result = b.create<AtenScaledDotProductAttentionOp>(
-      loc, shaped(op->getResult(0), output), q, k, v, mask, op.getDropoutP(), op.getIsCausal(), unit, disabled);
+      loc, shaped(q, output), q, k, v, mask, op.getDropoutP(), op.getIsCausal(), unit, disabled);
   result = reshape(b, loc, result, original);
+  result = convert(b, loc, result, tensorType(op->getResult(0)).getDtype());
   op->getResult(0).replaceAllUsesWith(result);
   op.erase();
   return success();
 }
 
+// Torch-MLIR decomposes these operators into multiple scalar regions.
+// Keep intermediate products, sums and divisions in FP32. Rounding a
+// partial sum to FP16 can overflow even though its mean is representable.
+static void promoteMath(Operation *op) {
+  auto result = tensorType(op->getResult(0));
+  if (!result.hasDtype() || !result.hasSizes() ||
+      !(result.getDtype().isF16() || result.getDtype().isBF16()))
+    return;
+  OpBuilder b(op);
+  auto loc = op->getLoc();
+  auto input = convert(b, loc, op->getOperand(0), b.getF32Type());
+  auto *wide = b.clone(*op);
+  wide->setOperand(0, input);
+  if (!isa<AtenSiluOp>(op) && !none(op->getOperands().back())) {
+    OpBuilder before(wide);
+    wide->setOperand(op->getNumOperands() - 1, before.create<ConstantNoneOp>(loc));
+  }
+  wide->getResult(0).setType(result.getWithSizesAndDtype(result.getSizes(), b.getF32Type()));
+  auto value = convert(b, loc, wide->getResult(0), result.getDtype());
+  op->getResult(0).replaceAllUsesWith(value);
+  op->erase();
+}
+
+// The Python operators and torch.bitwise_* have distinct Torch IR names.
+// Canonicalize the former before the stock Linalg conversion.
+template <typename T>
+static void bitwise(Operation *op) {
+  auto result = OpBuilder(op).create<T>(op->getLoc(), op->getResult(0).getType(),
+                                        op->getOperand(0), op->getOperand(1));
+  op->getResult(0).replaceAllUsesWith(result->getResult(0));
+  op->erase();
+}
+
 LogicalResult prepareTorch(ModuleOp module) {
   auto result = module.walk([](Operation *op) -> WalkResult {
-    if (auto rms = dyn_cast<OperatorOp>(op); rms && rms.getName() == "torch.aten.rms_norm")
-      return failed(rmsNorm(rms)) ? WalkResult::interrupt() : WalkResult::advance();
+    if (auto check = dyn_cast<Aten_AssertTensorMetadataOp>(op))
+      return failed(checkMetadata(check)) ? WalkResult::interrupt() : WalkResult::advance();
+    if (isa<AtenToDeviceOp, AtenToDtypeLayoutOp, AtenToDtypeOp>(op)) {
+      auto device = dyn_cast<AtenToDeviceOp>(op);
+      auto layout = dyn_cast<AtenToDtypeLayoutOp>(op);
+      auto result = tensorType(op->getResult(0));
+      if (!result.hasDtype() || !graphLane(result.getDtype())) {
+        op->emitError("unsupported NPU conversion dtype");
+        return WalkResult::interrupt();
+      }
+      if ((device && !cpu(device.getDevice())) ||
+          (layout && (!cpu(layout.getDevice()) || !zeroOrNone(layout.getLayout()) || !none(layout.getPinMemory()))) ||
+          !zeroOrNone(op->getOperands().back())) {
+        op->emitError("only contiguous strided CPU dtype conversions are supported");
+        return WalkResult::interrupt();
+      }
+      if (device || layout) {
+        OpBuilder b(op);
+        Value replacement = convert(b, op->getLoc(), op->getOperand(0), result.getDtype());
+        op->getResult(0).replaceAllUsesWith(replacement);
+        op->erase();
+      }
+      return WalkResult::advance();
+    }
+    if (isa<AtenSiluOp, AtenMeanOp, AtenMeanDimOp, AtenSoftmaxIntOp>(op)) {
+      promoteMath(op);
+      return WalkResult::advance();
+    }
+    if (auto external = dyn_cast<OperatorOp>(op)) {
+      if (external.getName() == "torch.aten.rms_norm")
+        return failed(rmsNorm(external)) ? WalkResult::interrupt() : WalkResult::advance();
+      if (external.getName() == "torch.aten.__xor__.Tensor" &&
+          op->getNumOperands() == 2 && op->getNumResults() == 1)
+        bitwise<AtenBitwiseXorTensorOp>(op);
+      return WalkResult::advance();
+    }
     if (auto sdpa = dyn_cast<AtenScaledDotProductAttentionOp>(op))
       return failed(attention(sdpa)) ? WalkResult::interrupt() : WalkResult::advance();
+    if (isa<Aten__And__TensorOp>(op))
+      bitwise<AtenBitwiseAndTensorOp>(op);
+    else if (isa<Aten__Or__TensorOp>(op))
+      bitwise<AtenBitwiseOrTensorOp>(op);
     return WalkResult::advance();
   });
   if (result.wasInterrupted())

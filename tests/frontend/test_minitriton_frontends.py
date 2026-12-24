@@ -96,7 +96,7 @@ def test_reject_semantic_changes():
     assert "npu.vpu_sub" in program.kernel.stages[1].kernel.npuir
     torch.testing.assert_close(program(*data), model(*data), atol=1e-4, rtol=1e-4)
     with pytest.raises(TypeError, match="FP32"):
-        mt.compile_torch(Projection(), *(x.half() for x in data))
+        mt.compile_torch(Projection(), *(x.double() for x in data))
     with pytest.raises(ValueError, match="contiguous"):
         mt.compile_torch(Matmul(), data[0].T, data[1])
     with pytest.raises(ValueError, match="inference"):

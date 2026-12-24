@@ -169,14 +169,17 @@ def test_unsupported_graph_does_not_create_source(tmp_path):
 
 
 @pytest.mark.parametrize("emit_dsl", [False, True])
-def test_explicit_dtype_cast_reports_error_before_torch_mlir_pipeline(emit_dsl):
+def test_explicit_dtype_cast_checks_metadata_in_mlir(emit_dsl):
     class Cast(torch.nn.Module):
         def forward(self, x):
-            return x.to(torch.float16)
+            return x.to(torch.float16), x.to("cpu", dtype=torch.bfloat16), x.float()
 
     args = inputs((3, 5))
     exported = torch.export.export(Cast(), args)
     before = str(exported.graph)
-    with pytest.raises(ValueError, match="metadata assertion"):
-        mt.compile_torch(exported, *args, emit_dsl=emit_dsl)
+    program = mt.compile_torch(exported, *args, emit_dsl=emit_dsl)
+    trace = {s.pass_name: s.ir_text for s in program.pass_trace}
+    assert "_assert_tensor_metadata" in trace["torch.mlir"]
+    assert "_assert_tensor_metadata" not in trace["torch.prepare"]
+    close(program(*args, check_bits=True), Cast()(*args))
     assert str(exported.graph) == before

@@ -39,4 +39,28 @@ inline bool validShape(mlir::Value v) {
          llvm::all_of(type.getShape(), [](int64_t d) { return d > 0; });
 }
 
+inline mlir::Type element(mlir::Value v) {
+  return mlir::cast<mlir::ShapedType>(v.getType()).getElementType();
+}
+
+inline bool graphFloat(mlir::Type type) {
+  return type.isF32() || type.isF16() || type.isBF16();
+}
+
+inline bool graphLane(mlir::Type type) {
+  return graphFloat(type) || type.isInteger(1) || type.isInteger(32) || type.isInteger(64);
+}
+
+inline bool graphTensor(mlir::Value v) {
+  auto type = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+  return type && graphLane(type.getElementType()) &&
+         llvm::all_of(type.getShape(), [](int64_t d) { return d > 0; });
+}
+
+inline bool productTypes(mlir::Value a, mlir::Value b, mlir::Value result) {
+  return graphTensor(a) && graphTensor(b) && graphTensor(result) &&
+         graphFloat(element(a)) && element(a) == element(b) &&
+         (element(result).isF32() || element(a) == element(result));
+}
+
 } // namespace npu

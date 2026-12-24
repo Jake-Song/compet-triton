@@ -47,6 +47,12 @@ def AttentionSoftmaxOp : NPU_Op<"attention_softmax"> {
   let hasVerifier = 1;
 }
 
+def EmbeddingOp : NPU_Op<"embedding"> {
+  let arguments = (ins AnyRankedTensor:$table, AnyRankedTensor:$ids);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}
+
 // Physical 3D allocation [slots, rows, columns]. C slots retire at store completion.
 def AllocOp : NPU_Op<"vmem_alloc"> {
   let arguments = (ins Offset:$offset, Positive:$phase);

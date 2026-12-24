@@ -34,6 +34,35 @@ CODES = {name: i for i, name in enumerate(OPS) if i}
 LANE_TYPES = frozenset({"i1", "i32", "i64", "f16", "bf16", "f32"})
 
 
+def _verify_graph_types(header):
+    """Check each linked DMA boundary, including zero-copy view aliases."""
+    entries = header["entries"]
+    views = header.get("views", ())
+    count = len(header["args"])
+    types = header.get("dtypes", {})
+    keys = range(-len(views), count + len(entries))
+    if types and (set(types) != {str(k) for k in keys} or any(t not in LANE_TYPES for t in types.values())):
+        raise ValueError("Invalid linked buffer types")
+
+    def dtype(key):
+        if key not in keys:
+            raise ValueError("Unknown linked buffer")
+        return types.get(str(key), "f32")
+
+    for i, view in enumerate(views, 1):
+        if view["source"] <= -i or dtype(-i) != dtype(view["source"]):
+            raise ValueError("Invalid linked view source or dtype")
+    for i, entry in enumerate(entries, count):
+        program = entry["program"]
+        lanes = program.get("dtypes", {})
+        out, = program["outputs"]
+        if dtype(i) != lanes.get(out, "f32"):
+            raise ValueError("Mismatched linked output dtype")
+        for name, key in entry["inputs"].items():
+            if dtype(key) != lanes.get(name, "f32"):
+                raise ValueError("Mismatched linked input dtype")
+
+
 def _verify_tile_operands(i, pc, dtypes):
     d = i.desc
     if d.get("dtype", "f32") not in LANE_TYPES:
@@ -171,6 +200,7 @@ class Program:
                 offset = end
             if offset != len(self.code) - 1:
                 raise ValueError("Entry lengths do not cover the program")
+            _verify_graph_types(self.header)
             return
         if not {"args", "outputs", "hw", "vmem", "counters"} <= self.header.keys():
             raise ValueError("Missing launch attributes")

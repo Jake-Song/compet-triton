@@ -9,10 +9,11 @@ import numpy as np
 
 from mininpu import Binary, NPUSimulator, Program, disassemble
 from mininpu.stats import GraphStats
-from minitriton.conversion.linalg_tiles import Tiles
+from minitriton.conversion.linalg_tiles import LANES, Tiles
 from minitriton.conversion.tile_program import CompiledTileProgram
 from minitriton.conversion.ttir_to_matmul import MatrixOptions
 from minitriton.ir.elementwise import VPU_OPS
+from minitriton.ir.types import F32, TensorType
 from minitriton.npu.compiler import CompiledNPUKernel, compile_npu_ttir_module, emit_vector_kernel
 from minitriton.npu.ir import NPUTargetConfig
 from minitriton.npu.matmul_npu import (
@@ -34,11 +35,36 @@ class Stage:
     blocks: int | tuple[int, ...] = 1
 
 
-def _link(stages, inputs, outputs, views=()):
+def _buffers(plan, shapes):
+    """Recover typed buffers from the verified MLIR graph, including view aliases."""
+    views, outputs = list(plan["views"]), list(plan["outputs"])
+    buffers = {i: TensorType(s, LANES[t]) for i, (s, t) in enumerate(zip(shapes, plan["dtypes"], strict=True))}
+    for i, node in enumerate(plan["stages"], len(shapes)):
+        buffers[i] = TensorType(tuple(node["shape"]), LANES[node["dtype"]])
+    for i, view in enumerate(views, 1):
+        buffers[-i] = TensorType(tuple(view["shape"]), buffers[view["source"]].elem_type)
+    # DMA requires at least one axis. Let kernels operate on a single lane
+    # and restore rank zero only when a scalar escapes the linked graph.
+    for key, ty in list(buffers.items()):
+        if ty.shape:
+            continue
+        buffers[key] = TensorType((1,), ty.elem_type)
+        if key < 0:
+            views[-key - 1] = {**views[-key - 1], "shape": (1,)}
+        if key in outputs:
+            views.append(dict(source=key, shape=()))
+            buffers[-len(views)] = ty
+            outputs = [-len(views) if k == key else k for k in outputs]
+    return buffers, views, outputs
+
+
+def _link(stages, inputs, outputs, views, buffers):
     entries = []
     header = dict(name="main", args=list(range(len(inputs))), shapes=inputs, entries=entries, outputs=outputs)
     if views:
         header["views"] = views
+    if any(t.elem_type != F32 for t in buffers.values()):
+        header["dtypes"] = {str(k): t.elem_type.name for k, t in buffers.items()}
     image = Program(header)
     for stage in stages:
         part = Program.decode(stage.kernel.binary)
@@ -76,11 +102,9 @@ class CompiledGraph:
         return max((stage.kernel.total_vmem_bytes for stage in self.stages), default=0)
 
     def run(self, inputs, *, trace=None, check_bits=None, simulation=None):
-        import torch
-
         sim = NPUSimulator().load_binary(self.binary).bind_inputs(*inputs)
         self.last_sim_stats = sim.run(trace=trace, check_bits=check_bits, simulation=simulation)
-        return [torch.from_numpy(sim.read_output(key)) for key in self.outputs]
+        return [sim.read_torch_output(key) for key in self.outputs]
 
 
 def _vector_kernel(node, target, name):
@@ -121,41 +145,41 @@ def lower_graph(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy,
         from minitriton.conversion.linalg_to_dsl import compile_dsl_graph
         return compile_dsl_graph(plan, trace, shapes, dsl_inputs, hw, tile, num_stages, swizzle, policy)
     stages = []
-    sizes = dict(enumerate(shapes))
-    sizes.update({-i: tuple(view["shape"]) for i, view in enumerate(plan["views"], 1)})
+    buffers, views, outputs = _buffers(plan, shapes)
     for i, node in enumerate(plan["stages"]):
         name = f"main_{i}"
-        shape = tuple(node["shape"])
+        output = buffers[len(shapes) + i]
+        shape = output.shape
         inputs = tuple(node["inputs"])
         blocks = node.get("rows", 1)
-        operands = [sizes[k] for k in inputs]
+        operands = [buffers[k] for k in inputs]
         if node["op"] == "npu.matmul":
-            bias = "none" if len(inputs) == 2 else ("column" if len(sizes[inputs[2]]) == 1 else "matrix")
+            bias = "none" if len(inputs) == 2 else ("column" if len(operands[2].shape) == 1 else "matrix")
             epilogue = MatMulEpilogue(bias, node["activation"])
             kernel = _compile_matmul(
-                name, *shape, sizes[inputs[0]][1], tile, num_stages, swizzle, hw, epilogue, policy=policy
+                name, *shape, operands[0].shape[1], tile, num_stages, swizzle, hw, epilogue, policy=policy
             )
             trace.extend(kernel.pass_trace)
-        elif node["op"] == "npu.batch_matmul":
+        elif node["op"] in ("npu.batch_matmul", "linalg.matmul"):
             options = MatrixOptions(tile, num_stages, swizzle, policy)
-            product = Tiles(name, operands, shape).product()
+            product = Tiles(name, operands, output).product()
             kernel = compile_npu_ttir_module(product, npu_config=hw, options=options)
             trace.extend(kernel.ttir_pass_trace)
             trace.extend(kernel.npu_pass_trace)
-        elif node["op"] == "linalg.generic" and all(
-            math.prod(s[:-1]) in (1, blocks) for s in operands
-        ):
+        elif (node["op"] == "linalg.generic" and output.elem_type == F32
+              and all(t.elem_type == F32 and math.prod(t.shape[:-1]) in (1, blocks) for t in operands)
+              and all(inst["dtype"] == "f32" for inst in node["body"])):
             # The linear VLIW DMA can repeat a whole row or advance it.
             # Partial batch broadcasts need explicit multidimensional offsets.
             kernel = _vector_kernel(node, hw, name)
             trace.extend(kernel.npu_pass_trace)
         else:
-            tiles = Tiles(name, operands, shape)
-            module, blocks = tiles.lower(node, hw, hw.policy.tile_elems)
+            tiles = Tiles(name, operands, output)
+            limit = tile[0] if tile and len(tile) == 1 else hw.policy.tile_elems
+            module, blocks = tiles.lower(node, hw, limit)
             kernel = compile_npu_ttir_module(module, npu_config=hw)
             trace.extend(kernel.npu_pass_trace)
         stages.append(Stage(kernel, inputs, shape, blocks))
-        sizes[len(shapes) + i] = shape
     return CompiledGraph(
-        plan["ir"], tuple(stages), tuple(plan["outputs"]), _link(stages, shapes, plan["outputs"], plan["views"])
+        plan["ir"], tuple(stages), tuple(outputs), _link(stages, shapes, outputs, views, buffers)
     )

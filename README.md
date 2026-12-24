@@ -69,7 +69,8 @@ MXU·VPU·DMA의 SRAM 접근은 기본적으로 사이클별로 계산합니다(
 | 여러 타일에 걸친 직접 구현 | `@mt.jit`과 `load_tile`, `store_tile` | 표준 GEMM은 행렬곱 패스를 거치고, 복합 타일은 MLIR의 SCF 영역과 VMEM 할당을 거쳐 공통 ISA로 변환 |
 
 모델을 작성할 때는 PyTorch 연산으로 연결하세요. 이미 내보낸 `ExportedProgram`이 있으면 그 그래프를 그대로 가져옵니다.
-입력은 정적 크기의 연속 FP32 CPU 텐서입니다. 다음 예제에서 첫 번째 행렬곱은 bias와 ReLU를 함께 처리하고, 두 번째 행렬곱은 그 결과를 사용합니다.
+입력은 크기가 고정된 비어 있지 않은 1~4차원 연속 CPU 텐서입니다. FP32·FP16·BF16·int32·int64·bool을 지원합니다.
+다음 FP32 예제에서 첫 번째 행렬곱은 bias와 ReLU를 함께 처리하고, 두 번째 행렬곱은 그 결과를 사용합니다.
 
 ```python
 import torch
@@ -117,12 +118,12 @@ print(backend.source)
 print(backend.paths[-1])
 ```
 
-첫 호출 후 `backend.source`에서 가장 최근 소스를 확인할 수 있습니다. 같은 입력 형상으로 재사용하면 새 파일을 만들지 않습니다.
+첫 호출 후 `backend.source`에서 가장 최근 소스를 확인할 수 있습니다. 같은 형상과 자료형으로 컴파일된 그래프를 재사용하면 새 파일을 만들지 않습니다.
 `output_dir`를 생략하면 메모리에만 보관합니다. 지정하면 기존 파일을 보존하면서 `graph_0.py`, `graph_1.py` 순으로 저장합니다.
 `backend.programs`에는 컴파일한 그래프별로 소스(`dsl_source`), 패스 기록(`pass_trace`), 바이너리(`binary`)가 남습니다.
 모델이나 `ExportedProgram`을 직접 컴파일할 때도 `mt.compile_torch(model, *args, emit_dsl=True)`를 사용할 수 있습니다.
 
-저장한 모듈의 `run(*inputs)`는 `INPUT_NAMES`와 `INPUT_SHAPES` 순서대로 연속 CPU FP32 텐서를 받고 평탄화된 튜플을 반환합니다.
+저장한 모듈의 `run(*inputs)`는 `INPUT_NAMES` 순서대로 `INPUT_SHAPES`와 `INPUT_DTYPES`에 맞는 연속 CPU 텐서를 받고 평탄화된 튜플을 반환합니다.
 그래프 입력으로 분리된 가중치와 버퍼도 전달해야 합니다. 파일에는 이 텐서들의 값이 포함되지 않습니다.
 하드웨어와 행렬곱 정책을 지정하려면 `run(*inputs, npu_config=chip, policy=policy)`를 사용하세요.
 파일을 수정한 후에는 해당 모듈을 새로 불러와 실행하세요. 컴파일된 모델의 바이너리는 그대로 유지됩니다.
@@ -135,15 +136,22 @@ print(backend.paths[-1])
 서로 다른 차원이나 브로드캐스트를 쓰는 배치는 `mt.dot`으로 출력합니다. `tile=(BM, BN, BK)`로 분할 크기를
 정할 수 있습니다. 2차원 GEMM 전용 스케줄 정책은 배치 행렬곱에 적용할 수 없습니다.
 
-[디코더 블록 예제](examples/torch_transformer.py)는 `nn.RMSNorm`, Q·K·V 투영,
-`F.scaled_dot_product_attention`, 잔차 연결과 SiLU 게이트를 함께 컴파일합니다.
-`python -m examples.torch_transformer`를 실행하면 5토큰과 1토큰 입력을 각각 PyTorch와 대조하고
-생성한 소스를 `build/npu/dsl/`에 저장합니다. Attention은 `dropout_p=0`에서 기본·사용자 지정 배율,
-인과 마스크, 가산 마스크, GQA를 지원합니다. 점수와 확률 행렬은 HBM에 저장합니다.
+### 정수 토큰에서 BF16 로짓까지
 
-생성한 DSL의 축약은 행 전체가 VMEM에 들어가야 합니다. 두 PyTorch 백엔드 모두 입력의 자료형과 장치 변환은 모델 호출 전에 수행하세요.
-현재 Torch-MLIR 패스에서 `Tensor.to()`가 생성하는 `_assert_tensor_metadata`를 처리하면 프로세스가 중단되므로
-이 연산을 발견하면 컴파일 오류를 반환합니다. 이미 FP32인 입력의 `.float()`도 같은 검사를 생성할 수 있습니다.
+`.venv/bin/python -m examples.torch_transformer`를 실행하면 [디코더 예제](examples/torch_transformer.py)가
+int64 토큰 ID를 받아 BF16 임베딩, RMSNorm, Q·K·V 투영, 인과 GQA, 잔차 연결, SiLU 게이트와 출력층을
+함께 컴파일합니다. 5토큰과 1토큰 입력의 로짓을 각각 PyTorch와 대조하고 생성한 소스를 `build/npu/dsl/`에 저장합니다.
+
+| 연산 | 두 PyTorch 백엔드에서 지원하는 범위 |
+|---|---|
+| `nn.Embedding`, `F.embedding` | int32·int64 인덱스로 부동소수점 테이블의 행을 읽습니다. `mt.embedding`은 각 인덱스의 범위를 검사합니다. |
+| 행렬곱·축약 | FP16·BF16 입력의 곱셈과 누산은 FP32로 수행합니다. 생성한 DSL의 축약은 행 전체가 VMEM에 들어가야 합니다. |
+| `F.scaled_dot_product_attention` | `dropout_p=0`에서 기본·사용자 지정 배율, 인과·가산·불리언 마스크와 GQA를 지원합니다. 불리언 마스크의 `True`는 허용된 위치입니다. 모두 가린 행의 결과는 0이며 점수와 확률 행렬은 HBM에 저장합니다. |
+| 정수·불리언 | 정수 덧셈·뺄셈·곱셈, 마지막 축 합·최댓값·최솟값과 비교·비트 연산·`torch.where`를 지원합니다. |
+| 자료형 변환 | `.float()`, `.half()`, `.to(dtype=...)` 등의 변환을 지원합니다. Torch-MLIR에서 입력 메타데이터 검사를 확인하고 증명할 수 없는 조건과 CPU 외 장치로의 변환은 거부합니다. |
+
+[정밀도 테스트](tests/frontend/test_torch_precision.py)는 컴파일한 바이너리와 저장한 DSL을 각각 재실행해
+자료형과 값을 확인합니다. 추론 시 가중치가 있는 모델은 `torch.no_grad()`에서 실행하세요.
 
 ### 단일 커널의 스케줄 확인
 

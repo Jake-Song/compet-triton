@@ -16,6 +16,18 @@ from .sram import NPUSRAMConfig
 from .stats import GraphStats, NPUMatMulStats, NPUSimStats, TileProgramStats
 
 
+# BF16 is carried losslessly in the upper half of FP32 storage lanes.
+_STORAGE = {"i1": np.bool_, "i32": np.int32, "i64": np.int64,
+            "f16": np.float16, "bf16": np.float32, "f32": np.float32}
+
+
+def _check_dtype(name, value, dtype, *, storage=False):
+    expected = "bfloat16" if dtype == "bf16" and not storage else np.dtype(_STORAGE[dtype]).name
+    actual = str(value.dtype).removeprefix("torch.")
+    if actual != expected:
+        raise TypeError(f"Expected {expected} for {name}, got {actual}")
+
+
 class HazardError(RuntimeError):
     pass
 
@@ -26,6 +38,7 @@ class NPUSimulator:
     def __init__(self, hw_config=None):
         self.config = hw_config
         self._pc_offset = 0
+        self._linked_storage = False
 
     def load_binary(self, binary):
         if isinstance(binary, (str, Path)):
@@ -50,20 +63,37 @@ class NPUSimulator:
     def read_output(self, name=None):
         name = self.h["outputs"][0] if name is None else name
         data = self.mem[name]
-        if self.h.get("dtypes", {}).get(name) == "f16":
+        if self.h.get("dtypes", {}).get(str(name)) == "f16":
             return data.astype(np.float16, copy=False)
         return data
+
+    def read_torch_output(self, name=None):
+        """Restore the declared tensor type without re-rounding BF16 NaN payloads."""
+        import torch
+
+        name = self.h["outputs"][0] if name is None else name
+        data = self.read_output(name)
+        if self.h.get("dtypes", {}).get(str(name)) == "bf16":
+            raw = (data.view(np.uint32) >> np.uint32(16)).astype(np.uint16)
+            return torch.from_numpy(np.asarray(raw).view(np.int16)).view(torch.bfloat16)
+        return torch.from_numpy(data)
 
     def _run_entries(self, options, reference_only=False):
         trace, on_pe_update = options.trace, options.on_pe_update
         # Linked entry points have local PCs. Launch fences make intermediate
         # HBM bindings ready for the next entry, even across different grids.
         arrays = {}
+        dtypes = self.h.get("dtypes", {})
         for k, shape in enumerate(self.h["shapes"]):
             val = self.bindings[k]
             if tuple(val.shape) != tuple(shape):
                 raise ValueError("Unexpected model input shape")
-            arrays[k] = val.detach().cpu().numpy() if hasattr(val, "detach") else val
+            dtype = dtypes.get(str(k), "f32")
+            _check_dtype(k, val, dtype)
+            if hasattr(val, "detach"):
+                val = val.detach().cpu()
+                val = (val.float() if dtype == "bf16" else val).numpy()
+            arrays[k] = np.asarray(val, dtype=_STORAGE[dtype])
         entries = self.h["entries"]
         # Negative IDs describe shape-only aliases of an input or stage.
         # Account for their uses against the original allocation.
@@ -88,9 +118,11 @@ class NPUSimulator:
             part.verify()
             output = part.header["outputs"][0]
             bound = {name: resolve(key) for name, key in entry["inputs"].items()}
-            out = np.empty(entry["shape"], np.float32)
+            dtype = dtypes.get(str(len(self.h["args"]) + j), "f32")
+            out = np.empty(entry["shape"], _STORAGE[dtype])
             child = NPUSimulator(self.config)
             child.program, child.h = part, part.header
+            child._linked_storage = True
             child._pc_offset = start
             child.bind_inputs({**bound, output: out})
             callback = None
@@ -145,8 +177,6 @@ class NPUSimulator:
         fabric = {} if config.get("fabric") is None else config["fabric"]
         config["fabric"] = NPUFabricConfig(**fabric).v1_config()
         self.mem = {}
-        types = {"i1": np.bool_, "i32": np.int32, "i64": np.int64,
-                 "f16": np.float16, "bf16": "bfloat16", "f32": np.float32}
         for name in h["args"]:
             val = self.bindings.get(name, h.get("scalars", {}).get(name))
             shape = h.get("shapes", {}).get(name)
@@ -162,12 +192,9 @@ class NPUSimulator:
                 shape = [size]
             if name in h["outputs"] and val is None and shape:
                 # BF16 values are already rounded by the DMA instruction.
-                val = np.zeros(shape, np.float32 if dtype == "bf16" else types.get(dtype, np.float32))
+                val = np.zeros(shape, _STORAGE.get(dtype, np.float32))
             elif dtype and hasattr(val, "dtype"):
-                expected = "bfloat16" if dtype == "bf16" else np.dtype(types[dtype]).name
-                actual = str(getattr(val, "dtype", "")).removeprefix("torch.")
-                if actual != expected:
-                    raise TypeError(f"Expected {expected} for {name}, got {actual}")
+                _check_dtype(name, val, dtype, storage=self._linked_storage)
             if val is None:
                 raise ValueError(f"Missing binding {name}")
             if hasattr(val, "detach"):
@@ -179,7 +206,7 @@ class NPUSimulator:
                 )
             if name in h.get("scalars", {}) and val != h["scalars"][name]:
                 raise ValueError(f"Static argument {name} changed")
-            internal = types[dtype] if dtype in ("i32", "i64", "i1") else np.float32
+            internal = _STORAGE[dtype] if dtype in ("i32", "i64", "i1") else np.float32
             self.mem[name] = np.array(val, dtype=internal, copy=True, order="C") if np.ndim(val) else val
         self.length = self.mem.get(h.get("length"))
         if self.length is not None and (not isinstance(self.length, (int, np.integer)) or self.length < 0):
@@ -209,6 +236,7 @@ class NPUSimulator:
 
         ref = NPUSimulator(self.config)
         ref.program, ref.h, ref.bindings = self.program, self.h, self.bindings
+        ref._linked_storage = self._linked_storage
         if "entries" in self.h:
             return ref._run_entries(NPUSimulationOptions(max_steps=max_steps), reference_only=True)
         config = ref._prepare(grid)
@@ -270,15 +298,7 @@ class NPUSimulator:
         for name in self.h["outputs"]:
             dst = self.bindings.get(name)
             if hasattr(dst, "detach"):
-                import torch
-
-                if self.h.get("dtypes", {}).get(name) == "bf16":
-                    # The DMA already rounded these values. A second numerical
-                    # conversion in torch would remap the BF16 NaN bit pattern.
-                    raw = (self.mem[name].view(np.uint32) >> 16).astype(np.uint16)
-                    src = torch.from_numpy(raw.view(np.int16)).view(torch.bfloat16)
-                else:
-                    src = torch.from_numpy(self.mem[name])
+                src = self.read_torch_output(name)
                 dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
             elif dst is not None:
                 dst[...] = self.mem[name]

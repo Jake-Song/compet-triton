@@ -9,20 +9,23 @@ from __future__ import annotations
 
 from math import isfinite
 
-from minitriton.conversion.linalg_graph import CompiledGraph, Stage, _link
+from minitriton.conversion.linalg_graph import CompiledGraph, Stage, _buffers, _link
 from minitriton.conversion.linalg_tiles import Tiles
 from minitriton.conversion.ttir_to_matmul import CompiledDSLMatMul, MatrixOptions
 from minitriton.frontend.ast_to_ttir import ParamSpec
 from minitriton.ir.elementwise import UNARY
-from minitriton.ir.types import F32, PointerType, TensorType
+from minitriton.ir.types import BUFFER_TYPES, I1, PointerType, TensorType
 from minitriton.npu.compiler import compile_npu_kernel
 from minitriton.passes.pass_manager import PassSnapshot
 
 
 _INFIX = {
-    "arith.muli": "*", "arith.divsi": "//", "arith.remsi": "%",
+    "arith.addi": "+", "arith.subi": "-", "arith.muli": "*", "arith.divsi": "//", "arith.remsi": "%",
+    "arith.andi": "&", "arith.ori": "|", "arith.xori": "^",
     "arith.addf": "+", "arith.subf": "-", "arith.mulf": "*", "arith.divf": "/",
 }
+_COMPARE = {"eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
+_TORCH_TYPES = {v: k for k, v in BUFFER_TYPES.items()}
 _FUNCTIONS = {
     "tt.trans": "trans", "arith.select": "where",
     **{op: name for name, op in UNARY.items()},
@@ -42,7 +45,7 @@ def _expression(op, args):
 def _matmul(node, inputs):
     # mt.bmm requires equal rank-3 batches. mt.dot also supports broadcast
     # batch dimensions and the rank-4 head layout.
-    a, b = inputs[:2]
+    a, b = (x.shape for x in inputs[:2])
     op = "bmm" if len(a) == len(b) == 3 and a[0] == b[0] else "dot"
     body = [f"acc = mt.{op}(a, b)"]
     params = ["a", "b"]
@@ -86,8 +89,14 @@ def _tile_body(module, node):
         elif code == "tt.splat":
             names[op.result.name] = args[0]
             continue
-        elif code == "arith.cmpi" and op.attrs["predicate"] == "sle":
-            expr = f"{args[0]} <= {args[1]}"
+        elif code == "arith.cmpi" or code.startswith("arith.cmpf_"):
+            pred = op.attrs["predicate"].removeprefix("s") if code == "arith.cmpi" else code.removeprefix("arith.cmpf_")
+            expr = f"{args[0]} {_COMPARE[pred]} {args[1]}"
+        elif code == "tt.cast":
+            dtype = op.result.ty.elem_type
+            expr = f"mt.cast({args[0]}, mt.{'bool_' if dtype == I1 else _TORCH_TYPES[dtype]})"
+        elif code == "tt.index_load":
+            expr = f"mt.embedding({args[0]}, {args[1]})"
         elif code == "tt.load_tile":
             expr = f"mt.load_tile({args[0]}, {offsets(args[1:])}, {op.result.ty.shape})"
         elif code == "tt.permute":
@@ -105,7 +114,7 @@ def _tile_body(module, node):
     return params[:-1], body
 
 
-def _launcher(shapes, labels, stages, outputs, views):
+def _launcher(shapes, labels, stages, outputs, views, buffers):
     def value(key):
         if key < 0:
             view = views[-key - 1]
@@ -114,23 +123,28 @@ def _launcher(shapes, labels, stages, outputs, views):
             return f"inputs[{key}]"
         return f"buf{key - len(shapes)}"
 
+    dtypes = ", ".join(f"torch.{_TORCH_TYPES[buffers[i].elem_type]}" for i in range(len(shapes)))
     lines = [
         f"INPUT_NAMES = {labels!r}",
         f"INPUT_SHAPES = {tuple(shapes)}",
+        f"INPUT_DTYPES = ({dtypes},)",
         "",
         "",
         "def run(*inputs, npu_config=None, policy=None):",
-        '    """Pass flat CPU FP32 graph inputs, including lifted parameters. Returns a flat tuple."""',
-        "    if any(t.dtype != torch.float32 or t.device.type != 'cpu' or not t.is_contiguous() for t in inputs):",
-        '        raise TypeError("Expected contiguous CPU FP32 tensors")',
+        '    """Pass flat CPU graph inputs, including lifted parameters. Returns a flat tuple."""',
         "    if tuple(tuple(t.shape) for t in inputs) != INPUT_SHAPES:",
         '        raise ValueError(f"Expected input shapes {INPUT_SHAPES}")',
+        "    if tuple(t.dtype for t in inputs) != INPUT_DTYPES:",
+        '        raise TypeError(f"Expected input dtypes {INPUT_DTYPES}")',
+        "    if any(t.device.type != 'cpu' or not t.is_contiguous() for t in inputs):",
+        '        raise TypeError("Expected contiguous CPU tensors")',
     ]
     for i, stage in enumerate(stages):
         args = [value(k) for k in stage.inputs] + [f"buf{i}", "npu_config=npu_config"]
         if isinstance(stage.kernel, CompiledDSLMatMul):
             args.append("policy=policy")
-        lines.append(f"    buf{i} = torch.empty({stage.shape}, dtype=torch.float32, device='cpu')")
+        dtype = _TORCH_TYPES[buffers[len(shapes) + i].elem_type]
+        lines.append(f"    buf{i} = torch.empty({stage.shape}, dtype=torch.{dtype}, device='cpu')")
         lines.append(f"    {stage.kernel.name}[{stage.blocks}]({', '.join(args)})")
     lines.append("    return (" + ", ".join(value(k) for k in outputs) + ",)")
     return "\n".join(lines) + "\n"
@@ -138,27 +152,16 @@ def _launcher(shapes, labels, stages, outputs, views):
 
 def compile_dsl_graph(plan, trace, shapes, labels, hw, tile, num_stages, swizzle, policy):
     stages = []
-    views = list(plan["views"])
-    outputs = list(plan["outputs"])
-    sizes = dict(enumerate(shapes))
-    sizes.update({-i: tuple(v["shape"]) for i, v in enumerate(views, 1)})
+    buffers, views, outputs = _buffers(plan, shapes)
     sections = ["import torch\nimport minitriton as mt"]
     for i, node in enumerate(plan["stages"]):
         ids = tuple(node["inputs"])
-        inputs = [sizes[k] for k in ids]
-        shape = tuple(node["shape"])
-        # A scalar reduction uses a one-element DSL buffer and a rank-zero
-        # result view. Other consumers already use explicit keepdim views.
-        key = len(shapes) + i
-        if not shape:
-            shape = (1,)
-            views.append(dict(source=key, shape=()))
-            outputs = [-len(views) if k == key else k for k in outputs]
-        sizes[key] = shape
+        inputs = [buffers[k] for k in ids]
+        output = buffers[len(shapes) + i]
         options = MatrixOptions()
         decorator = "@mt.jit"
-        if node["op"] in ("npu.matmul", "npu.batch_matmul"):
-            name = f"{node['op'].removeprefix('npu.')}_{i}"
+        if node["op"] in ("npu.matmul", "npu.batch_matmul", "linalg.matmul"):
+            name = f"{node['op'].split('.')[-1]}_{i}"
             params, body, grid = _matmul(node, inputs)
             options = MatrixOptions(tile, num_stages, swizzle, policy)
             attrs = [f"{k}={v!r}" for k, v in (("tile", tile), ("num_stages", num_stages),
@@ -169,18 +172,18 @@ def compile_dsl_graph(plan, trace, shapes, labels, hw, tile, num_stages, swizzle
             kind = node.get("reduction", "pointwise") if node["op"] == "linalg.generic" else node["op"].split(".")[-1]
             name = f"{kind}_{i}"
             limit = tile[0] if tile and len(tile) == 1 else hw.policy.tile_elems
-            module, grid = Tiles(name, inputs, shape).lower(node, hw, limit)
+            module, grid = Tiles(name, inputs, output).lower(node, hw, limit)
             params, body = _tile_body(module, node)
         params.append("out")
         source = f"{decorator}\ndef {name}({', '.join(params)}):\n    " + "\n    ".join(body)
         sections.append(source)
-        specs = [ParamSpec(p, TensorType(s, PointerType(F32)))
-                 for p, s in zip(params, [*inputs, shape], strict=True)]
+        specs = [ParamSpec(p, TensorType(t.shape, PointerType(t.elem_type)))
+                 for p, t in zip(params, [*inputs, output], strict=True)]
         kernel = compile_npu_kernel(source, specs, {}, npu_config=hw, options=options)
-        stages.append(Stage(kernel, ids, shape, grid))
-    sections.append(_launcher(shapes, labels, stages, outputs, views))
+        stages.append(Stage(kernel, ids, output.shape, grid))
+    sections.append(_launcher(shapes, labels, stages, outputs, views, buffers))
     trace.append(PassSnapshot("linalg.emit_dsl", "\n\n\n".join(sections)))
     for stage in stages:
         trace.extend(stage.kernel.ttir_pass_trace)
         trace.extend(stage.kernel.npu_pass_trace)
-    return CompiledGraph(plan["ir"], tuple(stages), tuple(outputs), _link(stages, shapes, outputs, views))
+    return CompiledGraph(plan["ir"], tuple(stages), tuple(outputs), _link(stages, shapes, outputs, views, buffers))

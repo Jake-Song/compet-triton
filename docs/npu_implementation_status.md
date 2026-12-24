@@ -1,12 +1,12 @@
 # MiniTriton NPU 구현 현황 · L0~L11
 
-2026-12-24 · [하드웨어 명세](npu_hardware_spec.md) · [컴파일러 정책 명세](npu_compiler_policy_spec.md) · [시뮬레이션 옵션 명세](npu_simulation_options_spec.md) · [계층 분류](npu_optimization_layers.md) · [구현 로드맵](npu_implementation_roadmap.md) · [검증 방법과 결과](#validation)
+2026-12-25 · [하드웨어 명세](npu_hardware_spec.md) · [컴파일러 정책 명세](npu_compiler_policy_spec.md) · [시뮬레이션 옵션 명세](npu_simulation_options_spec.md) · [계층 분류](npu_optimization_layers.md) · [구현 로드맵](npu_implementation_roadmap.md) · [검증 방법과 결과](#validation)
 
 **PyTorch 모델과 MiniTriton DSL 커널을 MiniNPU v1 바이너리로 컴파일하고 CPU에서 실행할 수 있다.**
 두 프런트엔드는 표준 행렬곱과 벡터의 네이티브 MLIR 패스를 공유한다. 모델은 여러 커널을 연결하고,
 DSL은 한 커널 안에서 타일과 누산기를 직접 제어할 수도 있다.
 
-모델 경로의 검증 범위는 FP32 추론이다. DSL은 FP16·BF16 입력과 FP32 누산, 정수·불리언 버퍼도 지원한다. 아래 사이클은 C++ 시뮬레이터가 계산한 가상 NPU 시간이다.
+모델 추론과 DSL은 FP32·FP16·BF16 입력과 FP32 누산, int32·int64·bool 버퍼를 지원한다. 아래 사이클은 C++ 시뮬레이터가 계산한 가상 NPU 시간이다.
 호스트의 컴파일·입력 복사·가중치 패킹 시간은 포함하지 않는다. 실물 NPU에서 성능을 검증한 결과는 없다.
 
 현재 실행과 자동 튜닝의 기본 SRAM 모델은 `cycle`이다. 아래의 기존 성능 비교표는 별도 표시가 없으면 구간 모델에서 얻은 결과다. 같은 조건으로 재실행하려면 `simulation=mt.NPUSimulationOptions(sram_access_model="interval")`을 지정한다.
@@ -52,7 +52,7 @@ DSL은 한 커널 안에서 타일과 누산기를 직접 제어할 수도 있�
 
 | 진입점 | 변환 및 실행 범위 |
 |---|---|
-| [`mt.compile_torch`, `mt.npu_backend`](../minitriton/npu/frontends.py) | 모듈 또는 `ExportedProgram`의 FX 그래프를 Torch-MLIR과 Linalg로 변환한다. 입력은 비어 있지 않은 연속 FP32 CPU 텐서로, 1~4차원 정적 크기를 지원한다. |
+| [`mt.compile_torch`, `mt.npu_backend`](../minitriton/npu/frontends.py) | 모듈 또는 `ExportedProgram`의 FX 그래프를 Torch-MLIR과 Linalg로 변환한다. 비어 있지 않은 1~4차원 정적 크기의 연속 CPU 텐서를 받는다. 입력과 가중치의 형상 및 자료형을 검사한다. |
 | [`mt.DSLBackend`](../minitriton/npu/frontends.py) | 같은 Torch-MLIR 그래프에서 [실행 가능한 DSL](../minitriton/conversion/linalg_to_dsl.py)을 만들고 기존 DSL 파서와 TTIR 패스를 거쳐 바이너리를 연결한다. [재실행 및 소스 편집 테스트](../tests/frontend/test_torch_dsl.py)에서 두 실행 경로를 PyTorch와 대조한다. |
 | [`@mt.jit`](../minitriton/compiler.py) | Python AST → TTIR → 단일 커널. 일반 벡터에는 런타임 길이를 줄 수 있다. 전체 행렬의 `dot`과 표준 타일 루프는 공통 행렬곱 패스를 사용한다. 여러 전체 행렬곱을 연결하는 모델은 PyTorch 경로가 맡는다. |
 | [`load_tile`과 `store_tile`](../minitriton/conversion/tile_program.py) | 일반 GEMM으로 인식되지 않는 명시적 타일 프로그램은 MLIR의 `scf.for`·`scf.if`와 [타일 할당 패스](../minitriton/npu/mlir/TileLowering.cpp)를 거친다. 여러 누산기와 출력을 지원한다. |
@@ -102,8 +102,9 @@ np.testing.assert_array_equal(out, x[::2])
 <a id="l2"></a>
 ### L2. 텐서와 연산자
 
-- **모델**은 FP32 행렬곱과 배치 행렬곱, 열·행·배치·헤드 브로드캐스트, 원소별 산술과 활성화, 마지막 축 합·평균·최댓값·최솟값, 뷰와 축 순열을 지원한다. 뷰는 원본 버퍼를 참조하고 [다차원 타일 변환](../minitriton/conversion/linalg_tiles.py)은 축 순열과 부분 브로드캐스트에 필요한 주소를 계산한다. [단일 토큰과 Softmax 테스트](../tests/frontend/test_torch_transformer.py)는 크기 1인 축의 인덱싱과 최댓값을 먼저 빼는 정규화를 검증한다. 배치 행렬곱은 원소별 융합 전에 `npu.batch_matmul`로 보존하고 [MXU 타일 변환](../minitriton/conversion/batch.py)을 공유한다. 2D 입력의 열별 합계처럼 지원하지 않는 축약은 오류로 처리한다.
-- **Transformer** 변환은 [Torch MLIR 패스](../minitriton/npu/mlir/Torch.cpp)에서 RMSNorm의 정규화 축을 한 행으로 묶고, SDPA를 두 배치 행렬곱과 행 단위 Softmax로 내린다. 인과 마스크는 프로그램의 행 번호와 열 인덱스로 계산하며 전부 가린 행의 가중치는 0이다. GQA의 K·V 헤드 반복과 점수·확률 행렬은 중간 버퍼를 사용한다. [디코더 블록](../examples/torch_transformer.py)은 이 경로에서 동작한다.
+- **모델**은 부동소수점 행렬곱과 배치 행렬곱, 열·행·배치·헤드 브로드캐스트, 원소별 산술과 활성화, 마지막 축 합·평균·최댓값·최솟값, 뷰와 축 순열을 지원한다. 뷰는 원본 버퍼를 참조하고 [다차원 타일 변환](../minitriton/conversion/linalg_tiles.py)은 축 순열과 부분 브로드캐스트에 필요한 주소를 계산한다. [단일 토큰과 Softmax 테스트](../tests/frontend/test_torch_transformer.py)는 크기 1인 축의 인덱싱과 최댓값을 먼저 빼는 정규화를 검증한다. 배치 행렬곱은 원소별 융합 전에 `npu.batch_matmul`로 보존하고 [MXU 타일 변환](../minitriton/conversion/batch.py)을 공유한다. 2D 입력의 열별 합계처럼 지원하지 않는 축약은 오류로 처리한다.
+- **자료형**은 입력부터 뷰, 커널별 입출력과 저장한 DSL의 `INPUT_DTYPES`까지 추적한다. FP16·BF16 행렬곱, 평균, Softmax와 RMSNorm은 FP32로 계산한다. 정수 산술과 마지막 축 합·최댓값·최솟값은 정수 레인을 사용한다. [정밀도 테스트](../tests/frontend/test_torch_precision.py)는 int32·int64 인덱스의 임베딩을 `DMA.GATHER`로 실행하고 선택된 행의 HBM 전송량과 범위 검사를 확인한다.
+- **Transformer** 변환은 [Torch MLIR 패스](../minitriton/npu/mlir/Torch.cpp)에서 RMSNorm의 정규화 축을 한 행으로 묶고, `dropout_p=0`인 SDPA를 두 배치 행렬곱과 행 단위 Softmax로 내린다. 인과 마스크는 프로그램의 행 번호와 열 인덱스로 계산한다. 불리언·가산 마스크로 전부 가린 행의 가중치는 0이다. GQA의 K·V 헤드 반복과 점수·확률 행렬은 중간 버퍼를 사용한다. [디코더 예제](../examples/torch_transformer.py)는 int64 토큰에서 BF16 로짓까지 실행한다.
 - **DSL**은 [TTIR 상수 접기·FMA 융합·CSE·DCE](../minitriton/passes/ttir.py), [행 단위 축약과 softmax](../tests/frontend/test_dsl_pipeline.py), 비교·선택 및 초월함수를 지원한다. 단일 출력의 연속 FP32 벡터는 VLIW 경로를 사용한다. [DSL 타일 경로](../minitriton/conversion/tile_program.py)는 다중 출력, 축별 축약, top-k, 스캔, 배치 행렬곱, 임베딩과 원자 연산도 실행한다.
 - **명시적 타일**로 [FlashAttention](../examples/flash_attention.py), [SwiGLU·RMSNorm·LayerNorm과 다중 출력](../tests/frontend/test_dsl_extensions_and_l5_l8.py)을 검증했다. 타일 경계 처리와 연산 순서는 커널 작성자가 결정한다.
 
@@ -124,7 +125,7 @@ P1~P6는 `a8779c9` 이후 `63f251d`까지 진행한 개발 단계다. 이후에 
 **P6 이후**에는 모델·DSL의 표준 연산을 공통 패스에 연결하고, 벡터·행렬곱·복합 타일·모델의 실행 형식을
 [MiniNPU v1](../mininpu/isa.py)으로 통합했다. 행렬곱 후보 평가와 바이너리 실행은 이제 같은
 [C++ 시간 모델](../mininpu/native/MatrixEngine.h)을 사용한다. 후보 평가는 데이터 없이 명령의 비용을 계산하고,
-실행은 바이너리를 디코딩해 FP32 데이터를 실제로 읽고 쓴다.
+실행은 바이너리를 디코딩해 각 버퍼에 지정된 자료형으로 데이터를 읽고 쓴다.
 
 <a id="l3"></a>
 ## L3. 타일링과 병렬화

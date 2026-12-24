@@ -3,6 +3,7 @@
 #include "NPUPass.h"
 #include "MatmulCost.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -611,7 +612,7 @@ LogicalResult compile(ModuleOp m, llvm::raw_ostream &out) {
 } // namespace
 
 void npu::registerDialects(DialectRegistry &registry) {
-  registry.insert<npu::NPUDialect, func::FuncDialect, arith::ArithDialect,
+  registry.insert<npu::NPUDialect, func::FuncDialect, arith::ArithDialect, cf::ControlFlowDialect,
                   linalg::LinalgDialect, math::MathDialect, scf::SCFDialect,
                   tensor::TensorDialect>();
 }

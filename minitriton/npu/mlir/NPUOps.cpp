@@ -48,7 +48,7 @@ LogicalResult MatmulOp::verify() {
 
 LogicalResult BatchMatmulOp::verify() {
   auto a = shape(getA()), b = shape(getB()), c = shape(getResult());
-  if (!validShape(getA()) || !validShape(getB()) || !validShape(getResult()) ||
+  if (!productTypes(getA(), getB(), getResult()) ||
       a.size() < 2 || b.size() < 2 || c.size() < 3 || c.size() > 4 ||
       c.size() != std::max(a.size(), b.size()) ||
       a.back() != b[b.size()-2] || a[a.size()-2] != c[c.size()-2] || b.back() != c.back())
@@ -67,9 +67,20 @@ LogicalResult AttentionSoftmaxOp::verify() {
       shape(getScores()).size() != 3)
     return emitOpError("expected FP32 [batch, queries, keys] scores and result");
   if (Value mask = getMask()) {
-    if (getCausal() || mask.getType() != getScores().getType())
+    if (getCausal() || shape(mask) != shape(getScores()) ||
+        !(element(mask).isInteger(1) || element(mask).isF32()))
       return emitOpError("expected a matching non-causal attention mask");
   }
+  return success();
+}
+
+LogicalResult EmbeddingOp::verify() {
+  auto table = shape(getTable()), ids = shape(getIds()), result = shape(getResult());
+  if (!graphTensor(getTable()) || !graphFloat(element(getTable())) || table.size() != 2 ||
+      !graphTensor(getIds()) || !(element(getIds()).isInteger(32) || element(getIds()).isInteger(64)) ||
+      element(getResult()) != element(getTable()) || result.empty() ||
+      result.drop_back() != ids || result.back() != table.back())
+    return emitOpError("expected a floating table [V,D] and integer indices [...] -> [...,D]");
   return success();
 }
 

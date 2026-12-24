@@ -1,4 +1,4 @@
-"""Compile a small causal decoder block and inspect its generated MiniTriton DSL."""
+"""Compile token IDs through a causal decoder and inspect the generated MiniTriton DSL."""
 
 import torch
 from torch import nn
@@ -32,18 +32,30 @@ class DecoderBlock(nn.Module):
         return residual + self.down(F.silu(self.gate(h)) * self.up(h))
 
 
+def token_decoder():
+    return nn.Sequential(
+        nn.Embedding(64, 16),
+        DecoderBlock(),
+        nn.RMSNorm(16),
+        nn.Linear(16, 64, bias=False),
+    )
+
+
 @torch.no_grad()
 def main():
     torch.manual_seed(37)
-    model = DecoderBlock().eval()
+    model = token_decoder().bfloat16().eval()
     backend = mt.DSLBackend(output_dir="build/npu/dsl")
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     for tokens in (5, 1):
-        x = torch.randn(2, tokens, 16)
-        out = compiled(x)
-        torch.testing.assert_close(out, model(x), atol=1e-4, rtol=1e-4)
+        ids = torch.randint(64, (2, tokens))
+        out = compiled(ids)
+        expected = model(ids)
+        torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
         program = backend.programs[-1]
-        print(f"{tuple(out.shape)}  {len(program.kernel.stages)} kernels  {backend.paths[-1]}")
+        error = (out - expected).abs().max().item()
+        print(f"{ids.dtype} -> {out.dtype} {tuple(out.shape)}  max error {error:.6g}  "
+              f"{len(program.kernel.stages)} kernels  {backend.paths[-1]}")
 
 
 if __name__ == "__main__":

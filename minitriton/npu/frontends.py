@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mininpu import NPUSimulationOptions
+from minitriton.ir.types import BUFFER_TYPES
 from minitriton.npu.compiler import CompiledNPUKernel
 from minitriton.npu.target import as_target
 from minitriton.npu.matmul_npu import CompiledNPUMatMul, MatMulPolicy
@@ -23,8 +24,9 @@ def _shapes(inputs):
     if not inputs:
         raise ValueError("Expected tensor inputs")
     for x in inputs:
-        if not isinstance(x, torch.Tensor) or x.dtype != torch.float32 or x.device.type != "cpu":
-            raise TypeError("NPU simulator inputs must be FP32 CPU tensors")
+        if (not isinstance(x, torch.Tensor) or x.device.type != "cpu"
+                or str(x.dtype).removeprefix("torch.") not in BUFFER_TYPES):
+            raise TypeError("Expected CPU tensors with FP32, FP16, BF16, int32, int64 or bool dtype")
         if x.requires_grad and torch.is_grad_enabled():
             raise ValueError("NPU simulation supports inference only. Use torch.no_grad()")
         if not x.is_contiguous() or not x.numel():
@@ -61,6 +63,7 @@ class NPUProgram:
     pass_trace: list[PassSnapshot]
     exported: torch.export.ExportedProgram
     bindings: tuple[torch.Tensor | None, ...]
+    dtypes: tuple[torch.dtype, ...]
 
     @property
     def linalg(self) -> str:
@@ -87,6 +90,8 @@ class NPUProgram:
                  simulation: NPUSimulationOptions | None = None):
         if _shapes(inputs) != self.shapes:
             raise ValueError(f"Program was compiled for static shapes {self.shapes}")
+        if tuple(t.dtype for t in inputs) != self.dtypes:
+            raise TypeError(f"Program was compiled for dtypes {self.dtypes}")
         from minitriton.conversion.linalg_graph import CompiledGraph
 
         inputs = _bind(self.bindings, inputs)
@@ -111,7 +116,7 @@ def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=N
                   bank_aware=True, input_reuse="none", output_stages=1, core_mapping="linear",
                   noc_routing="xy", weight_packing=False, multicast=False, prefetch_distance=None,
                   autotune_top_k=None, hints=None, emit_dsl=False) -> NPUProgram:
-    """Export a module or import an ExportedProgram for static FP32 inference.
+    """Export a module or import an ExportedProgram for static CPU inference.
 
     With emit_dsl=True, compile the generated @mt.jit kernels through TTIR.
     The original FX graph remains available on the returned program.
@@ -126,29 +131,21 @@ def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=N
         prefetch_distance=prefetch_distance, autotune_top_k=autotune_top_k, hints=hints,
     )
     shapes = _shapes(inputs)
-    vector = all(len(s) == 1 for s in shapes)
-    if vector:
-        if policy != MatMulPolicy():
-            raise ValueError("cost_model, autotune, split_k and other matrix scheduling policies apply only to matrix kernels")
-        if num_stages is not None or swizzle is False:
-            raise ValueError("num_stages and swizzle apply only to matrix kernels")
-        tile = (1024,) if tile is None else tile
     hw = as_target(hw)
     hw.validate()
-    if tile is not None and (not isinstance(tile, tuple) or len(tile) != (1 if vector else 3)
-                             or any(type(d) is not int or d <= 0 for d in tile)):
-        raise ValueError("Expected positive tile dimensions (BLOCK_SIZE,) or (BM, BN, BK)")
     from minitriton._mlir import ir
     from minitriton.frontend.pytorch import import_torch
     from minitriton.conversion.linalg_to_npu import lower_to_npu
 
     with ir.Context() as context:
         module, trace, exported, bindings = import_torch(model, inputs, context)
-        abi = _shapes(_bind(bindings, inputs))
+        bound = _bind(bindings, inputs)
+        abi = _shapes(bound)
+        dtypes = tuple(BUFFER_TYPES[str(t.dtype).removeprefix("torch.")] for t in bound)
         dsl_inputs = _input_labels(model, exported) if emit_dsl else None
-        kernel = lower_to_npu(module, trace, abi, hw=hw, tile=tile, num_stages=num_stages,
+        kernel = lower_to_npu(module, trace, abi, dtypes=dtypes, hw=hw, tile=tile, num_stages=num_stages,
                               swizzle=swizzle, policy=policy, dsl_inputs=dsl_inputs)
-    return NPUProgram(shapes, kernel, trace, exported, bindings)
+    return NPUProgram(shapes, kernel, trace, exported, bindings, tuple(t.dtype for t in inputs))
 
 
 def npu_backend(graph_module, example_inputs):
