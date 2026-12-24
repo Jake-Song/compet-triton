@@ -22,7 +22,7 @@ class NPUSimulationOptions:
     sram_bank_conflicts: bool = True
     sram_port_contention: bool = True
     vpu_pipelining: bool = True
-    sram_access_model: Literal["interval", "cycle"] = "interval"
+    sram_access_model: Literal["interval", "cycle"] = "cycle"
 
     # None inherits the common SRAM model. Explicit overrides isolate each path.
     mxu_input_model: Literal["interval", "cycle"] | None = None

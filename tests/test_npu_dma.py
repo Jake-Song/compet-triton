@@ -10,6 +10,8 @@ import minitriton as mt
 from mininpu.events import EventEngine
 from minitriton.npu.mlir import verify_npu_ir
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 def run(kernel):
     ir = kernel.ir
@@ -22,7 +24,7 @@ def run(kernel):
         bias = rng.standard_normal(ref.shape, dtype=np.float32)
         ref += bias
     out = np.full_like(ref, np.nan)
-    stats = kernel.run(a, b, out, bias=bias, trace=True)
+    stats = kernel.run(a, b, out, bias=bias, trace=True, simulation=INTERVAL)
     np.testing.assert_allclose(out, ref, atol=1e-4, rtol=1e-4)
     assert stats.vmem_reused_bytes == sum(e.reused_bytes for e in stats.timeline)
     assert stats.dma_queue_stall_cycles == sum(e.duration for e in stats.timeline if e.opcode == "npu.dma_queue_wait")
@@ -102,7 +104,7 @@ def test_vector_two_inputs_use_distinct_channels_when_queue_allows_it():
     for depth in [1, 2]:
         hw = mt.NPUTargetConfig(dma_channels=2, dma_queue_depth=depth, dma_startup_cycles=20, vpu_op_latency=4)
         k = add.compile(x, x, out, len(x), BLOCK_SIZE=128, target="npu", npu_config=hw)
-        s = k.launch(1, [x, x, out, len(x)], trace=True)
+        s = k.launch(1, [x, x, out, len(x)], trace=True, simulation=INTERVAL)
         np.testing.assert_array_equal(out, x + x)
         assert s.unpipelined_cycles == 86 + 3 * 7  # HBM service for 3 transfers
         results.append((s.vliw_cycles, s.dma_queue_stall_cycles))

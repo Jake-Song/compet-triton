@@ -9,6 +9,8 @@ import pytest
 import minitriton as mt
 from minitriton.npu.mlir import verify_npu_ir
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 def run(shape, hw, mode="linear", **opts):
     shape = tuple(shape)
@@ -24,9 +26,9 @@ def run(shape, hw, mode="linear", **opts):
         bias = rng.standard_normal(n, dtype=np.float32)
         expected = np.maximum(expected + bias, 0)
     out = np.full_like(expected, np.nan)
-    stats = mm.run(a, b, out, trace=True, bias=bias)
+    stats = mm.run(a, b, out, trace=True, simulation=INTERVAL, bias=bias)
     np.testing.assert_allclose(out, expected, atol=1e-4, rtol=1e-4)
-    assert mm.run(a, b, out, bias=bias) == stats
+    assert mm.run(a, b, out, bias=bias, simulation=INTERVAL) == stats
     assert stats.total_cycles == max(e.ready_cycle for e in stats.timeline) == max(stats.core_cycles)
     for field in ("total_cycles", "dma_wait_stall_cycles", "dma_queue_stall_cycles", "output_wait_cycles",
                   "hbm_wait_cycles", "link_wait_cycles", "hbm_bytes_read", "reduction_cycles",
@@ -98,6 +100,7 @@ def test_partial_mesh_concurrent_stores_queue_and_split_k():
             assert e.issue_cycle >= release[e.core, e.output_slot]
 
 
+@pytest.mark.usefixtures("interval_autotune")
 def test_adaptive_routes_and_async_output_slots_under_contention():
     hw = mt.NPUMatMulHWConfig(
         num_cores=5, dma_channels=2, dma_queue_depth=2, dma_startup_cycles=0, vpu_width=2,
@@ -118,6 +121,7 @@ def test_adaptive_routes_and_async_output_slots_under_contention():
     assert mm.tuning_summary.winner_predicted_rank == 1
 
 
+@pytest.mark.usefixtures("interval_autotune")
 def test_split_k_ranking_across_pipeline_depths_and_mapping():
     hw = mt.NPUMatMulHWConfig(num_cores=4, dma_channels=2, dma_queue_depth=1,
                               fabric=mt.NPUFabricConfig(memory_node=3))
@@ -159,6 +163,6 @@ def test_greedy_placement_accounts_for_first_transfer_distance():
     assert [core for _, _, core in kernel.grid.assignments] == [0, 1, 2, 2, 2, 2, 2, 1, 2, 2]
     a, b = np.ones((72, 33), "f"), np.ones((33, 64), "f")
     out = np.empty((72, 64), "f")
-    stats = kernel.run(a, b, out, bias=np.ones_like(out))
+    stats = kernel.run(a, b, out, bias=np.ones_like(out), simulation=INTERVAL)
     np.testing.assert_array_equal(out, 34)
     assert stats.total_cycles == kernel.estimated_cost.total_cycles == 5319

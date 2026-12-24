@@ -72,7 +72,7 @@ def test_absolute_bandwidth_and_latency(command, read_ticks):
     assert stats == sim.run(simulation=replace(CYCLE, trace=False))
     ideal = sim.run(simulation=replace(CYCLE, sram_bank_conflicts=False, sram_port_contention=False))
     assert ideal.total_cycles == stats.total_cycles
-    assert sim.run().sram_access_model == "interval"
+    assert sim.run() == stats
 
 
 def test_partial_grants_and_delayed_consumer():
@@ -174,7 +174,7 @@ def test_attention_same_binary_issue_and_data_supply():
 
 def test_web_sram_timing_and_bundle():
     config = dict(kind="vector", size=1003, chunk=128, channels=2, bandwidth=64,
-                  parallel_math=True, sram_access_model="cycle")
+                  parallel_math=True)
     data = simulate(config)
     assert data["sramAccessModel"] == "cycle"
     assert any(e["sram_transfers"] and e["vpu_groups"] for e in data["events"])
@@ -308,7 +308,7 @@ def test_array_clock_stops_for_operands_and_dma_credits(flow):
     (mt.ControlUnitConfig, dict(scoreboard_entries=-1)),
     (mt.NPUSimulationOptions, dict(mxu_input_model="broken")),
     (mt.NPUSimulationOptions, dict(dma_access_model="broken")),
-    (mt.NPUSimulationOptions, dict(vector_forwarding=True)),
+    (mt.NPUSimulationOptions, dict(sram_access_model="interval", vector_forwarding=True)),
     (mt.NPUSimulationOptions, dict(vpu_out_of_order=True, vpu_pipelining=False)),
 ])
 def test_pipeline_option_validation(cls, settings):

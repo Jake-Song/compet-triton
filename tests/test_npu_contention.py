@@ -10,6 +10,8 @@ import minitriton as mt
 from mininpu import NPUSimulator, Program
 from minitriton.profiler import _add
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 FLAGS = ("hbm_contention", "noc_contention", "sram_bank_conflicts", "sram_port_contention")
 
 
@@ -32,7 +34,7 @@ def test_explicit_memory_hardware_and_legacy_header_replay():
     x = np.ones((32, 64), "f")
 
     def run():
-        return NPUSimulator().load_binary(image.encode()).bind_inputs(A=x, B=x.T).run()
+        return NPUSimulator().load_binary(image.encode()).bind_inputs(A=x, B=x.T).run(simulation=INTERVAL)
 
     current = run()
     assert current.port_stall_cycles > 0
@@ -65,12 +67,12 @@ def test_all_contention_combinations_on_same_image(kind):
         args, grid, expected = (x, x, np.empty_like(x), x.size), 4, 2
         kernel = _add.compile(*args, BLOCK_SIZE=512, npu_config=chip)
     sim = NPUSimulator().load_binary(kernel.binary).bind_inputs(*args)
-    baseline = sim.run(grid=grid)
+    baseline = sim.run(grid=grid, simulation=INTERVAL)
     if kind == "gemm":
         assert baseline.total_cycles == kernel.estimated_cost.total_cycles
     assert baseline.contention == dict.fromkeys(FLAGS, True)
     for flags in product((False, True), repeat=4):
-        options = mt.NPUSimulationOptions(trace=True, **dict(zip(FLAGS, flags)))
+        options = replace(INTERVAL, trace=True, **dict(zip(FLAGS, flags)))
         args[2].fill(np.nan)
         stats = sim.run(grid=grid, simulation=options)
         np.testing.assert_array_equal(args[2], expected)
@@ -94,4 +96,4 @@ def test_all_contention_combinations_on_same_image(kind):
         assert sum(e.start_cycle - e.issue_cycle for e in links) == stats.link_wait_cycles
         assert all(max(e.dependency_cycles, default=0) <= e.start_cycle for e in hbm + links)
     assert sim.program.encode() == kernel.binary
-    assert sim.run(grid=grid) == baseline
+    assert sim.run(grid=grid, simulation=INTERVAL) == baseline

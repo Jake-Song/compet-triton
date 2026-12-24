@@ -11,6 +11,8 @@ import minitriton as mt
 import minitriton.language as tl
 from minitriton.npu.mlir import verify_npu_ir
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 # ---------------------------------------------------------------------------
 # 1. DSL basic operation expansion
@@ -186,8 +188,8 @@ def test_l5_weight_packing_eliminates_b_bank_conflicts():
     k_auto = mt.compile_npu_matmul(64, 64, 64, hw=hw, block_m=32, block_n=32, block_k=16,
                                    swizzle=False, num_stages=2, weight_packing="auto")
 
-    s_raw = k_raw.run(a, b, out_raw)
-    s_pack = k_pack.run(a, b, out_pack)
+    s_raw = k_raw.run(a, b, out_raw, simulation=INTERVAL)
+    s_pack = k_pack.run(a, b, out_pack, simulation=INTERVAL)
     np.testing.assert_allclose(out_pack, a @ b, atol=1e-4, rtol=1e-4)
     assert k_pack.grid.weight_packing is True
     assert k_auto.grid.weight_packing is True
@@ -213,8 +215,8 @@ def test_l6_panel_multicast_reduces_hbm_reads_and_matches_cost_model():
     k_auto = mt.compile_npu_matmul(64, 128, 64, hw=hw, block_m=32, block_n=32, block_k=16,
                                    num_stages=2, swizzle=True, multicast="auto")
 
-    s_base = k_base.run(a, b, out_base)
-    s_mcast = k_mcast.run(a, b, out_mcast)
+    s_base = k_base.run(a, b, out_base, simulation=INTERVAL)
+    s_mcast = k_mcast.run(a, b, out_mcast, simulation=INTERVAL)
     np.testing.assert_allclose(out_mcast, a @ b, atol=1e-4, rtol=1e-4)
     assert s_mcast.multicast is True
     assert s_mcast.multicast_saved_bytes > 0
@@ -287,9 +289,9 @@ def test_l7_independent_prefetch_distance():
     k_auto = mt.compile_npu_matmul(32, 32, 128, hw=hw, block_m=32, block_n=32, block_k=16,
                                    num_stages=3, prefetch_distance="auto")
 
-    s0 = k_d0.run(a, b, out)
+    s0 = k_d0.run(a, b, out, simulation=INTERVAL)
     np.testing.assert_allclose(out, a @ b, atol=1e-4, rtol=1e-4)
-    s1 = k_d1.run(a, b, out)
+    s1 = k_d1.run(a, b, out, simulation=INTERVAL)
     np.testing.assert_allclose(out, a @ b, atol=1e-4, rtol=1e-4)
 
     assert k_d0.grid.prefetch_distance == 0

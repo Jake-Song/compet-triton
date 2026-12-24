@@ -10,7 +10,8 @@ from mininpu import Program
 from mininpu.events import critical_path
 
 
-ISOLATED = mt.NPUSimulationOptions(trace=True, sram_port_contention=False, sram_bank_conflicts=False)
+ISOLATED = mt.NPUSimulationOptions(trace=True, sram_access_model="interval",
+                                   sram_port_contention=False, sram_bank_conflicts=False)
 UNITS = mt.VPUConfig(
     sfu=mt.ExecutionUnitConfig(width=4, latency=8, initiation_interval=2),
     fp_alu=mt.ExecutionUnitConfig(width=4, latency=3),
@@ -136,7 +137,7 @@ def test_compiled_bundle_replay_and_port_arbitration():
     k = branches.compile(*args, BLOCK=64, npu_config=hardware(ports=2), target="npu", tile_elems=64)
     for pipelined in (True, False):
         out.fill(np.nan)
-        opts = mt.NPUSimulationOptions(trace=True, vpu_pipelining=pipelined)
+        opts = mt.NPUSimulationOptions(trace=True, sram_access_model="interval", vpu_pipelining=pipelined)
         stats = k.launch(1, args, simulation=opts)
         np.testing.assert_allclose(out, np.exp(x) + np.abs(x), rtol=1e-5)
         exp, absolute, add = (e for e in stats.timeline if e.resource == "VPU")

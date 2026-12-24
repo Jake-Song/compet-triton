@@ -44,7 +44,7 @@ def test_npu_matmul_progressive_optimization_speedup_and_accuracy() -> None:
     for label, stages, swz in configs:
         c = np.empty((m, n), dtype=np.float32)
         compiled = mt.compile_npu_matmul(m, n, k, num_stages=stages, swizzle=swz, hw=hw)
-        stats = compiled.run(a, b, c)
+        stats = compiled.run(a, b, c, simulation=mt.NPUSimulationOptions(sram_access_model="interval"))
         np.testing.assert_allclose(c, expected, atol=1e-4, rtol=1e-4)
         results[label] = stats
 

@@ -6,6 +6,8 @@ import pytest
 import minitriton as mt
 from minitriton.npu.mlir import verify_npu_ir
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 @mt.jit
 def add(x, y, out, n, BLOCK_SIZE: mt.constexpr):
@@ -37,7 +39,7 @@ def test_padding_reduces_conflicts_within_vmem_budget(bk):
         hw = mt.NPUMatMulHWConfig(vmem_size_bytes=cap, sram=mt.NPUSRAMConfig(read_ports=ports, write_ports=ports))
         kernel = mt.compile_npu_matmul(32, 32, 128, block_m=32, block_n=32, block_k=bk,
                                        num_stages=2, swizzle=True, hw=hw, cost_model=True, bank_aware=aware)
-        s = kernel.run(x, x.T, out, trace=True)
+        s = kernel.run(x, x.T, out, trace=True, simulation=INTERVAL)
         np.testing.assert_array_equal(out, 128)
         for key in ("total_cycles", "bank_padding_bytes", "bank_write_stall_cycles", "bank_conflict_stall_cycles"):
             assert getattr(s, key) == getattr(kernel.estimated_cost, key)
@@ -69,14 +71,14 @@ def test_vector_stride_preserves_alignment_and_tail_mask():
                                 bank_aware=aware, dma_startup_cycles=0, dma_bytes_per_cycle=1024,
                                 bank_conflict_penalty=1, vpu_op_latency=4)
         kernel = add.compile(x, x, out, len(x), BLOCK_SIZE=512, target="npu", npu_config=hw)
-        stats = kernel.launch(2, [x, x, out, len(x)], trace=True)
+        stats = kernel.launch(2, [x, x, out, len(x)], trace=True, simulation=INTERVAL)
         np.testing.assert_array_equal(out, x + x)
         assert all(b.offset_bytes % 64 == 0 for b in kernel.memory_plan.buffers)
         assert stats.dma_bytes_written == x.nbytes
         assert sum(e.bank_stall_cycles for e in stats.timeline) == stats.bank_read_stall_cycles
         # The pipelined VPU releases read ports before writeback. In serial
         # mode it holds both directions for the original full service time.
-        serial = kernel.launch(2, [x, x, out, len(x)], simulation=mt.NPUSimulationOptions(vpu_pipelining=False))
+        serial = kernel.launch(2, [x, x, out, len(x)], simulation=mt.NPUSimulationOptions(sram_access_model="interval", vpu_pipelining=False))
         results.append((kernel.total_vmem_bytes, stats.bank_read_stall_cycles, stats.vliw_cycles, serial.vliw_cycles))
     assert results == [(3072, 64, 215, 223), (3392, 0, 199, 207), (3072, 64, 215, 223)]
 
@@ -89,6 +91,6 @@ def test_matrix_bank_probe_matches_isa_read_and_write_stalls():
     read, write = sram.matrix(k.a_slot_offsets[0], k.b_slot_offsets[0], 32, 32, 32, 32, 32, None, None)
     assert (read, write) == (31, 1)
     x = np.ones((32, 32), "f")
-    stats = k.run(x, x, np.empty_like(x))
+    stats = k.run(x, x, np.empty_like(x), simulation=INTERVAL)
     assert stats.bank_conflict_stall_cycles == k.estimated_cost.bank_conflict_stall_cycles == 3 * read
     assert stats.bank_write_stall_cycles == k.estimated_cost.bank_write_stall_cycles == 3 * write

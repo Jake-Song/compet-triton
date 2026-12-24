@@ -13,6 +13,8 @@ from examples.npu_frontends import add
 from mininpu import HazardError, NPUSimulator, Program, assemble, disassemble
 from mininpu.isa import CODES, HEADER, WORD
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 def roundtrip(kernel):
     binary = kernel.binary
@@ -216,13 +218,16 @@ def test_cli_roundtrip_and_replay(tmp_path):
     assert (tmp_path / "b.npubin").read_bytes() == kernel.binary
     cli("run", "b.npubin", "in.npz", "out.npz", "--trace", "events.json",
         "--no-hbm-contention", "--no-sram-bank-conflicts", "--no-vpu-pipelining",
-        "--sram-access-model=cycle", "--mxu-input-model=interval", "--dma-access-model=cycle",
+        "--mxu-input-model=interval",
         "--vector-forwarding")
     with np.load(tmp_path / "out.npz") as outputs:
         assert outputs["Out"].item() == 6
     events = json.loads((tmp_path / "events.json").read_text())
     assert events["sramAccessModel"] == events["dmaAccessModel"] == "cycle"
     assert events["mxuInputModel"] == "interval"
+    cli("run", "b.npubin", "in.npz", "out.npz", "--trace", "legacy.json", "--sram-access-model=interval")
+    legacy = json.loads((tmp_path / "legacy.json").read_text())
+    assert legacy["sramAccessModel"] == legacy["mxuInputModel"] == legacy["dmaAccessModel"] == "interval"
     assert events["vectorForwarding"] and not events["vpuOutOfOrder"]
     assert events["vpuPipelining"] is False
     assert events["vpuCoissued"] == events["vpuOverlap"] == 0
@@ -240,7 +245,7 @@ def test_multicore_tickets_and_slot_hazards():
     a = np.ones((32, 256), np.float32)
     binary = roundtrip(k)
     sim = NPUSimulator().load_binary(binary).bind_inputs(A=a, B=a.T)
-    stats = sim.run(trace=True)
+    stats = sim.run(trace=True, simulation=INTERVAL)
     np.testing.assert_equal(sim.read_output(), 256)
     # HBM service alone misses the dependency chain through reduction and store.
     assert k.estimated_cost.hbm_service_cycles == 1088
@@ -332,11 +337,11 @@ def test_replay_retimes_the_same_binary_with_hardware_override():
     expected = mt.compile_npu_matmul(32, 32, 64, hw=slow, **opts).estimated_cost
     a = np.ones((32, 64), "f")
     sim = NPUSimulator(slow).load_binary(k.binary).bind_inputs(A=a, B=a.T)
-    actual = sim.run(trace=True)
+    actual = sim.run(trace=True, simulation=INTERVAL)
     assert actual.total_cycles == expected.total_cycles > k.estimated_cost.total_cycles
     assert actual.dma_queue_stall_cycles == expected.dma_queue_stall_cycles > 0
     np.testing.assert_array_equal(sim.read_output(), 64)
     altered = change(k.binary, "MXU.MMA", op="NOP")
-    replay = sim.load_binary(altered).bind_inputs(A=a, B=a.T).run()
+    replay = sim.load_binary(altered).bind_inputs(A=a, B=a.T).run(simulation=INTERVAL)
     assert replay.mxu_compute_cycles == actual.mxu_compute_cycles - 64
     np.testing.assert_array_equal(sim.read_output(), 48)

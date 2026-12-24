@@ -9,6 +9,8 @@ import minitriton as mt
 from mininpu.events import EventEngine, critical_path
 from mininpu.stats import GraphStats
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 def check_chain(stats):
     timeline = stats.timeline
@@ -80,7 +82,7 @@ def test_mesh_wait_breakdown_and_graph_fences():
                               pe_dataflow="output_stationary", sram=mt.NPUSRAMConfig(), fabric=mt.NPUFabricConfig())
     kernel = mt.compile_npu_matmul(64, 128, 64, hw=hw, epilogue=mt.MatMulEpilogue(activation="relu"))
     a, b = np.ones((64, 64), "f"), np.ones((64, 128), "f")
-    stats = kernel.run(a, b, np.empty_like(b), trace=True)
+    stats = kernel.run(a, b, np.empty_like(b), trace=True, simulation=INTERVAL)
     wait = next(e for e in stats.timeline if e.core == 1 and e.resource == "CTRL")
     assert wait.stall_reason == "dma_input" and wait.duration == 290
     path = critical_path(stats.timeline, wait.event_id)
@@ -103,8 +105,8 @@ def test_contention_cost_and_execution_match(cols, split):
                                    epilogue=mt.MatMulEpilogue("column", "relu"))
     a, b = np.ones((65, 83), "f"), np.ones((83, 75), "f")
     bias, out = np.ones(75, "f"), np.empty((65, 75), "f")
-    stats = kernel.run(a, b, out, bias=bias, trace=True)
-    assert stats == kernel.run(a, b, out, bias=bias)
+    stats = kernel.run(a, b, out, bias=bias, trace=True, simulation=INTERVAL)
+    assert stats == kernel.run(a, b, out, bias=bias, simulation=INTERVAL)
     np.testing.assert_array_equal(out, 84)
     assert kernel.estimated_cost.total_cycles == stats.total_cycles
     assert any(e.stall_reason == "dma_queue" for e in stats.timeline)

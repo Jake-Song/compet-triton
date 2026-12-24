@@ -37,7 +37,8 @@ def matrix_demo():
     a = rng.standard_normal((32, 256), dtype=np.float32)
     b = rng.standard_normal((256, 256), dtype=np.float32)
     expected = a @ b
-    print("\nHBM B/cycle    input policy    HBM read    cycles")
+    interval = mt.NPUSimulationOptions(sram_access_model="interval")
+    print("\nHBM B/cycle    input policy    HBM read  interval     cycle")
     layout = mt.NPUSRAMConfig(read_ports=2, write_ports=2)
     for bandwidth in (16, 128):
         hw = mt.NPUHardwareSpec(
@@ -52,12 +53,14 @@ def matrix_demo():
                 32, 256, 256, hw=hw, memory_policy=cost.memory_policy
             )
             out = np.full_like(expected, np.nan)
+            estimate = candidate.run(a, b, out, simulation=interval)
+            assert estimate.total_cycles == cost.total_cycles
             stats = candidate.run(a, b, out)
             np.testing.assert_allclose(out, expected, rtol=1e-4, atol=1e-4)
             assert stats.hbm_bytes_read == cost.hbm_bytes_read
-            assert stats.total_cycles == cost.total_cycles
             marker = "*" if selected else " "
-            print(f"{bandwidth:11}    {marker}{stats.memory_policy:12} {stats.hbm_bytes_read:10} {stats.total_cycles:9}")
+            print(f"{bandwidth:11}    {marker}{stats.memory_policy:12} {stats.hbm_bytes_read:10} "
+                  f"{estimate.total_cycles:9} {stats.total_cycles:9}")
 
 
 if __name__ == "__main__":

@@ -20,7 +20,8 @@ def check(kernel):
         bias = rng.standard_normal(expected.shape, dtype=np.float32)
         expected += bias
     out = np.full_like(expected, np.nan)
-    stats = kernel.run(a, b, out, trace=True, bias=bias)
+    interval = mt.NPUSimulationOptions(sram_access_model="interval")
+    stats = kernel.run(a, b, out, trace=True, simulation=interval, bias=bias)
     np.testing.assert_allclose(out, np.maximum(expected, 0), atol=1e-4, rtol=1e-4)
     assert stats.total_cycles == max(e.ready_cycle for e in stats.timeline)
     assert stats.output_wait_cycles == sum(e.duration for e in stats.timeline if e.opcode == "npu.wait_output")

@@ -1,12 +1,13 @@
 from dataclasses import dataclass, field, replace
 
 from .events import NPUEvent, NPUResourceStats
+from .options import NPUSimulationOptions
 
 
 @dataclass(frozen=True, kw_only=True)
 class _ExecutionStats:
-    mxu_input_model: str = "interval"
-    dma_access_model: str = "interval"
+    mxu_input_model: str = NPUSimulationOptions.sram_access_model
+    dma_access_model: str = NPUSimulationOptions.sram_access_model
     mxu_sram_read_bytes: int = 0
     mxu_sram_write_bytes: int = 0
     mxu_input_stall_cycles: int = 0
@@ -20,7 +21,7 @@ class _ExecutionStats:
     vpu_queue_stall_cycles: int = 0
     vpu_scoreboard_stall_cycles: int = 0
     vpu_reordered_instructions: int = 0
-    sram_access_model: str = "interval"
+    sram_access_model: str = NPUSimulationOptions.sram_access_model
     vpu_sram_read_bytes: int = 0
     vpu_sram_write_bytes: int = 0
     vpu_input_wait_cycles: int = 0
@@ -172,11 +173,11 @@ class GraphStats:
 
     @property
     def mxu_input_model(self):
-        return self.stages[0].mxu_input_model if self.stages else "interval"
+        return self.stages[0].mxu_input_model if self.stages else NPUSimulationOptions.sram_access_model
 
     @property
     def dma_access_model(self):
-        return self.stages[0].dma_access_model if self.stages else "interval"
+        return self.stages[0].dma_access_model if self.stages else NPUSimulationOptions.sram_access_model
 
     @property
     def mxu_sram_read_bytes(self):
@@ -232,7 +233,7 @@ class GraphStats:
 
     @property
     def sram_access_model(self):
-        return self.stages[0].sram_access_model if self.stages else "interval"
+        return self.stages[0].sram_access_model if self.stages else NPUSimulationOptions.sram_access_model
 
     @property
     def vpu_sram_read_bytes(self):

@@ -17,6 +17,25 @@ def _product(a, b, out):
     mt.store(out, mt.dot(a, b))
 
 
+def test_default_cycle_timing_and_interval_replay():
+    kernel = mt.compile_npu_matmul(16, 16, 16, block_m=16, block_n=16, block_k=16,
+                                   num_stages=1, split_k=1, swizzle=True, autotune=True)
+    x = np.ones((16, 16), "f")
+    out = np.empty_like(x)
+    stats = kernel.run(x, x, out)
+    assert stats.sram_access_model == stats.mxu_input_model == stats.dma_access_model == "cycle"
+    assert stats.mxu_sram_read_bytes > 0 and stats.dma_sram_write_bytes > 0
+    assert stats == kernel.autotune_results[0].stats
+    assert stats == kernel.run(x, x, out, simulation=NPUSimulationOptions(sram_access_model="cycle"))
+    np.testing.assert_array_equal(out, 16)
+    out.fill(np.nan)
+    legacy = kernel.run(x, x, out, simulation=NPUSimulationOptions(sram_access_model="interval"))
+    assert legacy.sram_access_model == legacy.mxu_input_model == legacy.dma_access_model == "interval"
+    assert legacy.mxu_sram_read_bytes == legacy.dma_sram_write_bytes == 0
+    assert legacy.total_cycles == kernel.estimated_cost.total_cycles
+    np.testing.assert_array_equal(out, 16)
+
+
 def test_simulation_controls_and_keyword_precedence():
     assert mt.NPUSimulationOptions is NPUSimulationOptions
     hw = mt.NPUHardwareSpec(core=mt.NPUCoreConfig(mxu=mt.MXUConfig(dataflow="output_stationary")))

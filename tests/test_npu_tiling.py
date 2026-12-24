@@ -10,6 +10,9 @@ import minitriton as mt
 from minitriton.npu.mlir import verify_npu_ir
 
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
+
 def execute(kernel):
     ir, ep = kernel.ir, kernel.epilogue
     rng = np.random.default_rng(71)
@@ -23,7 +26,7 @@ def execute(kernel):
     if ep.activation != "none":
         expected = np.maximum(expected, 0)
     out = np.full_like(expected, np.nan)
-    stats = kernel.run(a, b, out, bias=bias)
+    stats = kernel.run(a, b, out, bias=bias, simulation=INTERVAL)
     np.testing.assert_allclose(out, expected, atol=1e-4, rtol=1e-4)
     assert stats.total_cycles == max(stats.core_cycles)
     assert 0 < stats.mxu_utilization <= 1
@@ -140,6 +143,7 @@ def test_verify_split_k_coverage_and_order():
         verify_npu_ir(source.replace("npu.num_cores = 3", "npu.num_cores = 1"))
 
 
+@pytest.mark.usefixtures("interval_autotune")
 def test_autotune_executes_every_legal_combination_and_reuses_winner():
     options = dict(hw=mt.NPUMatMulHWConfig(num_cores=3, shared_sram_bytes=32000),
                    block_m=32, block_n=16, block_k=16, tail_policy="shrink",
@@ -161,6 +165,7 @@ def test_autotune_can_overrule_prediction(monkeypatch):
     run = mt.CompiledNPUMatMul.run
 
     def measured(self, *args, **kwargs):
+        kwargs.setdefault("simulation", INTERVAL)
         stats = run(self, *args, **kwargs)
         return replace(stats, total_cycles=stats.total_cycles + (10000 if stats.swizzled else 0))
 

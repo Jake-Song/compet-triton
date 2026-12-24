@@ -88,7 +88,7 @@ def simulate(config: dict) -> dict:
         vector_forwarding=config.get("vector_forwarding", False),
         vpu_out_of_order=config.get("vpu_out_of_order", False),
         trace=True,
-        sram_access_model=config.get("sram_access_model", "interval"),
+        sram_access_model=config.get("sram_access_model", mt.NPUSimulationOptions.sram_access_model),
         vpu_pipelining=config.get("vpu_pipelining", True),
         hbm_contention=config.get("hbm_contention", config.get("fabric", True)),
         noc_contention=config.get("noc_contention", config.get("fabric", True)),

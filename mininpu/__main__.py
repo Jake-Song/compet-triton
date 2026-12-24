@@ -29,8 +29,9 @@ def main():
             cmd.add_argument("--dma-access-model", choices=("interval", "cycle"))
             cmd.add_argument("--vector-forwarding", action="store_true", help="Forward vector results in cycle mode")
             cmd.add_argument("--vpu-out-of-order", action="store_true", help="Issue ready independent VPU instructions")
-            cmd.add_argument("--sram-access-model", choices=("interval", "cycle"), default="interval",
-                             help="Common SRAM timing model (default: interval)")
+            cmd.add_argument("--sram-access-model", choices=("interval", "cycle"),
+                             default=NPUSimulationOptions.sram_access_model,
+                             help="Common SRAM timing model (default: %(default)s)")
             cmd.add_argument("--vpu-pipelining", action=argparse.BooleanOptionalAction, default=True,
                              help="Enable pipelined vector execution and concurrent issue")
             cmd.add_argument("--check-bits", action="store_true", help="Verify results with the integer reference")

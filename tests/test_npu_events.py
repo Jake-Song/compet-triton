@@ -9,6 +9,8 @@ import minitriton as mt
 from examples.npu_memory import branches
 from mininpu.events import EventEngine
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 def check_timeline(stats, cycles):
     events = stats.timeline
@@ -62,7 +64,7 @@ def test_matmul_prefetch_tickets_and_slot_reuse():
     kernel = mt.compile_npu_matmul(32, 32, 64, num_stages=3, hw=hw)
     a = np.ones((32, 64), dtype=np.float32)
     out = np.empty((32, 32), dtype=np.float32)
-    stats = kernel.run(a, a.T, out, trace=True)
+    stats = kernel.run(a, a.T, out, trace=True, simulation=INTERVAL)
     np.testing.assert_array_equal(out, 64)
     assert stats.total_cycles == 536
     check_timeline(stats, stats.total_cycles)
@@ -82,9 +84,9 @@ def test_matmul_prefetch_tickets_and_slot_reuse():
         assert load.k_tile == wait.k_tile == compute.k_tile == t
         assert load.slot == wait.slot == compute.slot == t % 3
         assert load.ready_cycle <= wait.end_cycle == compute.start_cycle
-    assert kernel.run(a, a.T, out) == stats
+    assert kernel.run(a, a.T, out, simulation=INTERVAL) == stats
     assert kernel.last_stats.timeline == ()
-    assert kernel.run(a, a.T, out, trace=True).timeline == stats.timeline
+    assert kernel.run(a, a.T, out, trace=True, simulation=INTERVAL).timeline == stats.timeline
 
 
 def test_shared_panels_split_k_and_epilogue_are_ordered():
@@ -95,7 +97,7 @@ def test_shared_panels_split_k_and_epilogue_are_ordered():
     a = np.ones((m, k), dtype=np.float32)
     b = np.ones((k, n), dtype=np.float32)
     out = np.empty((m, n), dtype=np.float32)
-    stats = kernel.run(a, b, out, bias=np.ones(n, dtype=np.float32), trace=True)
+    stats = kernel.run(a, b, out, bias=np.ones(n, dtype=np.float32), trace=True, simulation=INTERVAL)
     np.testing.assert_array_equal(out, k + 1)
     check_timeline(stats, stats.total_cycles)
     events = stats.timeline
@@ -136,7 +138,7 @@ def test_vector_bundle_barriers_and_spill_timing(capacity, cycles):
     out = np.empty_like(x)
     hw = mt.NPUTargetConfig(tile_elems=128, vmem_size_bytes=capacity, allow_spill=True)
     kernel = branches.compile(x, out, len(x), BLOCK_SIZE=512, target="npu", npu_config=hw)
-    stats = kernel.launch(2, [x, out, len(x)], trace=True)
+    stats = kernel.launch(2, [x, out, len(x)], trace=True, simulation=INTERVAL)
     np.testing.assert_array_equal(out, 3 * x + 2)
     assert stats.vliw_cycles == cycles
     check_timeline(stats, stats.vliw_cycles)
@@ -157,7 +159,7 @@ def test_vector_bundle_barriers_and_spill_timing(capacity, cycles):
         previous = max(e.end_cycle for e in group)
     if kernel.double_buffered:
         assert {e.resource for e in bundles[0, 2]} == {"HBM", "DMA_LD", "VPU", "DMA_ST"}
-    assert kernel.launch(2, [x, out, len(x)]) == stats
+    assert kernel.launch(2, [x, out, len(x)], simulation=INTERVAL) == stats
     assert kernel.last_sim_stats.timeline == ()
 
 

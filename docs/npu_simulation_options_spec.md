@@ -11,7 +11,7 @@
 |---|---|---|
 | `hbm_contention` | `bool = True` | 공유 HBM 포트에서 앞선 읽기·쓰기가 끝나기를 기다린다. |
 | `noc_contention` | `bool = True` | 각 홉에서 같은 방향의 링크를 사용 중인 전송이 끝나기를 기다린다. |
-| `sram_access_model` | `"interval"` 또는 `"cycle"`, 기본 `"interval"` | MXU·일반 VPU·DMA의 공통 SRAM 시간 모델을 선택한다. |
+| `sram_access_model` | `"interval"` 또는 `"cycle"`, 기본 `"cycle"` | MXU·일반 VPU·DMA의 공통 SRAM 시간 모델을 선택한다. |
 | `mxu_input_model` | `None`, `"interval"`, `"cycle"` | 기본 `None`은 공통 모델을 따른다. MXU 입력과 누산기 접근만 별도로 지정할 수 있다. |
 | `dma_access_model` | `None`, `"interval"`, `"cycle"` | 기본 `None`은 공통 모델을 따른다. DMA의 로컬 SRAM 접근을 별도로 지정할 수 있다. |
 | `vector_forwarding` | `bool = False` | VPU 레지스터에 남은 결과를 전달한다. `sram_access_model="cycle"`이 필요하다. |
@@ -30,17 +30,17 @@
 ### VPU 실행 방식 비교
 
 `vpu_pipelining=True`는 하드웨어의 발행 폭과 유닛별 발행 간격을 적용한다.
-`False`는 코어당 VPU 한 곳에서 명령을 순서대로 완료하며 기본 구간 모델에서 포트 경합을 켜면 읽기와 쓰기 포트를 명령 전체 구간에 예약한다. 사이클 모델에서는 직렬로 발행해도 실제 전송 사이클에 포트를 사용한다.
+`False`는 코어당 VPU 한 곳에서 명령을 순서대로 완료하며 구간 모델에서 포트 경합을 켜면 읽기와 쓰기 포트를 명령 전체 구간에 예약한다. 사이클 모델에서는 직렬로 발행해도 실제 전송 사이클에 포트를 사용한다.
 두 모드 모두 유닛별 명령 처리 시간과 네 가지 경합 옵션을 유지한다. 바이너리의 `control.vpu_issue_width`는 바뀌지 않는다.
 
-[벡터 실행 테스트](../tests/test_npu_vector_pipeline.py)는 같은 바이너리에서 64원소 `exp(x) + abs(y)`를 계산한다. 뱅크당 읽기·쓰기 포트 각 2개, 발행 폭 2, SFU와 FP ALU 각 4레인이다.
+[벡터 실행 테스트](../tests/test_npu_vector_pipeline.py)는 구간 모델로 같은 바이너리에서 64원소 `exp(x) + abs(y)`를 계산한다. 뱅크당 읽기·쓰기 포트 각 2개, 발행 폭 2, SFU와 FP ALU 각 4레인이다.
 직렬 모드는 394사이클이 걸린다. 파이프라인을 켜면 EXP와 ABS가 212사이클에 함께 시작하고 ADD가 두 입력을 모두 받은 250사이클에 시작해 전체 실행이 376사이클에 끝난다.
 
 <a id="sram-cycle"></a>
 ### MXU·VPU·DMA의 사이클별 SRAM 접근
 
-`sram_access_model="cycle"`은 같은 코어의 세 장치가 공유하는 [포트 예약표](../mininpu/native/Ports.h)를 워드 단위로 갱신한다. 실제로 발급한 요청만 포트를 사용하며, 먼저 예약한 명령에 우선권이 있다. 명령 단위로 미리 예약하므로 매 사이클 순환 중재하는 방식과 결과가 다를 수 있다.
-기본값 `"interval"`은 기존 명령 구간과 뱅크 충돌 페널티를 사용한다. [하드웨어 설정](npu_hardware_spec.md#vpu)은 두 실행에서 동일하게 유지할 수 있다.
+기본값 `sram_access_model="cycle"`은 같은 코어의 세 장치가 공유하는 [포트 예약표](../mininpu/native/Ports.h)를 워드 단위로 갱신한다. 실제로 발급한 요청만 포트를 사용하며, 먼저 예약한 명령에 우선권이 있다. 명령 단위로 미리 예약하므로 매 사이클 순환 중재하는 방식과 결과가 다를 수 있다.
+`NPUSimulationOptions(sram_access_model="interval")`로 실행하면 기존 명령 구간과 뱅크 충돌 페널티를 사용한다. [하드웨어 설정](npu_hardware_spec.md#vpu)은 두 실행에서 동일하게 유지할 수 있다.
 
 [MXU와 DMA](../mininpu/native/LocalMemory.h)는 [하드웨어 명세](npu_hardware_spec.md)의 FIFO와 포트 한도를 사용한다. MXU는 배열 가장자리에서 A와 B를 동시에 요청하고, 필요한 마지막 입력이 도착할 때까지 배열을 정지한다. DMA는 버스트를 나누어 처리하고 SRAM 응답이 오면 FIFO 공간을 돌려준다. HBM과 NoC는 기존 요청 단위로 진행한다. 같은 명령에서 여러 전송 경로가 합쳐지면 전체 전송 시간에 걸쳐 워드가 도착한다고 가정한다.
 
@@ -53,7 +53,7 @@
 
 `sram_bank_conflicts=False`는 그룹의 최소 전송 시간 안에 처리하지 못하는 뱅크 수요만 빈 뱅크로 분산한다. 전체 대역폭 한도는 유지한다.
 `sram_port_contention=False`는 서로 다른 명령의 포트 쟁탈을 생략한다. 둘 다 꺼도 한 그룹의 입력 전송, 계산 및 쓰기 단계는 유지된다.
-표준 GEMM 후처리와 Split-K 부분합은 기존 행렬곱 스케줄을 사용한다. 정적 GEMM 비용은 기본 구간 모델을 유지한다.
+표준 GEMM 후처리와 Split-K 부분합은 기존 행렬곱 스케줄을 사용한다. 정적 GEMM 비용은 구간 모델로 추정한다.
 
 #### 벡터 결과 전달과 비순차 발행
 
@@ -125,7 +125,7 @@ NoC의 홉 수, 홉 지연과 전송 시간도 유지된다. DMA 채널·큐 한
 `stats.contention`은 실행에 적용된 네 값을 보여 준다. `hbm_wait_cycles`, `link_wait_cycles`, `port_stall_cycles`는 요청별 대기의 합이다.
 같은 시간에 여러 요청이 대기할 수 있어 이 값들의 합은 총 실행 시간과 다르다. 뱅크 읽기 지연은 GEMM에서 `bank_conflict_stall_cycles`, 벡터에서 `bank_read_stall_cycles`에 기록한다. 쓰기 지연은 `bank_write_stall_cycles`다.
 
-[16개 조합 검증](../tests/test_npu_contention.py) 중 4코어 FP32 GEMM(64×64×64) 결과다. 타일은 32×32×16, 입력은 3슬롯, DMA는 2채널, VMEM은 8뱅크다. HBM은 128 B/사이클, 링크는 32 B/사이클로 고정했다.
+[16개 조합 검증](../tests/test_npu_contention.py) 중 구간 모델로 실행한 4코어 FP32 GEMM(64×64×64) 결과다. 타일은 32×32×16, 입력은 3슬롯, DMA는 2채널, VMEM은 8뱅크다. HBM은 128 B/사이클, 링크는 32 B/사이클로 고정했다.
 
 | 켠 항목 | HBM 대기 | 링크 대기 | 뱅크 읽기 지연 | 포트 대기 | 총 사이클 |
 |---|---:|---:|---:|---:|---:|
@@ -137,7 +137,7 @@ NoC의 홉 수, 홉 지연과 전송 시간도 유지된다. DMA 채널·큐 한
 | 네 항목 모두 | 2,150 | 1,948 | 960 | 880 | 2,010 |
 
 한 항목을 끄면 다른 자원에 요청이 도착하는 시각도 달라진다. 병목을 비교할 때는 같은 바이너리에서 한 번에 한 항목만 바꾼다.
-[컴파일러](npu_compiler_policy_spec.md)는 기본 옵션으로 비용을 추정하고 튜닝한다.
+[컴파일러](npu_compiler_policy_spec.md)는 정적 비용을 구간 모델로 추정하고 자동 튜닝 후보를 기본 사이클 모델로 실행한다.
 
 ## 2. 실행 경로
 
@@ -149,7 +149,7 @@ NoC의 홉 수, 홉 지연과 전송 시간도 유지된다. DMA 채널·큐 한
 | [DSL](../minitriton/compiler.py) `kernel[grid](...)` 및 컴파일 후 `kernel.launch(...)` | `simulation=options` | `trace`, `check_bits` |
 | [독립 실행 CLI](../mininpu/__main__.py) `python -m mininpu run` | 개별 플래그 사용 | `--trace 파일명`, `--check-bits`, 아래 경합 플래그 |
 
-CLI에서 `--sram-access-model cycle --vector-forwarding --vpu-out-of-order`로 세 기능을 켠다. `--mxu-input-model`, `--dma-access-model`로 공통 모델을 덮어쓸 수 있다. JSON의 `sramAccessModel`, `mxuInputModel`, `dmaAccessModel`, `vectorForwarding`, `vpuOutOfOrder`에 적용값이 남는다.
+CLI도 기본값은 `cycle`이다. `--sram-access-model interval`로 구간 모델을 선택한다. 사이클 모델에서는 `--vector-forwarding --vpu-out-of-order`로 두 기능을 켤 수 있다. `--mxu-input-model`, `--dma-access-model`로 공통 모델을 덮어쓸 수 있다. JSON의 `sramAccessModel`, `mxuInputModel`, `dmaAccessModel`, `vectorForwarding`, `vpuOutOfOrder`에 적용값이 남는다.
 기본 기능을 끌 때는 `--no-vpu-pipelining`, `--no-hbm-contention`, `--no-noc-contention`, `--no-sram-bank-conflicts`, `--no-sram-port-contention`을 조합한다.
 `--trace` JSON의 `contention`에 선택한 설정이 남는다. 웹 프로파일러의 **경합 시뮬레이션**에서도 네 항목을 따로 조절한다.
 `vpuPipelining`, `vpuCoissued`, `vpuOverlap`은 실행 방식, 동시 발행 추가 명령 수, 중첩 사이클 합계를 나타낸다. 웹의 **벡터 연산**에서 발행 폭과 실행 방식을 조정할 수 있다.

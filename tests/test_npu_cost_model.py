@@ -7,6 +7,8 @@ import minitriton as mt
 from minitriton.npu.matmul_npu import MatMulEpilogue
 from minitriton.npu.mlir import verify_npu_ir
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 def check_cost(cost, stats):
     assert cost.total_cycles == stats.total_cycles
@@ -39,7 +41,7 @@ def test_rank_all_candidates_against_simulator(shape, ep):
     best = selected.estimated_cost
     assert f"npu.estimated_cycles = {best.total_cycles} : i64" in selected.pass_trace[1].ir_text
     assert verify_npu_ir(selected.npuir).strip() == selected.npuir.strip()
-    stats = selected.run(a, b, out, bias=bias)
+    stats = selected.run(a, b, out, bias=bias, simulation=INTERVAL)
     np.testing.assert_allclose(out, expected, atol=1e-4, rtol=1e-4)
     check_cost(best, stats)
     measured = []
@@ -47,7 +49,7 @@ def test_rank_all_candidates_against_simulator(shape, ep):
         bm, bn, bk = cost.tile
         fixed = mt.compile_npu_matmul(*shape, block_m=bm, block_n=bn, block_k=bk,
                                       num_stages=cost.num_stages, swizzle=cost.swizzle, epilogue=ep)
-        stats = fixed.run(a, b, out, bias=bias)
+        stats = fixed.run(a, b, out, bias=bias, simulation=INTERVAL)
         np.testing.assert_allclose(out, expected, atol=1e-4, rtol=1e-4)
         check_cost(cost, stats)
         measured.append((stats.total_cycles, stats.vmem_used_bytes))
@@ -80,7 +82,7 @@ def test_capacity_fallback_and_matrix_bias():
     assert kernel.estimated_cost.tile[2] < hw.mxu_dim
     a, b, bias = (np.ones(shape, dtype=np.float32) for shape in ((23, 33), (33, 19), (23, 19)))
     out = np.empty_like(bias)
-    stats = kernel.run(a, b, out, bias=bias)
+    stats = kernel.run(a, b, out, bias=bias, simulation=INTERVAL)
     np.testing.assert_array_equal(out, a @ b + bias)
     check_cost(kernel.estimated_cost, stats)
     # The A/B pair fits with C, but the full matrix bias needs more space.

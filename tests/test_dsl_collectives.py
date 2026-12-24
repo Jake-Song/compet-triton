@@ -6,6 +6,8 @@ import pytest
 import minitriton as mt
 from mininpu import NPUSimulator
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 @mt.jit
 def stats(x, total, avg, hi, lo, which_hi, which_lo, product, AXIS: mt.constexpr):
@@ -163,7 +165,7 @@ def test_compact_reduction_cost_and_untyped_v1_replay():
 
     x = np.arange(256, dtype=np.float32).reshape(16, 16)
     out = np.empty((16, 1), np.float32)
-    k = kernel[1](x, out, npu_config=mt.NPUMatMulHWConfig(vpu_width=128))
+    k = kernel[1](x, out, npu_config=mt.NPUMatMulHWConfig(vpu_width=128), simulation=INTERVAL)
     np.testing.assert_equal(out, x.sum(1, keepdims=True))
     # Two input vectors plus four stages in the reduction tree.
     assert k.last_sim_stats.vpu_compute_cycles == 6
@@ -173,5 +175,5 @@ def test_compact_reduction_cost_and_untyped_v1_replay():
         inst.desc.pop("input_types", None)
         inst.desc.pop("dtype", None)
     sim = NPUSimulator().load_binary(legacy.encode()).bind_inputs(x=x)
-    assert sim.run().vpu_compute_cycles == 5
+    assert sim.run(simulation=INTERVAL).vpu_compute_cycles == 5
     np.testing.assert_array_equal(sim.read_output(), out)

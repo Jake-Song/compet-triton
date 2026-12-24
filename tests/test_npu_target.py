@@ -11,6 +11,8 @@ from examples.flash_attention import flash_attention_tiled
 from mininpu import Program
 from minitriton.profiler import _add
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 @mt.jit
 def product(a, b, out):
@@ -40,7 +42,7 @@ def test_common_target_for_dsl_and_static_cost(config):
                 bank_conflict_penalty=3, fabric=mt.NPUFabricConfig(memory_node=1))
     x = np.ones(256, "f")
     out = np.empty_like(x)
-    vector = _add[2](x, x, out, len(x), BLOCK_SIZE=128, npu_config=hw, trace=True)
+    vector = _add[2](x, x, out, len(x), BLOCK_SIZE=128, npu_config=hw, trace=True, simulation=INTERVAL)
     np.testing.assert_array_equal(out, 2)
     vs = vector.last_sim_stats
     assert len(mt.profile_npu(vs).cores) == len(vs.core_cycles) == 2
@@ -56,7 +58,7 @@ def test_common_target_for_dsl_and_static_cost(config):
     k = mt.compile_npu_matmul(16, 16, 32, hw=hw, cost_model=True, split_k=2, block_m=16, block_n=16,
                               block_k=16, epilogue=mt.MatMulEpilogue(activation="relu"))
     b = np.ones((16, 32), "f")
-    stats = k.run(b, b.T.copy(), out.reshape(16, 16), trace=True)
+    stats = k.run(b, b.T.copy(), out.reshape(16, 16), trace=True, simulation=INTERVAL)
     np.testing.assert_array_equal(out, 32)
     assert [e.duration for e in stats.timeline if e.resource == "VPU"] == [16 + 7, 16 + 7]
     assert stats.total_cycles == k.estimated_cost.total_cycles
@@ -83,7 +85,7 @@ def test_vector_timing_includes_hbm_service_with_legacy_keywords():
     hw = replace(mt.NPUTargetConfig(), dma_startup_cycles=20, vpu_op_latency=4, bank_conflict_penalty=1,
                  vmem_size_bytes=32768)
     x = np.ones(128, "f")
-    kernel = _add[1](x, x, x.copy(), len(x), BLOCK_SIZE=128, npu_config=hw)
+    kernel = _add[1](x, x, x.copy(), len(x), BLOCK_SIZE=128, npu_config=hw, simulation=INTERVAL)
     # The second HBM read overlaps the first local DMA. The write follows the store.
     assert kernel.last_sim_stats.hbm_wait_cycles == 8
     assert kernel.last_sim_stats.vliw_cycles == 3 * (20 + 8) + 2 * 8 + 4 + 1

@@ -12,6 +12,8 @@ from minitriton.frontend.ast_to_ttir import ParamSpec
 from minitriton.ir.types import F32, I32, PointerType
 from minitriton.npu.mlir import verify_npu_ir
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 def run_branches(capacity=8192, *, width=128, reuse=True, spill=True):
     cfg = mt.NPUTargetConfig(tile_elems=width, vmem_size_bytes=capacity, allow_spill=spill, bank_aware=False)
@@ -23,7 +25,7 @@ def run_branches(capacity=8192, *, width=128, reuse=True, spill=True):
     x = np.random.default_rng(55).standard_normal(8 * width - 3, dtype=np.float32)
     out = np.full(x.size + 5, -1000, dtype=np.float32)
     base = x + 1
-    stats = kernel.launch(2, [x, out, len(x)])
+    stats = kernel.launch(2, [x, out, len(x)], simulation=INTERVAL)
     np.testing.assert_array_equal(out[:x.size], (base + 2) + (base - 3) + base)
     np.testing.assert_array_equal(out[x.size:], -1000)
     assert stats.vmem_used_bytes == kernel.total_vmem_bytes <= capacity
@@ -184,7 +186,7 @@ def test_promotion_respects_reuse_capacity_and_transfer_cost(shape, promote):
         a = rng.standard_normal((m, k), dtype=np.float32)
         b = rng.standard_normal((k, n), dtype=np.float32)
         out = np.empty((m, n), dtype=np.float32)
-        stats = kernel.run(a, b, out)
+        stats = kernel.run(a, b, out, simulation=INTERVAL)
         np.testing.assert_allclose(out, a @ b, atol=1e-4, rtol=1e-4)
         assert stats.total_cycles == kernel.estimated_cost.total_cycles
         assert stats.hbm_bytes_read == kernel.estimated_cost.hbm_bytes_read
@@ -194,6 +196,7 @@ def test_promotion_respects_reuse_capacity_and_transfer_cost(shape, promote):
         mt.compile_npu_matmul(*shape, hw=hw, memory_policy="shared")
 
 
+@pytest.mark.usefixtures("interval_autotune")
 def test_autotune_executes_each_placement_with_split_k_and_edges():
     hw = mt.NPUMatMulHWConfig(num_cores=3, shared_sram_bytes=4 * 53 * (64 + 41))
     kernel = mt.compile_npu_matmul(69, 41, 53, block_m=32, block_n=32, block_k=16,

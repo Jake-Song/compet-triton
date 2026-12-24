@@ -107,7 +107,7 @@ Split-K는 코어별 부분합을 첫 코어에 모아 합산하고 후처리와
 한 사이클에 `core.control.vpu_issue_width`개까지 발행한다. 기본은 프로그램 순서다. `vpu_out_of_order=True`이면 큐에서 준비된 독립 명령이 먼저 발행될 수 있다.
 `count`개 유닛은 한 명령의 그룹을 나눠 처리한다. 명령을 추가로 받는 슬롯 수는 발행 폭이 정한다.
 
-아래는 기본 구간 모델의 규칙이다. [사이클 모델](npu_simulation_options_spec.md#sram-cycle)에서는 발행 후에 입력 공급, 계산과 결과 쓰기가 단계별로 진행된다.
+아래는 구간 모델의 규칙이다. 기본 [사이클 모델](npu_simulation_options_spec.md#sram-cycle)에서는 발행 후에 입력 공급, 계산과 결과 쓰기가 단계별로 진행된다.
 
 - 다른 종류의 유닛은 VMEM 의존성과 포트 여유가 허용하면 같은 사이클에 시작한다.
 - 같은 종류는 첫 명령을 시작하고 `그룹 수 × initiation_interval + 축약 트리 지연 + 뱅크 지연` 후 다음 독립 명령을 받을 수 있다. 예를 들어 지연 8, 발행 간격 2인 SFU가 두 그룹을 받으면 결과는 10사이클 뒤에 준비되고 다음 명령은 4사이클 뒤부터 받을 수 있다.
@@ -342,7 +342,7 @@ Q는 17×32, K와 V는 49×32, BM과 BN은 16이다. 정적 63개 명령을 두 
 
 | VMEM 사용 | HBM 읽기 | HBM 쓰기 | 가상 사이클 | 출력 검증 |
 |---:|---:|---:|---:|---|
-| 14,592 B | 27,264 B | 2,176 B | 8,986 | NumPy와 비교, atol·rtol 각 1e-4 |
+| 14,592 B | 27,264 B | 2,176 B | 13,592 | NumPy와 비교, atol·rtol 각 1e-4 |
 
 Q는 한 번, K와 V는 두 프로그램에서 각각 한 번씩 읽는다. 따라서 읽기는 `4 × (17×32 + 2×2×49×32)`바이트다.
 전체 점수 행렬은 HBM에 쓰지 않는다. 이 예제의 마스크는 마지막 타일 경계만 처리한다.
@@ -350,7 +350,7 @@ Q는 한 번, K와 V는 두 프로그램에서 각각 한 번씩 읽는다. 따�
 ### 같은 Attention 바이너리에서 SFU만 바꾸기
 
 [FlashAttention 커널](../examples/flash_attention.py)을 한 번 컴파일한 뒤, SFU의 처리 폭·지연·개수만 바꿔 비교한다.
-입력, 명령 순서, VMEM 주소와 네 가지 경합 옵션은 고정한다. 아래 숫자는 하드웨어 후보를 비교하기 위한 가상 사이클이다.
+이 비교에서는 구간 모델을 사용하고 입력, 명령 순서, VMEM 주소와 네 가지 경합 옵션을 고정한다. 아래 숫자는 하드웨어 후보를 비교하기 위한 가상 사이클이다.
 
 ```python
 import numpy as np
@@ -369,7 +369,7 @@ for width, latency, count in [(128, 1, 1), (16, 12, 1), (16, 12, 2)]:
     sfu = mt.ExecutionUnitConfig(width=width, latency=latency, count=count)
     chip = mt.NPUHardwareSpec(core=mt.NPUCoreConfig(vpu=mt.VPUConfig(sfu=sfu)))
     sim = mt.NPUSimulator(chip).load_binary(kernel.binary).bind_inputs(Q=q, K=k, V=v)
-    stats = sim.run(grid=2, trace=True)
+    stats = sim.run(grid=2, simulation=mt.NPUSimulationOptions(sram_access_model="interval", trace=True))
     np.testing.assert_allclose(sim.read_output(), expected, atol=1e-4, rtol=1e-4)
     cost = sum(e.duration - e.bank_stall_cycles for e in stats.timeline if e.execution_unit == "sfu")
     print(width, latency, count, cost, stats.total_cycles)
@@ -382,13 +382,13 @@ for width, latency, count in [(128, 1, 1), (16, 12, 1), (16, 12, 2)]:
 | 16 | 12 | 2 | 302 | 9,168 |
 
 이 커널은 SFU에서 EXP 16회와 FP 나눗셈 2회를 수행한다. 16레인 유닛을 한 개 더 두면 SFU 계산이 96사이클 줄고 VPU 명령이 88사이클 겹쳐 전체 시간은 184사이클 줄어든다.
-같은 2개 구성에서 `simulation=mt.NPUSimulationOptions(vpu_pipelining=False)`를 적용하면 9,256사이클이다.
+같은 2개 구성에서 `simulation=mt.NPUSimulationOptions(sram_access_model="interval", vpu_pipelining=False)`를 적용하면 9,256사이클이다.
 각 명령의 첫 결과 지연과 다른 유닛의 계산 시간은 유지된다. [실행 유닛 테스트](../tests/test_npu_execution_units.py)에서 개별 명령의 처리 시간과 자원 한도를 검증한다.
 
 ### 시간 모델의 적용 범위
 
-정적 GEMM 비용과 기본 옵션의 ISA 실행은 [같은 시간 모델](../mininpu/native/Hardware.h)을 사용한다.
-두 값의 일치는 구현의 일관성을 확인한다. 기본 구간 모델에서 MXU의 SRAM 접근은 [대표 접근 표본](../mininpu/native/BankLayout.h)과 [명령 구간 예약](../mininpu/native/Ports.h)을 사용하며, 사이클별 데이터 공급에 따라 PE를 정지시키지 않는다.
+ISA 실행은 기본적으로 사이클 모델을 사용한다. 정적 GEMM 비용과 `sram_access_model="interval"`을 지정한 ISA 실행은 [같은 시간 모델](../mininpu/native/Hardware.h)을 사용한다.
+두 값의 일치는 구현의 일관성을 확인한다. 구간 모델에서 MXU의 SRAM 접근은 [대표 접근 표본](../mininpu/native/BankLayout.h)과 [명령 구간 예약](../mininpu/native/Ports.h)을 사용하며, 사이클별 데이터 공급에 따라 PE를 정지시키지 않는다.
 예를 들어 4×4 출력 고정 배열, M=N=4, K=256, 한 타일, XOR 끔, 4뱅크, 읽기 1·쓰기 8포트, 포트 경합 켬에서 MXU 점유 시간은 322사이클이다.
 포트당 4 B/사이클이고 모든 입력을 MXU 실행 중 VMEM에서 읽는다고 가정하면 최소 512사이클이 필요하다. 같은 바이너리에서 [사이클 모델](../tests/test_npu_sram_cycle.py)의 MXU 명령은 누산기 읽기 4, 배열 전진 262, 입력 대기 257, 결과 쓰기 1로 총 524사이클이다. 별도의 초기화 명령은 1사이클이다.
 

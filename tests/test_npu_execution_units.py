@@ -8,6 +8,8 @@ import pytest
 import minitriton as mt
 from mininpu import Program, assemble
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 @mt.jit
 def math_kernel(x, y, out, n, BLOCK: mt.constexpr):
@@ -38,7 +40,7 @@ def test_vpu_pipelines_replay_and_jit_cache():
     x = np.linspace(-1, 1, 64, dtype=np.float32)
     out = np.empty_like(x)
     args = x, x, out, x.size
-    kernel = math_kernel[1](*args, BLOCK=64, npu_config=chip, trace=True)
+    kernel = math_kernel[1](*args, BLOCK=64, npu_config=chip, trace=True, simulation=INTERVAL)
     stats = kernel.last_sim_stats
     np.testing.assert_allclose(out, np.exp(x * x + x) + x, rtol=1e-5, atol=2e-7)
     assert vector_costs(stats) == [("fma", 18), ("sfu", 57), ("fp_alu", 6)]
@@ -49,11 +51,11 @@ def test_vpu_pipelines_replay_and_jit_cache():
     assert assemble(kernel.npuasm) == kernel.binary
     image = Program.decode(kernel.binary)
     assert image.header["hw"]["vpu_units"] == asdict(vpu)
-    assert mt.NPUSimulator().load_binary(kernel.binary).bind_inputs(*args).run() == stats
+    assert mt.NPUSimulator().load_binary(kernel.binary).bind_inputs(*args).run(simulation=INTERVAL) == stats
 
     faster = replace(chip, core=replace(chip.core, vpu=replace(vpu, sfu=unit(width=16, latency=2))))
     sim = mt.NPUSimulator(faster).load_binary(kernel.binary).bind_inputs(*args)
-    assert vector_costs(sim.run(trace=True)) == [("fma", 18), ("sfu", 5), ("fp_alu", 6)]
+    assert vector_costs(sim.run(trace=True, simulation=INTERVAL)) == [("fma", 18), ("sfu", 5), ("fp_alu", 6)]
     assert sim.program.encode() == kernel.binary
     assert math_kernel.compile(*args, BLOCK=64, npu_config=faster) is not kernel
     assert math_kernel.compile(*args, BLOCK=64, npu_config=chip) is kernel
@@ -63,7 +65,7 @@ def test_vpu_pipelines_replay_and_jit_cache():
     for key in ("vpu_units", "control", "scalar", "register_file"):
         del hw[key]
     legacy = mt.NPUSimulator().load_binary(image.encode()).bind_inputs(*args)
-    assert vector_costs(legacy.run(trace=True)) == [("fma", 6), ("sfu", 6), ("fp_alu", 6)]
+    assert vector_costs(legacy.run(trace=True, simulation=INTERVAL)) == [("fma", 6), ("sfu", 6), ("fp_alu", 6)]
 
 
 def test_permutation_integer_and_reduction_pipelines():
@@ -75,7 +77,7 @@ def test_permutation_integer_and_reduction_pipelines():
     x = np.arange(32, dtype=np.float32).reshape(4, 8)
     out, ids = np.empty(8, "f"), np.empty(8, np.int32)
     chip = mt.NPUHardwareSpec(core=mt.NPUCoreConfig(vpu=vpu))
-    k = typed_kernel[1](x, out, ids, trace=True, npu_config=chip)
+    k = typed_kernel[1](x, out, ids, trace=True, simulation=INTERVAL, npu_config=chip)
     np.testing.assert_equal(out, x.sum(axis=0))
     np.testing.assert_equal(ids, np.arange(8) + 2)
     costs = vector_costs(k.last_sim_stats)
@@ -92,7 +94,7 @@ def test_fp_alu_matches_gemm_scheduler_for_epilogue_and_split_k():
                                cost_model=True, split_k=2, epilogue=mt.MatMulEpilogue("column", "relu"))
     x = np.ones((16, 32), "f")
     out = np.empty((16, 16), "f")
-    stats = k.run(x, x.T.copy(), out, bias=np.ones(16, "f"), trace=True)
+    stats = k.run(x, x.T.copy(), out, bias=np.ones(16, "f"), trace=True, simulation=INTERVAL)
     np.testing.assert_equal(out, 33)
     assert vector_costs(stats) == [("fp_alu", 49)] * 3
     assert stats.total_cycles == k.estimated_cost.total_cycles

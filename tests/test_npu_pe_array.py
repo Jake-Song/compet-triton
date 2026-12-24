@@ -11,6 +11,8 @@ from mininpu import NPUSimulator, PEUpdate, Program
 import minitriton as mt
 from minitriton.npu.mlir import verify_npu_ir
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 FLOWS = ("output_stationary", "weight_stationary")
 
@@ -40,7 +42,7 @@ def test_two_by_two_wavefront_and_registers(flow):
     kernel = single(2, 2, 2, 2, flow)
     a = np.array([[1, 2], [3, 4]], np.float32)
     b, out, updates = a + 4, np.zeros_like(a), []
-    stats = kernel.run(a, b, out, trace=True, on_pe_update=updates.append)
+    stats = kernel.run(a, b, out, trace=True, simulation=INTERVAL, on_pe_update=updates.append)
     np.testing.assert_array_equal(out, [[19, 22], [43, 50]])
     event, = check_cost(kernel, stats)
     assert event.pe_shape == (2, 2, 2)
@@ -73,7 +75,7 @@ def test_two_by_two_wavefront_and_registers(flow):
         assert cells[0, 0, 0].partial_out == cells[1, 0, 0].partial_in == 5
         assert cells[1, 0, 0].partial_out == 19
     assert cells[3 + start, 1, 1].partial_out == 50
-    assert kernel.run(a, b, out) == stats
+    assert kernel.run(a, b, out, simulation=INTERVAL) == stats
 
 
 @pytest.mark.parametrize("flow", FLOWS)
@@ -85,7 +87,7 @@ def test_every_mac_once_and_in_order_across_partial_arrays(flow, m, n, k, dim):
     b = rng.standard_normal((k, n), dtype=np.float32)
     out, sums = np.empty((m, n), "f"), np.zeros((m, n), "f")
     next_k, updates = np.zeros((m, n), int), []
-    stats = kernel.run(a, b, out, trace=True, on_pe_update=updates.append)
+    stats = kernel.run(a, b, out, trace=True, simulation=INTERVAL, on_pe_update=updates.append)
     check_cost(kernel, stats)
     ticks = tiles = shifts = extra = 0
     weights = flow == "weight_stationary"
@@ -134,7 +136,7 @@ def test_split_k_and_bank_stalls_use_the_executed_extent(flow, tail):
     rng = np.random.default_rng(29)
     a, b, bias = [rng.standard_normal(s, dtype="f") for s in ((13, 21), (21, 17), 17)]
     out = np.full((13, 17), np.nan, "f")
-    stats = kernel.run(a, b, out, bias=bias, trace=True)
+    stats = kernel.run(a, b, out, bias=bias, trace=True, simulation=INTERVAL)
     events = check_cost(kernel, stats)
     assert {e.instruction for e in events} == {"MXU.MATMUL", "MXU.MMA"}
     assert stats.reduction_cycles > 0 and stats.bank_conflict_stall_cycles > 0
@@ -145,7 +147,7 @@ def test_split_k_and_bank_stalls_use_the_executed_extent(flow, tail):
     np.testing.assert_allclose(out, np.maximum(a @ b + bias, 0), atol=1e-5)
     # Replay exactly the same instructions with the original scalar datapath.
     sim = NPUSimulator(replace(hw, pe_dataflow="throughput")).load_binary(kernel.binary)
-    baseline = sim.bind_inputs(A=a, B=b, bias=bias).run()
+    baseline = sim.bind_inputs(A=a, B=b, bias=bias).run(simulation=INTERVAL)
     np.testing.assert_array_equal(sim.read_output(), out)
     assert baseline.pe_utilization is None
     assert baseline.hbm_bytes_read == stats.hbm_bytes_read
@@ -208,6 +210,7 @@ def test_explicit_tile_dot_uses_the_same_array(flow):
 
 
 @pytest.mark.parametrize("flow", FLOWS)
+@pytest.mark.usefixtures("interval_autotune")
 def test_cost_model_matches_all_executed_candidates(flow):
     hw = mt.NPUMatMulHWConfig(mxu_dim=4, pe_dataflow=flow)
     kernel = mt.compile_npu_matmul(17, 14, 19, hw=hw, tail_policy="shrink", autotune=True)
@@ -243,7 +246,7 @@ def test_profile_linked_graph_uses_global_pcs_and_only_exports_metadata(tmp_path
     program = mt.compile_torch(Block(), *args, hw=hw, tile=(4, 4, 4), num_stages=1)
     sim = NPUSimulator().load_binary(program.kernel.binary).bind_inputs(*args)
     updates = []
-    stats = sim.run(trace=True, on_pe_update=updates.append)
+    stats = sim.run(trace=True, simulation=INTERVAL, on_pe_update=updates.append)
     np.testing.assert_array_equal(sim.read_output(), Block()(*args).numpy())
     pcs = {u.pc for u in updates}
     assert len(pcs) == 2

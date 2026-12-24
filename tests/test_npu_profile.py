@@ -9,6 +9,8 @@ import pytest
 import minitriton as mt
 from examples.npu_memory import branches
 
+INTERVAL = mt.NPUSimulationOptions(sram_access_model="interval")
+
 
 def read_report(path):
     text = path.read_text(encoding="utf-8")
@@ -60,7 +62,7 @@ def test_overlap_counts_time_once_and_excludes_control_waits():
     mm = mt.compile_npu_matmul(32, 256, 16, hw=hw, num_stages=1, output_stages=3,
                                epilogue=mt.MatMulEpilogue(activation="relu"))
     a, b = np.ones((32, 16), "f"), np.ones((16, 256), "f")
-    stats = mm.run(a, b, np.empty((32, 256), "f"), trace=True)
+    stats = mm.run(a, b, np.empty((32, 256), "f"), trace=True, simulation=INTERVAL)
     profile = check_counters(stats)
     assert profile.total_cycles == 2360
     core, = profile.cores
@@ -82,7 +84,7 @@ def test_vector_timeline_accepts_kernel_and_stats(tmp_path):
     with pytest.raises(ValueError, match="trace=True"):
         mt.profile_npu(stats)
     assert not path.exists()
-    stats = kernel.launch(2, [x, out, len(x)], trace=True)
+    stats = kernel.launch(2, [x, out, len(x)], trace=True, simulation=INTERVAL)
     profile = check_counters(stats)
     assert profile.total_cycles == stats.vliw_cycles
     assert profile.hbm_bytes_read == profile.hbm_bytes_written == x.nbytes
@@ -122,14 +124,18 @@ def test_top_k_reorders_predictions_and_exports_only_evaluated_trials(tmp_path):
     assert tuned.last_stats is None
     summary = tuned.tuning_summary
     assert (summary.evaluated_count, summary.candidate_count, summary.winner_predicted_rank) == (2, 3, 2)
-    assert (summary.baseline_cycles, summary.winner_cycles) == (4840, 4404)
-    assert summary.speedup == 4840 / 4404
+    assert (summary.baseline_cycles, summary.winner_cycles) == (5852, 5000)
+    assert summary.speedup == 5852 / 5000
     assert tuned.estimated_cost == full.estimated_cost == static.cost_candidates[0]
     assert tuned.grid.core_mapping == "compact"
     assert [t.predicted_rank for t in tuned.autotune_results] == [2, 1]
     assert all(not t.stats.timeline for t in tuned.autotune_results)
-    assert all(t.prediction_error_pct == 0 for t in full.autotune_results)
-    assert summary.mean_absolute_error_pct == 0
+    # Static costs use interval timing while the autotuner measures cycle timing.
+    assert [t.stats.total_cycles for t in full.autotune_results] == [5000, 5852, 5948]
+    errors = [100 * (estimated - actual) / actual
+              for estimated, actual in [(4404, 5000), (4840, 5852), (4960, 5948)]]
+    assert [t.prediction_error_pct for t in full.autotune_results] == pytest.approx(errors)
+    assert summary.mean_absolute_error_pct == pytest.approx(sum(map(abs, errors[:2])) / 2)
     a, b = np.ones((65, 83), "f"), np.ones((83, 96), "f")
     out = np.empty((65, 96), "f")
     stats = tuned.run(a, b, out, trace=True)
@@ -160,7 +166,7 @@ def test_trial_limit_larger_than_search_space_and_idle_cores():
     hw = mt.NPUMatMulHWConfig(num_cores=3)
     mm = mt.compile_npu_matmul(32, 32, 16, hw=hw, block_m=32, block_n=32, block_k=16,
                                swizzle=True, num_stages=1, split_k=1, autotune=True, autotune_top_k=20)
-    assert mm.tuning_summary == mt.MatMulTuningSummary(1, 1, 1, 424, 424, 0.0)
+    assert mm.tuning_summary == mt.MatMulTuningSummary(1, 1, 1, 552, 552, 100 * (552 - 424) / 552)
     a = np.ones((32, 16), "f")
     stats = mm.run(a, a.T, np.empty((32, 32), "f"), trace=True)
-    assert [c.active_cycles for c in check_counters(stats).cores] == [296, 0, 0]
+    assert [c.active_cycles for c in check_counters(stats).cores] == [424, 0, 0]

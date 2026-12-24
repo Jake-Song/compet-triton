@@ -126,5 +126,5 @@ K=2,048에서 정적 명령 수와 전체 바이너리 바이트가 모두 감�
 1. [기준 커밋의 테스트와 예제](npu_implementation_status.md#validation)를 유지한다. 기능별로 성공 사례, 경계값, 잘못된 입력을 추가한다.
 2. FP32 행렬곱과 모델은 기존 테스트의 `atol=rtol=1e-4`를 기준으로 NumPy·PyTorch와 대조한다. 단순 복사, 주소, 바이트, 토큰은 정확히 일치해야 한다.
 3. 같은 입력·타일·하드웨어에서 정책 한 가지를 바꿔 원인을 확인한 뒤 자동 선택을 평가한다. 후보 수와 실제 실행 수, 탐색 시간을 함께 기록한다.
-4. 행렬곱은 [정적 비용](../minitriton/npu/mlir/MatmulCost.h)과 [ISA 실행](../mininpu/native/MatrixEngine.h)의 사이클·전송량을 대조한다. 기본 구간 모델을 두 경로가 공유하므로 작은 예제의 주소·바이트·대기 순서는 별도 계산으로도 검증한다.
+4. 행렬곱은 [정적 비용](../minitriton/npu/mlir/MatmulCost.h)과 [ISA 실행](../mininpu/native/MatrixEngine.h)의 사이클·전송량을 대조한다. 정적 추정치와 대조할 때는 ISA 실행에 `sram_access_model="interval"`을 지정한다. 두 경로가 구간 모델을 공유하므로 작은 예제의 주소·바이트·대기 순서는 별도 계산으로도 검증한다.
 5. 완료한 작업은 [구현 현황](npu_implementation_status.md)에 적용 조건, 한계와 재현 결과를 남긴다. 호스트 경과 시간과 가상 NPU 사이클은 분리해 보고한다.

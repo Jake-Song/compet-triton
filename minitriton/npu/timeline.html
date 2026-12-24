@@ -68,7 +68,7 @@
     </fieldset>
     <details open>
       <summary>SRAM 공급과 DMA</summary>
-      <label>SRAM 접근<select name="sram_access_model"><option value="interval">명령 구간</option><option value="cycle">사이클별</option></select></label>
+      <label>SRAM 접근<select name="sram_access_model"><option value="cycle">사이클별</option><option value="interval">명령 구간</option></select></label>
       <label>포트당 바이트 / 사이클<select name="port_width_bytes"><option>4</option><option>8</option><option>16</option></select></label>
       <label>SRAM 읽기 지연<input name="read_latency" type="number" min="1" max="16" value="1" required></label>
       <label>SRAM 쓰기 지연<input name="write_latency" type="number" min="1" max="16" value="1" required></label>
