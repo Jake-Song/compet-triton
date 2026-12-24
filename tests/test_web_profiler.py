@@ -105,3 +105,13 @@ def test_port_pressure_in_web_reports(workload):
     assert any(e["stall_reason"] == "sram_port" for e in report["events"])
     assert request("/api/run", dict(config, reads=0))[0] == 400
     assert request("/api/run", dict(config, contention=1))[0] == 400
+
+
+def test_vector_and_matrix_share_device_controls():
+    options = dict(cores=2, fabric=True, home=1, hbm=128, queue=2)
+    matrix, vector = [simulate(dict(workload, **options)) for workload in (MATRIX, VECTOR)]
+    for key in ("dmaStartup", "dmaBandwidth", "dmaChannels", "capacity", "queueDepth", "sram", "fabric"):
+        assert matrix[key] == vector[key]
+    assert len(vector["profile"]["cores"]) == 2
+    assert any(e["resource"] == "HBM" for e in vector["events"])
+    assert request("/api/run", dict(VECTOR, **options, startup=7))[0] == 200

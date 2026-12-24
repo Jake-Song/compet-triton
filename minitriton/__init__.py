@@ -1,6 +1,9 @@
 """MiniTriton: Educational NPU compiler and CPU simulator."""
 
-from mininpu import NPUSimulator, PEUpdate, assemble, disassemble
+from mininpu import NPUSimulationOptions, NPUSimulator, PEUpdate, assemble, disassemble
+from mininpu.hardware import (
+    DMAConfig, InterconnectConfig, MXUConfig, NPUCoreConfig, NPUHardwareSpec, SharedSRAMConfig, VMEMConfig, VPUConfig,
+)
 from minitriton import language
 from minitriton.compiler import JITFunction, jit
 from minitriton.ir.matmul_ir import MatMulIR, SwizzleEncoding, analyze_sram_bank_conflicts
@@ -17,7 +20,7 @@ from minitriton.language import (
     tan, tanh, to, topk, trans, transpose, trunc, unsqueeze, var, view, where, zeros,
 )
 from minitriton.npu import (
-    BufferLifetime, CompiledNPUKernel, NPUEvent, NPUFabricConfig, NPUProfile,
+    BufferLifetime, CompiledNPUKernel, HBMConfig, NoCConfig, NPUEvent, NPUFabricConfig, NPUProfile,
     NPUResourceStats, NPUSRAMConfig, NPUSimStats, NPUTargetConfig,
     VectorMemoryPlan, compile_npu_kernel, compile_npu_ttir_module, profile_npu, write_npu_timeline,
 )
@@ -26,10 +29,14 @@ from minitriton.npu.matmul_npu import (
     CompiledNPUMatMul, DMADescriptor, MatMulCost, MatMulEpilogue, MatMulHints, MatMulPolicy, MatMulTrial,
     MatMulTuningSummary, NPUMatMulHWConfig, NPUMatMulStats, compile_npu_matmul,
 )
+from minitriton.npu.target import NPUCompilerPolicy
 from minitriton.passes import fuse_ttir_kernels
 
 __all__ = [
+    "DMAConfig", "HBMConfig", "NoCConfig", "InterconnectConfig", "MXUConfig", "NPUCoreConfig", "NPUHardwareSpec",
+    "SharedSRAMConfig", "VMEMConfig", "VPUConfig",
     *language.__all__,
+    "NPUSimulationOptions",
     "NPUSimulator",
     "PEUpdate",
     "assemble",
@@ -55,6 +62,7 @@ __all__ = [
     "NPUResourceStats",
     "NPUSRAMConfig",
     "NPUSimStats",
+    "NPUCompilerPolicy",
     "NPUTargetConfig",
     "SwizzleEncoding",
     "VectorMemoryPlan",

@@ -4,7 +4,7 @@ MiniTriton은 PyTorch 모델과 자체 Python DSL 커널을 NPU용 MLIR로 변�
 PyTorch가 모델 그래프를 담당하고 MiniTriton DSL은 개별 커널을 표현합니다. 두 경로는 행렬곱과 벡터의 네이티브 최적화 패스를 공유합니다.
 모든 MiniTriton 커널은 컴파일러 없이도 실행할 수 있는 공통 ISA 바이너리로 변환됩니다.
 
-[계층 분류](docs/NPU_OPTIMIZATION_LAYERS.md) · [구현 현황](docs/NPU_IMPLEMENTATION_STATUS.md) · [구현 로드맵](docs/NPU_IMPLEMENTATION_ROADMAP.md)
+[하드웨어 명세](docs/NPU_HARDWARE_SPEC.md) · [컴파일러 정책 명세](docs/NPU_COMPILER_POLICY_SPEC.md) · [시뮬레이션 옵션 명세](docs/NPU_SIMULATION_OPTIONS_SPEC.md) · [계층 분류](docs/NPU_OPTIMIZATION_LAYERS.md) · [구현 현황](docs/NPU_IMPLEMENTATION_STATUS.md) · [구현 로드맵](docs/NPU_IMPLEMENTATION_ROADMAP.md)
 
 ---
 
@@ -34,6 +34,13 @@ make -C minitriton/npu/mlir
 ```
 
 ## PyTorch 모델과 MiniTriton 커널
+
+Transformer 추론을 목표로 행렬곱·벡터·명시적 타일이 [하나의 장치 설정](docs/NPU_HARDWARE_SPEC.md)을 사용합니다.
+[NPUHardwareSpec](mininpu/hardware.py)에 코어별 MXU·VPU·VMEM·DMA와 칩 공용 SRAM·HBM·NoC를 정의합니다.
+같은 `chip = mt.NPUHardwareSpec()`을 PyTorch와 행렬곱에는 `hw=chip`, DSL에는 `npu_config=chip`으로 전달하세요.
+[컴파일 정책](minitriton/npu/target.py)은 `mt.NPUTargetConfig(hardware=chip, policy=mt.NPUCompilerPolicy(tile_elems=128))`로 지정합니다.
+[실행 옵션](mininpu/options.py)은 `simulation=mt.NPUSimulationOptions(trace=True)`로 실행할 때 전달합니다. 같은 바이너리로 추적과 비트 검증을 켜거나 끌 수 있습니다.
+기존 `mt.NPUMatMulHWConfig`와 개별 키워드 인자도 사용할 수 있습니다.
 
 | 작성 대상 | 진입점 | 컴파일 경로 |
 |---|---|---|

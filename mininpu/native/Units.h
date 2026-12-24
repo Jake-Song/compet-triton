@@ -251,7 +251,7 @@ void Machine::vector(const Instruction &i) {
   Shape sources;
   auto args = operands(i, shape, num(d, "arity"), sources);
   auto &x = args[0];
-  Int count = hw.vector(n);
+  Int count = hw.vectorOps(n);
   std::vector<Number> result(n);
   if (name.find("reduce_") == 0 || i.op == "SCAN" || i.op == "SORT" ||
       i.op == "TOPK" || i.op == "ARGSORT") {
@@ -260,7 +260,7 @@ void Machine::vector(const Instruction &i) {
     collective(name, d, x, result, lines);
     // Typed collectives issue one vector per input group before the tree.
     // Legacy v1 reductions were billed by destination width.
-    if (d.contains("input_types")) count = hw.vector(elements(x.shape));
+    if (d.contains("input_types")) count = hw.vectorOps(elements(x.shape));
     for (Int t = std::min(lines.width, hw.vpu)-1; t; t >>= 1)
       ++count;
   } else if (i.op == "GATHER" || i.op == "SCATTER") {
@@ -351,7 +351,7 @@ void Machine::vector(const Instruction &i) {
   if (type == Type::F32 || type == Type::BF16 || type == Type::F16) report(dst, 1, n, n);
   auto read = hw.bankPenalty * contiguous(hw.layout, sources, n, false, hw.vpu);
   auto write = hw.bankPenalty * contiguous(hw.layout, {i.dst}, n, true, hw.vpu);
-  auto cycles = vpuLatency + count + read + write;
+  auto cycles = hw.vpuLatency + count + read + write;
   stats.vectors += count;
   stats.bank += read;
   stats.writeBank += write;

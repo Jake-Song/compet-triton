@@ -9,13 +9,13 @@ Passes:
 
 from __future__ import annotations
 
-from dataclasses import replace
-
+from mininpu.hardware import NPUHardwareSpec
 from minitriton.conversion.addressing import linear_length
 from minitriton.ir.elementwise import VPU_OPS
 from minitriton.ir.ops import Module, Value
 from minitriton.ir.types import PointerType, TensorType
 from minitriton.npu.ir import NPUModule, NPUTargetConfig
+from minitriton.npu.target import as_target
 from minitriton.npu.mlir.vector import VectorBuilder, lower_vector_ir
 from minitriton.passes.pass_manager import PassSnapshot
 
@@ -100,27 +100,29 @@ def _is_block_invariant(value: Value) -> bool:
 
 def run_npu_pipeline(
     ttir: Module,
-    target: NPUTargetConfig | None = None,
+    target: NPUTargetConfig | NPUHardwareSpec | None = None,
     *,
     reuse_intermediate_buffers: bool = True,
 ) -> tuple[NPUModule, list[PassSnapshot]]:
     """Run all Layer 3 NPU passes starting directly from hardware-agnostic TTIR."""
-    cfg = target or NPUTargetConfig()
+    cfg = as_target(target)
     fn = ttir.function
     rows = any(isinstance(p.ty, TensorType) for p in fn.params)
     length = None if rows else linear_length(ttir)
     params = [p.name.lstrip("%") for p in fn.params if isinstance(p.ty, (PointerType, TensorType))]
     if rows:
+        # Check the requested tile size before adapting it to the row width.
+        cfg.policy.validate()
         shapes = {op.result.ty.shape for op in fn.body.ops if op.opcode == "tt.load"
                   and isinstance(op.result.ty, TensorType) and len(op.result.ty.shape) == 2}
         if len(shapes) != 1 or any(op.opcode in ("tt.trans", "tt.addptr") for op in fn.body.ops):
             raise ValueError("Use compile_torch for model graphs or load_tile/store_tile for custom kernels")
         shape = shapes.pop()
         width = shape[1]
-        tile = min(cfg.tile_elems, width)
+        tile = min(cfg.policy.tile_elems, width)
         while tile > 1 and width % tile:
             tile -= 1
-        cfg = replace(cfg, tile_elems=tile)
+        cfg = cfg.with_policy(tile_elems=tile)
     sizes = {op.result.ty.shape[-1] if rows else op.result.ty.numel for op in fn.body.ops
              if op.opcode == "tt.load" and op.result and isinstance(op.result.ty, TensorType)}
     if len(sizes) != 1:

@@ -87,8 +87,8 @@ def test_dsl_dot_rejects_invalid_operands():
         matmul.compile(a.astype(np.float16), b, out)
     with pytest.raises(ValueError, match="rank-2"):
         matmul.compile(a[0], b, out)
-    with pytest.raises(TypeError, match="NPUMatMulHWConfig"):
-        matmul.compile(a, b, out, npu_config=mt.NPUTargetConfig())
+    with pytest.raises(TypeError, match="NPUTargetConfig"):
+        matmul.compile(a, b, out, npu_config=object())
 
 
 def test_dsl_dot_does_not_ignore_unsupported_operations():

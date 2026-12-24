@@ -1,4 +1,4 @@
-"""Target configuration and the VLIW emitter's decoded MLIR operands.
+"""The VLIW emitter's decoded MLIR operands.
 
 The native dialect owns all SSA transformations and physical placement.
 The ISA encoder consumes these schedules before binary serialization.
@@ -9,27 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from mininpu.sram import NPUSRAMConfig
-
-
-@dataclass(frozen=True)
-class NPUTargetConfig:
-    """Hardware parameters for the virtual TPU/NPU core."""
-
-    name: str = "minitpu-v1"
-    vmem_size_bytes: int = 32 * 1024  # 32 KB on-chip SRAM scratchpad per core
-    vpu_width: int = 128              # SIMD lanes per cycle (e.g., 128 f32 elements/cycle)
-    tile_elems: int = 256             # Sub-tile size processed per VMEM buffer slot
-    dma_bytes_per_cycle: int = 64     # HBM <-> VMEM DMA bandwidth (bytes/cycle)
-    dma_startup_cycles: int = 20      # Fixed HBM DMA startup latency
-    vpu_op_latency: int = 4           # VPU pipeline latency per op
-    allow_spill: bool = False         # Permit serial fallback and private HBM temporaries
-    sram: NPUSRAMConfig | None = None
-    bank_conflict_penalty: int = 1
-    bank_aware: bool = True
-    dma_channels: int = 1
-    dma_queue_depth: int = 0
-    reorder_vpu: bool = False
+from minitriton.npu.target import NPUTargetConfig
 
 
 @dataclass(frozen=True)

@@ -16,7 +16,7 @@ Machine::Machine(py::dict header, py::list instructions, py::dict cfg, py::dict 
       timeline(trace), onPEUpdate(std::move(onPEUpdate)), onResult(std::move(onResult)),
       cores(num(cfg, "num_cores", 1)),
       length(length), block(num(h, "block")),
-      vpuLatency(num(cfg, "vpu_op_latency")), sharedCapacity(num(cfg, "shared_sram_bytes")) {
+      sharedCapacity(num(cfg, "shared_sram_bytes")) {
   auto bytes = num(h, "vmem"), spill = num(h, "spill");
   if (bytes < 0 || bytes > num(cfg, "vmem_size_bytes") || bytes % 4 || spill < 0 || spill % 4)
     throw Overflow("VMEM overflow or invalid spill size");

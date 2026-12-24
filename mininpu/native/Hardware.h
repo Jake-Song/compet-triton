@@ -16,9 +16,11 @@ struct Hardware {
   BankLayout layout;
   PEDataflow dataflow = PEDataflow::Throughput;
   bool fused = false;
+  int64_t vpuLatency = 0;
 
   int64_t dma(int64_t bytes) const { return bytes ? startup + ceilRatio(bytes, bandwidth) : 0; }
-  int64_t vector(int64_t count) const { return ceilRatio(count, vpu); }
+  int64_t vectorOps(int64_t count) const { return ceilRatio(count, vpu); }
+  int64_t vector(int64_t count) const { return vpuLatency + vectorOps(count); }
   int64_t peer(int64_t bytes) const { return linkStartup + ceilRatio(bytes, linkBandwidth); }
 
   MatrixStep step(int64_t m, int64_t n, int64_t k, BankCost stalls, int64_t promotion, int64_t hit,

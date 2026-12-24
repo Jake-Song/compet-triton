@@ -91,7 +91,7 @@ def test_vector_timeline_accepts_kernel_and_stats(tmp_path):
     data = read_report(path)
     assert not data["matrix"] and "tuning" not in data
     assert len(data["events"]) == len(stats.timeline)
-    assert data["profile"]["cores"][0]["dma_compute_overlap_cycles"] == 206
+    assert data["profile"]["cores"][0]["dma_compute_overlap_cycles"] == 104
     # Event labels must never terminate the embedded JSON script.
     label = "</script><script>throw 1</script>"
     altered = replace(stats, timeline=(replace(stats.timeline[0], opcode=label), *stats.timeline[1:]))

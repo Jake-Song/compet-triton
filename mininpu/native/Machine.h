@@ -248,6 +248,9 @@ inline Hardware hardware(const py::dict &cfg) {
   if (mac != "mul_add" && mac != "fma")
     throw std::invalid_argument("Invalid pe_mac");
   hw.fused = mac == "fma";
+  hw.vpuLatency = num(cfg, "vpu_op_latency");
+  if (hw.vpuLatency < 0 || hw.vpuLatency > INT32_MAX)
+    throw std::invalid_argument("Invalid VPU latency");
   if (!hw.layout.valid() ||
       std::min({hw.mxu, hw.vpu, hw.bandwidth, hw.sharedBandwidth, hw.linkBandwidth}) < 1 ||
       std::max({hw.mxu, hw.vpu, hw.startup, hw.linkStartup, hw.bankPenalty}) > INT32_MAX ||
@@ -271,7 +274,7 @@ class Machine {
   std::map<string, std::pair<Int, Array>> panels;
   std::map<std::tuple<string, Int, Int>, std::vector<float>> broadcasts;
   Int pc = 0, idx = 0, cid = 0, slot = 0, rank = 0, wave = -1, steps = 0;
-  Int length, block, vpuLatency, sharedCapacity;
+  Int length, block, sharedCapacity;
   Shape ids, slots, tile, extent, origin, pid, gridSize;
   py::dict job;
   py::list accesses;

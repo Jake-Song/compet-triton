@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, replace
 from typing import Any
 
-from mininpu import Binary, NPUSimulator, disassemble
+from mininpu import Binary, NPUSimulationOptions, NPUSimulator, disassemble
 from mininpu.stats import TileProgramStats
 from minitriton.conversion.addressing import IndexedAccess, linear_length
 from minitriton.conversion.batch import tile_product
@@ -16,7 +16,6 @@ from minitriton.ir.ops import Module
 from minitriton.ir.types import PointerType, TensorType, element
 from minitriton.npu.codegen import machine
 from minitriton.npu.ir import NPUTargetConfig
-from minitriton.npu.matmul_npu import NPUMatMulHWConfig
 from minitriton.npu.mlir import _run
 from minitriton.passes.pass_manager import PassSnapshot
 
@@ -85,7 +84,7 @@ def _kind(op):
 
 
 def _source(fn, hw):
-    lines = [f"module attributes {{npu.capacity = {hw.vmem_size_bytes} : i64}} {{", f"func.func @{fn.name}() {{"]
+    lines = [f"module attributes {{npu.capacity = {hw.hardware.core.vmem.size_bytes} : i64}} {{", f"func.func @{fn.name}() {{"]
     stack = []
     for idx, op in enumerate(fn.body.ops):
         a, code = op.attrs, op.opcode
@@ -256,7 +255,7 @@ class CompiledTileProgram:
     """Verified explicit-tile NPU program executed across a 1D/2D/3D grid on NPU cores."""
 
     module: Module
-    hw: NPUMatMulHWConfig
+    hw: NPUTargetConfig
     runtime_param_names: list[str]
     buffer_shapes: dict[str, tuple[int, ...]]
     scalars: tuple[tuple[int, int], ...]
@@ -283,7 +282,7 @@ class CompiledTileProgram:
         return self.module.function.name
 
     @property
-    def target(self) -> NPUMatMulHWConfig:
+    def target(self) -> NPUTargetConfig:
         return self.hw
 
     def launch(
@@ -292,8 +291,9 @@ class CompiledTileProgram:
         runtime_args: list[Any],
         sync: bool = True,
         *,
-        trace: bool = False,
-        check_bits: bool = False,
+        trace: bool | None = None,
+        check_bits: bool | None = None,
+        simulation: NPUSimulationOptions | None = None,
     ) -> TileProgramStats:
         if isinstance(grid, int):
             g = (grid, 1, 1)
@@ -313,33 +313,20 @@ class CompiledTileProgram:
             raise ValueError("Static tile loop arguments changed. Recompile for the new dimensions.")
 
         sim = NPUSimulator().load_binary(self.binary).bind_inputs(*runtime_args)
-        self.last_sim_stats = sim.run(grid=g, trace=trace, check_bits=check_bits)
+        self.last_sim_stats = sim.run(grid=g, trace=trace, check_bits=check_bits, simulation=simulation)
         return self.last_sim_stats
 
 
 def lower_tile_program(
     module: Module,
-    hw: NPUMatMulHWConfig | NPUTargetConfig | None,
+    hw: NPUTargetConfig | None,
     *,
     tile=None,
     **artifacts: Any,
 ) -> CompiledTileProgram:
     """Validate, allocate VMEM for, and lower an explicit tile TTIR module."""
-    if hw is None:
-        cfg = NPUMatMulHWConfig()
-    elif isinstance(hw, NPUTargetConfig):
-        cfg = NPUMatMulHWConfig(
-            name=hw.name,
-            vmem_size_bytes=hw.vmem_size_bytes,
-            vpu_width=hw.vpu_width,
-            dma_startup_cycles=hw.dma_startup_cycles,
-            dma_bytes_per_cycle=hw.dma_bytes_per_cycle,
-            dma_channels=hw.dma_channels,
-            dma_queue_depth=hw.dma_queue_depth,
-            sram=hw.sram,
-        )
-    else:
-        cfg = hw
+    cfg = hw or NPUTargetConfig()
+    cfg.validate()
 
     dispatch_grid = None
     tiled = tile_product(module, cfg, tile)

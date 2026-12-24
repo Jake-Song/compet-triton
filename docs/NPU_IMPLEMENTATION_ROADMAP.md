@@ -1,6 +1,6 @@
 # MiniTriton NPU 구현 로드맵
 
-2026-12-22 · [계층 분류](NPU_OPTIMIZATION_LAYERS.md) · [구현 현황](NPU_IMPLEMENTATION_STATUS.md)
+2026-12-24 · [하드웨어 명세](NPU_HARDWARE_SPEC.md) · [컴파일러 정책 명세](NPU_COMPILER_POLICY_SPEC.md) · [시뮬레이션 옵션 명세](NPU_SIMULATION_OPTIONS_SPEC.md) · [계층 분류](NPU_OPTIMIZATION_LAYERS.md) · [구현 현황](NPU_IMPLEMENTATION_STATUS.md)
 
 DSL P0~P6에서 R1의 주소식·마스크 문제를 해결했다. 다음 우선순위는 공유 SRAM 용량 때문에 늘어나는 HBM 읽기와 짧은 행을 따로 실행할 때 반복되는 DMA 비용을 줄이는 것이다.
 
@@ -47,14 +47,14 @@ K=512의 위 구성에서는 589,824 B를 확인하고, VMEM을 32 KiB로 줄이
 ## R3. 짧은 행의 벡터 연산을 묶어 실행
 
 [분기 모델](NPU_IMPLEMENTATION_STATUS.md#graph-results)의 두 GEMM은 합쳐서 4,752사이클이다.
-두 35×21 결과를 더하고 스케일·bias·SiLU를 적용하는 벡터 단계는 15,680사이클이다. 이 단계에서 행마다 반복하는 DMA와 VPU 명령을 먼저 줄인다.
+두 35×21 결과를 더하고 스케일·bias·SiLU를 적용하는 벡터 단계는 14,560사이클이다. 이 단계에서 행마다 반복하는 DMA와 VPU 명령을 먼저 줄인다.
 
 - [ ] [그래프 분석](../minitriton/npu/mlir/Graph.cpp)에서 행 사이에 의존성이 없는 원소별 연산과 행 경계를 보존해야 하는 축약을 구분한다.
 - [ ] [벡터 변환](../minitriton/conversion/linalg_graph.py)에서 한 타일로 처리할 행 수를 고른다. 한 번 읽은 열 bias를 타일 안의 여러 행에 적용하고, 마지막 불완전한 타일은 유효 행만 저장한다. 기존 한 행 경로도 후보로 둔다.
 - [ ] [벡터 메모리 계획](../minitriton/npu/mlir/VectorMemory.cpp)과 [실행기](../mininpu/native/Memory.h)에서 입력별 브로드캐스트, VMEM 한도, 유효 전송량과 DMA 시작 횟수를 검증한다.
 
 **완료 조건**은 [분기·합류 모델](../tests/test_torch_graph.py)의 전체 출력이 PyTorch와 일치하고, 같은 하드웨어에서 DMA 발행 수와 모델 총 사이클이 모두 감소하는 것이다.
-기준은 벡터 단계의 DMA 140회와 모델 전체 20,432사이클이다. 17×35 행 축약과 중첩 출력 모델도 검사해 행 간 값이 섞이거나 원본 출력이 사라지는 경우를 막는다.
+기준은 벡터 단계의 DMA 140회와 모델 전체 19,312사이클이다. 17×35 행 축약과 중첩 출력 모델도 검사해 행 간 값이 섞이거나 원본 출력이 사라지는 경우를 막는다.
 
 <a id="r4"></a>
 ## R4. 전치 제거와 패킹 결과 재사용

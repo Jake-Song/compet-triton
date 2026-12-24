@@ -15,13 +15,11 @@ from typing import Any, Callable, Literal
 
 import numpy as np
 
-from mininpu import Binary, NPUSimulator, PEUpdate, disassemble
-from mininpu.events import PE_DATAFLOWS, validate_dma
-from mininpu.fabric import NPUFabricConfig
-from mininpu.sram import NPUSRAMConfig
+from mininpu import Binary, NPUHardwareSpec, NPUSimulationOptions, NPUSimulator, PEUpdate, disassemble
 from mininpu.stats import NPUMatMulStats
 from minitriton.ir.matmul_ir import MatMulIR
 from minitriton.npu.codegen import matrix_program
+from minitriton.npu.target import NPUMatMulHWConfig, NPUTargetConfig, as_target
 from minitriton.npu.mlir.matrix import (
     MAPPINGS,
     PLACEMENTS,
@@ -34,36 +32,6 @@ from minitriton.npu.mlir.matrix import (
     lower_matrix,
 )
 from minitriton.passes.pass_manager import PassSnapshot
-
-
-@dataclass(frozen=True)
-class NPUMatMulHWConfig:
-    """Hardware parameters for the 2D MatMul NPU core simulator."""
-
-    name: str = "minitpu-mxu-v1"
-    vmem_size_bytes: int = 64 * 1024
-    mxu_dim: int = 16              # 16x16 = 256 MACs/cycle systolic array
-    dma_startup_cycles: int = 100  # High HBM round-trip latency (hidden by multi-buffering!)
-    dma_bytes_per_cycle: int = 64  # HBM burst transfer bandwidth
-    bank_conflict_penalty: int = 4 # Extra stall cycles per bank conflict way per K-step
-    vpu_width: int = 128
-    num_cores: int = 1
-    shared_sram_bytes: int = 0  # Optional full-K panel cache above per-core VMEM
-    shared_bytes_per_cycle: int = 256
-    interconnect_startup_cycles: int = 20
-    interconnect_bytes_per_cycle: int = 128
-    sram: NPUSRAMConfig | None = None
-    dma_channels: int = 1
-    dma_queue_depth: int = 0
-    fabric: NPUFabricConfig | None = None
-    pe_dataflow: Literal["throughput", "output_stationary", "weight_stationary"] = "throughput"
-    pe_mac: Literal["mul_add", "fma"] = "mul_add"
-
-    def __post_init__(self):
-        if self.pe_dataflow not in PE_DATAFLOWS:
-            raise ValueError(f"pe_dataflow must be one of {PE_DATAFLOWS}")
-        if self.pe_mac not in ("mul_add", "fma"):
-            raise ValueError("pe_mac must be 'mul_add' or 'fma'")
 
 
 def validate_tile(tile):
@@ -223,7 +191,7 @@ class MatMulTuningSummary:
 @dataclass
 class CompiledNPUMatMul:
     ir: MatMulIR
-    hw: NPUMatMulHWConfig
+    hw: NPUTargetConfig
     pass_trace: list[PassSnapshot]
     binary: Binary
     grid: MatrixGrid
@@ -272,14 +240,15 @@ class CompiledNPUMatMul:
     def npuasm(self):
         return disassemble(self.binary)
 
-    def run(self, a: Any, b: Any, c: Any, *, bias: Any = None, trace: bool = False, check_bits: bool = False,
+    def run(self, a: Any, b: Any, c: Any, *, bias: Any = None, trace: bool | None = None, check_bits: bool | None = None,
+            simulation: NPUSimulationOptions | None = None,
             on_pe_update: Callable[[PEUpdate], None] | None = None) -> NPUMatMulStats:
         """Retain instruction timings with trace=True or stream array values with on_pe_update."""
         sim = NPUSimulator().load_binary(self.binary)
         if ("bias" in sim.h["args"]) != (bias is not None):
             raise ValueError("Expected bias shape matching the compiled program")
         sim.bind_inputs(A=a, B=b, C=c, bias=bias)
-        stats = sim.run(trace=trace, on_pe_update=on_pe_update, check_bits=check_bits)
+        stats = sim.run(simulation=simulation, trace=trace, on_pe_update=on_pe_update, check_bits=check_bits)
         self.last_stats = stats
         return stats
 
@@ -342,7 +311,7 @@ def compile_npu_matmul(
     prefetch_distance: int | Literal["auto"] | None = None,
     autotune_top_k: int | None = None,
     hints: MatMulHints | None = None,
-    hw: NPUMatMulHWConfig | None = None,
+    hw: NPUTargetConfig | NPUHardwareSpec | None = None,
     epilogue: MatMulEpilogue = MatMulEpilogue(),
 ) -> CompiledNPUMatMul:
     """Rank legal settings statically (cost_model) or by simulation (autotune).
@@ -366,32 +335,22 @@ def compile_npu_matmul(
         tile = tuple(default if d is None else d for d, default in zip(tile, (32, 32, 16)))
         num_stages = 2 if num_stages is None else num_stages
     return _compile_matmul(name, m, n, k, tile, num_stages, swizzle,
-                           hw or NPUMatMulHWConfig(), epilogue or MatMulEpilogue(), policy=policy)
+                           as_target(hw), epilogue or MatMulEpilogue(), policy=policy)
 
 
 def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, module=None, *, policy):
-    validate_dma(cfg.dma_channels, cfg.dma_queue_depth)
-    if cfg.fabric is not None and not isinstance(cfg.fabric, NPUFabricConfig):
-        raise TypeError("Expected NPUFabricConfig for fabric")
-    if cfg.fabric is None and policy.core_mapping != "linear":
+    if not isinstance(cfg, NPUTargetConfig):
+        raise TypeError("Expected NPUTargetConfig")
+    cfg.validate()
+    if cfg.hardware.fabric is None and policy.core_mapping != "linear":
         raise ValueError("Physical core_mapping requires a fabric")
-    if cfg.fabric is None and policy.noc_routing != "xy":
+    if cfg.hardware.fabric is None and policy.noc_routing != "xy":
         raise ValueError("Physical noc_routing requires a fabric")
-    if cfg.sram is not None and not isinstance(cfg.sram, NPUSRAMConfig):
-        raise TypeError("Expected NPUSRAMConfig for sram")
-    dims = (m, n, k, *(d for d in tile or () if d is not None),
-            cfg.mxu_dim, cfg.vpu_width, cfg.vmem_size_bytes, cfg.dma_bytes_per_cycle,
-            cfg.num_cores, cfg.shared_bytes_per_cycle, cfg.interconnect_bytes_per_cycle)
+    dims = (m, n, k, *(d for d in tile or () if d is not None))
     if swizzle is not None and type(swizzle) is not bool:
         raise ValueError("swizzle must be boolean")
-    nonnegative = (cfg.dma_startup_cycles, cfg.bank_conflict_penalty,
-                   cfg.shared_sram_bytes, cfg.interconnect_startup_cycles)
-    if any(type(d) is not int or d < 0 for d in nonnegative):
-        raise ValueError("Startup cycles, bank penalty and shared SRAM must be nonnegative integers")
     if any(type(d) is not int or d <= 0 for d in dims):
-        raise ValueError("Matrix dimensions, tile sizes and hardware dimensions must be positive integers")
-    if cfg.fabric and cfg.fabric.memory_node >= cfg.num_cores:
-        raise ValueError("memory_node must be an active core ID")
+        raise ValueError("Matrix dimensions and tile sizes must be positive integers")
     if num_stages is not None and (type(num_stages) is not int or num_stages < 1):
         raise ValueError("num_stages must be a positive integer")
     if epilogue.bias not in ("none", "column", "matrix") or epilogue.activation not in ("none", "relu", "maxnum"):

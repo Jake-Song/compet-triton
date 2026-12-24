@@ -85,7 +85,7 @@ def test_overflow_serial_fallback_then_private_spill_with_tail():
     nbytes = (8 * 128 - 3) * 4
     assert result.spill_bytes_written == result.spill_bytes_read == nbytes
     assert result.dma_bytes_written == result.dma_bytes_read == 2 * nbytes
-    assert result.spill_cycles == 2 * 8 * (20 + 8)
+    assert result.spill_cycles == 2 * 8 * (kernel.target.dma_startup_cycles + 8)
     assert result.vliw_cycles == serial.last_sim_stats.vliw_cycles + result.spill_cycles
     assert serial.last_sim_stats.vliw_cycles > pipeline.vliw_cycles
     for snapshot in kernel.npu_pass_trace:

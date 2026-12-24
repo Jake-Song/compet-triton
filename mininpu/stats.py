@@ -24,6 +24,7 @@ class NPUSimStats:
     resource_stats: tuple[NPUResourceStats, ...] = ()
     timeline: tuple[NPUEvent, ...] = field(default=(), repr=False, compare=False)
     port_stall_cycles: int = 0
+    core_cycles: tuple[int, ...] = ()
 
     @property
     def pipeline_speedup(self) -> float:

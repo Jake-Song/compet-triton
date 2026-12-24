@@ -66,7 +66,8 @@ def test_vector_stride_preserves_alignment_and_tail_mask():
     results = []
     for aware, cap in [(False, 4096), (True, 4096), (True, 3072)]:
         hw = mt.NPUTargetConfig(tile_elems=128, vmem_size_bytes=cap, sram=mt.NPUSRAMConfig(),
-                                bank_aware=aware, dma_startup_cycles=0, dma_bytes_per_cycle=1024)
+                                bank_aware=aware, dma_startup_cycles=0, dma_bytes_per_cycle=1024,
+                                bank_conflict_penalty=1, vpu_op_latency=4)
         kernel = add.compile(x, x, out, len(x), BLOCK_SIZE=512, target="npu", npu_config=hw)
         stats = kernel.launch(2, [x, x, out, len(x)], trace=True)
         np.testing.assert_array_equal(out, x + x)

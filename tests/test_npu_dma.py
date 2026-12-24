@@ -98,7 +98,7 @@ def test_vector_two_inputs_use_distinct_channels_when_queue_allows_it():
     out = np.empty_like(x)
     results = []
     for depth in [1, 2]:
-        hw = mt.NPUTargetConfig(dma_channels=2, dma_queue_depth=depth)
+        hw = mt.NPUTargetConfig(dma_channels=2, dma_queue_depth=depth, dma_startup_cycles=20, vpu_op_latency=4)
         k = add.compile(x, x, out, len(x), BLOCK_SIZE=128, target="npu", npu_config=hw)
         s = k.launch(1, [x, x, out, len(x)], trace=True)
         np.testing.assert_array_equal(out, x + x)

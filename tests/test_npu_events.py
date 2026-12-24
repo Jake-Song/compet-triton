@@ -120,7 +120,7 @@ def test_shared_panels_split_k_and_epilogue_are_ordered():
             assert all(x.end_cycle == y.start_cycle for x, y in zip(tail, tail[1:]))
 
 
-@pytest.mark.parametrize("capacity,cycles", [(8192, 335), (2560, 335), (1536, 646), (1024, 1092)])
+@pytest.mark.parametrize("capacity,cycles", [(8192, 1295), (2560, 1295), (1536, 1766), (1024, 3492)])
 def test_vector_bundle_barriers_and_spill_timing(capacity, cycles):
     x = np.arange(1003, dtype=np.float32)
     out = np.empty_like(x)
@@ -145,7 +145,7 @@ def test_vector_bundle_barriers_and_spill_timing(capacity, cycles):
         assert {e.issue_cycle for e in group} == {previous}
         previous = max(e.end_cycle for e in group)
     if kernel.double_buffered:
-        assert {e.resource for e in bundles[0, 2] if e.start_cycle == 56} == {"DMA_LD", "VPU", "DMA_ST"}
+        assert {e.resource for e in bundles[0, 2] if e.start_cycle == 216} == {"DMA_LD", "VPU", "DMA_ST"}
     assert kernel.launch(2, [x, out, len(x)]) == stats
     assert kernel.last_sim_stats.timeline == ()
 

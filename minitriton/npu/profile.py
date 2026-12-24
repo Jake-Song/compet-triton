@@ -102,7 +102,7 @@ def profile_npu(stats: Any) -> NPUProfile:
         reads, writes = stats.hbm_bytes_read, stats.hbm_bytes_written
         read_stalls = stats.bank_conflict_stall_cycles
     elif isinstance(stats, NPUSimStats):
-        cycles, count = stats.vliw_cycles, 1
+        cycles, count = stats.vliw_cycles, len(stats.core_cycles) or 1
         reads, writes = stats.dma_bytes_read, stats.dma_bytes_written
         read_stalls = stats.bank_read_stall_cycles
     elif hasattr(stats, "timeline") and hasattr(stats, "resource_stats") and hasattr(stats, "total_cycles"):
@@ -167,9 +167,13 @@ def timeline_data(source) -> dict:
         data.update(flow=stats.pe_dataflow, dim=stats.mxu_dim)
     hw = getattr(kernel, "hw" if matrix else "target", None)
     if hw:
-        data.update(dmaChannels=hw.dma_channels, dmaBandwidth=hw.dma_bytes_per_cycle,
-                    dmaStartup=hw.dma_startup_cycles, queueDepth=hw.dma_queue_depth,
-                    sram=asdict(hw.sram) if hw.sram else None)
+        hw = hw.hardware
+        dma, layout = hw.core.dma, hw.core.vmem.layout
+        data.update(dmaChannels=dma.channels, dmaBandwidth=dma.bytes_per_cycle,
+                    dmaStartup=dma.startup_cycles, queueDepth=dma.queue_depth,
+                    sram=asdict(layout) if layout else None)
+        if hw.fabric:
+            data.update(fabric=hw.fabric.v1_config(), order=kernel.grid.core_order if matrix else list(range(hw.num_cores)))
     if matrix:
         data.update(stages=stats.num_stages, outputs=stats.output_stages, split=stats.split_k,
                     mapping=stats.core_mapping, reuse=stats.input_reuse, policy=stats.memory_policy,
@@ -181,8 +185,6 @@ def timeline_data(source) -> dict:
         if hasattr(kernel, "ir"):
             ir = kernel.ir
             data.update(shape=[ir.m, ir.n, ir.k], tile=[ir.block_m, ir.block_n, ir.block_k])
-            if hw.fabric:
-                data.update(fabric=asdict(hw.fabric), order=kernel.grid.core_order)
             if kernel.estimated_cost:
                 data["estimated"] = kernel.estimated_cost.total_cycles
             summary = kernel.tuning_summary

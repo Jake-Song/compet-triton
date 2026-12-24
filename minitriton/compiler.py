@@ -10,7 +10,7 @@ from minitriton.frontend.ast_to_ttir import ParamSpec
 from minitriton.ir.types import BUFFER_TYPES, F32, I1, I32, PointerType, ScalarType, TensorType
 from minitriton.language import constexpr
 from minitriton.npu.compiler import DSLKernel, DSLTarget, compile_npu_kernel
-from minitriton.npu.ir import NPUTargetConfig
+from minitriton.npu.target import as_target
 from minitriton.conversion.ttir_to_matmul import MatrixOptions
 
 
@@ -99,14 +99,11 @@ class JITFunction:
 
         vec_overrides = {k: kw.pop(k) for k in _VECTOR_OPTION_FIELDS if k not in self.sig.parameters and k in kw}
         options = MatrixOptions.from_kwargs(kw, self.sig.parameters)
-        npu_config = kw.pop("npu_config", None)
+        npu_config = as_target(kw.pop("npu_config", None))
         if vec_overrides:
-            if npu_config is None:
-                npu_config = NPUTargetConfig(**vec_overrides)
-            elif isinstance(npu_config, NPUTargetConfig):
-                npu_config = replace(npu_config, **vec_overrides)
-            else:
-                raise TypeError("Vector target options (tile_elems, allow_spill, reorder_vpu) require NPUTargetConfig")
+            npu_config = npu_config.with_policy(**vec_overrides)
+        # Validate before caching. Python hashes True, 1 and 1.0 as equal keys.
+        npu_config.validate()
 
         bound = self.sig.bind(*args, **kw)
         bound.apply_defaults()
@@ -173,12 +170,12 @@ class JITFunction:
     ) -> Callable[..., DSLKernel]:
         def launcher(*args: Any, **kwargs: Any) -> DSLKernel:
             kw = dict(kwargs)
-            trace = kw.pop("trace", False) if "trace" not in self.sig.parameters else False
-            check_bits = kw.pop("check_bits", False) if "check_bits" not in self.sig.parameters else False
+            run_options = {key: kw.pop(key) for key in ("simulation", "trace", "check_bits")
+                           if key in kw and key not in self.sig.parameters}
             runtime_specs, runtime_vals, constexprs, npu_config, options, reuse = self._bind(args, kw)
             compiled = self._get_or_compile(runtime_specs, constexprs, npu_config, options, reuse)
             resolved_grid = grid(constexprs) if callable(grid) else grid
-            compiled.launch(resolved_grid, runtime_vals, trace=trace, check_bits=check_bits)
+            compiled.launch(resolved_grid, runtime_vals, **run_options)
             return compiled
 
         return launcher

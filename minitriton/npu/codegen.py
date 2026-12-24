@@ -7,7 +7,9 @@ from minitriton.ir.elementwise import operand_roles
 
 
 def machine(name, hw, args, outputs, vmem, counters, **extra):
-    config = asdict(hw)
+    config = hw.hardware.v1_config()
+    if not config["vpu_op_latency"]:
+        del config["vpu_op_latency"]  # Absent in original v1 matrix binaries.
     if config.get("pe_dataflow") == "throughput":
         del config["pe_dataflow"]  # Keep the original v1 default encoding.
     if config.get("pe_mac") == "mul_add":
@@ -102,11 +104,11 @@ def matrix_program(kernel):
         prefetch_distance=g.prefetch_distance,
     )
     # Each dispatch supplies coordinates, rank -> core and physical ring slot.
-    jobs, counts = [], [0] * hw.num_cores
+    jobs, counts = [], [0] * hw.hardware.num_cores
     previous, rows, cols = None, set(), set()
     for index, (m, n, *cores) in enumerate(g.jobs(ir)):
         group = (m // g.group[0], n // g.group[1])
-        if index % hw.num_cores == 0:
+        if index % hw.hardware.num_cores == 0:
             rows.clear()
             cols.clear()
         mask = 0
@@ -125,7 +127,7 @@ def matrix_program(kernel):
                 extent=active,
                 stage=group != previous,
                 mask=mask,
-                wave=index // hw.num_cores,
+                wave=index // hw.hardware.num_cores,
             )
         )
         previous = group

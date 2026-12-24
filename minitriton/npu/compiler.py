@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 
-from mininpu import Binary, disassemble
+from mininpu import Binary, NPUSimulationOptions, NPUHardwareSpec, disassemble
 from minitriton.conversion.addressing import IndexedAccess
 from minitriton.conversion.tensor import needs_tensor_program
 from minitriton.conversion.tile_program import CompiledTileProgram, lower_tile_program
@@ -21,7 +21,7 @@ from minitriton.ir.ops import Module
 from minitriton.ir.types import TensorType
 from minitriton.npu.codegen import vector_program
 from minitriton.npu.ir import NPUModule, NPUTargetConfig, VectorMemoryPlan
-from minitriton.npu.matmul_npu import NPUMatMulHWConfig
+from minitriton.npu.target import as_target
 from minitriton.npu.passes import run_npu_pipeline
 from minitriton.npu.simulator import NPURuntime, NPUSimStats
 from minitriton.passes.pass_manager import PassSnapshot
@@ -83,7 +83,8 @@ class CompiledNPUKernel:
         return self.ir.memory_plan
 
     def launch(self, grid: tuple[int, ...] | int, runtime_args: list[Any], sync: bool = True,
-               *, trace: bool = False, check_bits: bool = False) -> NPUSimStats:
+               *, trace: bool | None = None, check_bits: bool | None = None,
+               simulation: NPUSimulationOptions | None = None) -> NPUSimStats:
         """Execute VLIW bundles. Set trace=True to retain per-instruction resource timings."""
         if isinstance(grid, int):
             g = (grid, 1, 1)
@@ -107,7 +108,7 @@ class CompiledNPUKernel:
                         raise ValueError(f"Expected static shape {self.row_shapes[name]} for {name}")
         elif g[1:] != (1, 1):
             raise ValueError("Contiguous vector kernels require a 1D grid")
-        stats = NPURuntime().execute(self, g, runtime_args, trace=trace, check_bits=check_bits)
+        stats = NPURuntime().execute(self, g, runtime_args, trace=trace, check_bits=check_bits, simulation=simulation)
         self.last_sim_stats = stats
         return stats
 
@@ -147,11 +148,12 @@ def emit_vector_kernel(
     )
 
 
-DSLTarget = NPUTargetConfig | NPUMatMulHWConfig | None
+DSLTarget = NPUTargetConfig | NPUHardwareSpec | None
 DSLKernel = CompiledNPUKernel | CompiledDSLMatMul | CompiledTileProgram
 
 
 def _lower_ttir(module: Module, npu_config: DSLTarget, reuse: bool, options: MatrixOptions, **artifacts) -> DSLKernel:
+    npu_config = as_target(npu_config)
     explicit = None
     if needs_tensor_program(module):
         if replace(options, tile=None) != MatrixOptions():
@@ -168,9 +170,7 @@ def _lower_ttir(module: Module, npu_config: DSLTarget, reuse: bool, options: Mat
             raise ValueError("Explicit tile shape conflicts with compile tile")
 
     if any(op.opcode == "tt.dot" for op in module.function.body.ops):
-        if npu_config is not None and not isinstance(npu_config, NPUMatMulHWConfig):
-            raise TypeError("dot requires NPUMatMulHWConfig")
-        hw = npu_config or NPUMatMulHWConfig()
+        hw = npu_config
         if explicit is not None:
             trace = [*artifacts["ttir_pass_trace"], PassSnapshot("ttir.lift_tiles", module.dump())]
             fused = lower_dot(module, hw, replace(options, tile=launch.tile), tile_launch=launch,
@@ -190,8 +190,6 @@ def _lower_ttir(module: Module, npu_config: DSLTarget, reuse: bool, options: Mat
         )
     if options != MatrixOptions():
         raise ValueError("Matrix scheduling options require a dot operation")
-    if npu_config is not None and not isinstance(npu_config, NPUTargetConfig):
-        raise TypeError("Vector kernels require NPUTargetConfig")
     try:
         mod, trace = run_npu_pipeline(module, target=npu_config, reuse_intermediate_buffers=reuse)
     except IndexedAccess:

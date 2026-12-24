@@ -66,11 +66,7 @@ function error(message){
 }
 function workload(){
   const matrix=form.elements.kind.value==="matrix";
-  if(form.dataset.mode!==form.elements.kind.value){
-    form.dataset.mode=form.elements.kind.value;
-    form.elements.startup.value=matrix?100:20;
-  }
-  el("mesh").disabled=el("mesh").hidden=!matrix||!form.elements.fabric.checked;
+  el("mesh").disabled=el("mesh").hidden=!form.elements.fabric.checked;
   form.elements.outputs.disabled=el("outputs").hidden=!matrix;
   const home=form.elements.home;
   home.max=Number(form.elements.cores.value)-1;
@@ -108,8 +104,8 @@ function selectRun(run){
   el("current").onchange=()=>selectRun(runs.find(r=>r.id===Number(el("current").value)));
   if(live&&run.data.config){
     form.reset();
-    form.dataset.mode=run.data.config.kind;
-    form.elements.startup.value=run.data.dmaStartup??(run.data.matrix?100:20);
+    form.elements.startup.value=run.data.dmaStartup??form.elements.startup.defaultValue;
+    form.elements.cores.value=String(run.data.profile.cores.length);
     for(const input of form.elements){
       if(!input.name||!Object.hasOwn(run.data.config,input.name))continue;
       const value=run.data.config[input.name];

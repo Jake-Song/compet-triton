@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mininpu import NPUSimulationOptions
 from minitriton.npu.compiler import CompiledNPUKernel
-from minitriton.npu.ir import NPUTargetConfig
-from minitriton.npu.matmul_npu import CompiledNPUMatMul, MatMulPolicy, NPUMatMulHWConfig
+from minitriton.npu.target import as_target
+from minitriton.npu.matmul_npu import CompiledNPUMatMul, MatMulPolicy
 from minitriton.passes.pass_manager import PassSnapshot
 
 if TYPE_CHECKING:
@@ -62,7 +63,8 @@ class NPUProgram:
     def npuasm(self) -> str:
         return self.kernel.npuasm
 
-    def __call__(self, *inputs: torch.Tensor, trace: bool = False, check_bits: bool = False):
+    def __call__(self, *inputs: torch.Tensor, trace: bool | None = None, check_bits: bool | None = None,
+                 simulation: NPUSimulationOptions | None = None):
         if _shapes(inputs) != self.shapes:
             raise ValueError(f"Program was compiled for static shapes {self.shapes}")
         from minitriton.conversion.linalg_graph import CompiledGraph
@@ -70,17 +72,17 @@ class NPUProgram:
         inputs = _bind(self.bindings, inputs)
         spec = self.exported.call_spec.out_spec
         if isinstance(self.kernel, CompiledGraph):
-            return spec.unflatten(self.kernel.run(inputs, trace=trace, check_bits=check_bits))
+            return spec.unflatten(self.kernel.run(inputs, trace=trace, check_bits=check_bits, simulation=simulation))
         a, b, *bias = inputs
         if isinstance(self.kernel, CompiledNPUKernel):
             out = a.new_empty(a.shape)
             from mininpu import Program
             block = Program.decode(self.binary).header["block"]
             self.kernel.launch((a.numel() + block - 1) // block, [*inputs, out, a.numel()],
-                               trace=trace, check_bits=check_bits)
+                               trace=trace, check_bits=check_bits, simulation=simulation)
             return spec.unflatten([out])
         out = a.new_empty((a.shape[0], b.shape[1]))
-        self.kernel.run(a, b, out, bias=bias[0] if bias else None, trace=trace, check_bits=check_bits)
+        self.kernel.run(a, b, out, bias=bias[0] if bias else None, trace=trace, check_bits=check_bits, simulation=simulation)
         return spec.unflatten([out])
 
 
@@ -105,13 +107,8 @@ def compile_torch(model, *inputs, tile=None, num_stages=None, swizzle=None, hw=N
         if num_stages is not None or swizzle is False:
             raise ValueError("num_stages and swizzle apply only to matrix kernels")
         tile = (1024,) if tile is None else tile
-        hw = hw or NPUTargetConfig()
-        if not isinstance(hw, NPUTargetConfig):
-            raise TypeError("Expected NPUTargetConfig for vector inputs")
-    else:
-        hw = hw or NPUMatMulHWConfig()
-        if not isinstance(hw, NPUMatMulHWConfig):
-            raise TypeError("Expected NPUMatMulHWConfig for matrix inputs")
+    hw = as_target(hw)
+    hw.validate()
     if tile is not None and (not isinstance(tile, tuple) or len(tile) != (1 if vector else 3)
                              or any(type(d) is not int or d <= 0 for d in tile)):
         raise ValueError("Expected positive tile dimensions (BLOCK_SIZE,) or (BM, BN, BK)")

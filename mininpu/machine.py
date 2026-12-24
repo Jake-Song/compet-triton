@@ -9,7 +9,9 @@ import numpy as np
 
 from .events import PE_DATAFLOWS, PEUpdate, decode_events, decode_resources, validate_dma
 from .fabric import NPUFabricConfig
+from .hardware import NPUHardwareSpec
 from .isa import Program
+from .options import NPUSimulationOptions
 from .sram import NPUSRAMConfig
 from .stats import GraphStats, NPUMatMulStats, NPUSimStats, TileProgramStats
 
@@ -109,7 +111,8 @@ class NPUSimulator:
         h = self.h
         config = dict(h["hw"])
         if self.config is not None:
-            config.update(asdict(self.config))
+            hardware = getattr(self.config, "hardware", self.config)
+            config.update(hardware.v1_config() if isinstance(hardware, NPUHardwareSpec) else asdict(hardware))
         if config.get("pe_dataflow", "throughput") not in PE_DATAFLOWS:
             raise ValueError(f"pe_dataflow must be one of {PE_DATAFLOWS}")
         if config.get("pe_mac", "mul_add") not in ("mul_add", "fma"):
@@ -189,16 +192,16 @@ class NPUSimulator:
         config = ref._prepare(grid)
         return Replay(ref, config, max_steps, self._pc_offset).finish()
 
-    def run(self, *, grid=1, trace=False, max_steps=10_000_000, on_pe_update=None, check_bits=False):
-        """Optionally stream PEUpdate records and check numeric writebacks and output bits."""
-        if type(trace) is not bool:
-            raise ValueError("trace must be boolean")
-        if type(check_bits) is not bool:
-            raise ValueError("check_bits must be boolean")
-        if on_pe_update is not None and not callable(on_pe_update):
-            raise TypeError("on_pe_update must be callable")
+    def run(self, *, grid=1, simulation: NPUSimulationOptions | None = None,
+            trace=None, max_steps=None, on_pe_update=None, check_bits=None):
+        """Run once. Explicit non-None keywords override the per-launch options."""
+        options = NPUSimulationOptions.resolve(simulation, trace=trace, max_steps=max_steps,
+                                               on_pe_update=on_pe_update, check_bits=check_bits)
+        trace, check_bits = options.trace, options.check_bits
+        max_steps, on_pe_update = options.max_steps, options.on_pe_update
         if "entries" in self.h:
-            return self._run_entries(trace, max_steps, on_pe_update, check_bits)
+            self._stats = self._run_entries(trace, max_steps, on_pe_update, check_bits)
+            return self._stats
         try:
             from . import _native
         except ImportError as exc:
@@ -277,6 +280,7 @@ class NPUSimulator:
                 s.read,
                 s.written,
                 s.vectors,
+                core_cycles=clocks,
                 bank_read_stall_cycles=s.bank,
                 spill_storage_bytes=self.h.get("spill", 0),
                 spill_bytes_written=s.spill_written,

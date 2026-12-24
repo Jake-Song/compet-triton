@@ -21,11 +21,12 @@ def _add(x, y, out, n, BLOCK_SIZE: mt.constexpr):
 
 # Keep browser jobs bounded even when requests bypass the form.
 _COMMON = dict(channels=(1, 2, 4), bandwidth=(16, 32, 64, 128, 256))
-_MATRIX = dict(m=range(1, 257), n=range(1, 257), k=range(1, 257),
+_DEVICE = dict(cores=(1, 2, 4, 8), fabric=(False, True))
+_MATRIX = _DEVICE | dict(m=range(1, 257), n=range(1, 257), k=range(1, 257),
                tile=("16x16x16", "32x32x16", "32x32x32", "64x32x16"),
-               cores=(1, 2, 4, 8), stages=(1, 2, 3), dim=(4, 8, 16),
+               stages=(1, 2, 3), dim=(4, 8, 16),
                flow=("throughput", "output_stationary", "weight_stationary"),
-               fabric=(False, True), xor=(False, True), tune=(False, True))
+               xor=(False, True), tune=(False, True))
 _MEMORY = dict(queue=range(0, 17), startup=range(0, 1025), banks=(8, 16, 32, 64, 128),
                reads=(1, 2, 4, 8), writes=(1, 2, 4, 8), contention=(False, True))
 _MESH = dict(hbm=(16, 32, 64, 128, 256, 512), link=(16, 32, 64, 128, 256, 512),
@@ -39,8 +40,8 @@ def simulate(config: dict) -> dict:
         raise ValueError("행렬곱 또는 벡터 연산을 선택하세요.")
     matrix = config["kind"] == "matrix"
     fields = _COMMON | (_MATRIX if matrix else _VECTOR)
-    optional = _MEMORY | (dict(outputs=(1, 2, 3)) if matrix else {})
-    if matrix and config.get("fabric"):
+    optional = _MEMORY | (dict(outputs=(1, 2, 3)) if matrix else _DEVICE)
+    if config.get("fabric"):
         optional.update(_MESH)
     fields.update({k: v for k, v in optional.items() if k in config})
     if config.keys() != fields.keys() | {"kind"}:
@@ -50,23 +51,26 @@ def simulate(config: dict) -> dict:
             raise ValueError(f"{key} 설정값을 확인하세요.")
 
     rng = np.random.default_rng(37)
-    dma = dict(dma_channels=config["channels"], dma_bytes_per_cycle=config["bandwidth"],
-               dma_queue_depth=config.get("queue", 3), dma_startup_cycles=config.get("startup", 100 if matrix else 20),
-               sram=mt.NPUSRAMConfig(banks=config.get("banks", 32), read_ports=config.get("reads", 1),
-                                     write_ports=config.get("writes", 1), port_contention=config.get("contention", False)))
+    cores = config.get("cores", 1)
+    fabric = None
+    if config.get("fabric"):
+        if config.get("home", 0) >= cores:
+            raise ValueError("메모리 노드 번호는 코어 수보다 작아야 합니다.")
+        fabric = mt.NPUFabricConfig(
+            hbm=mt.HBMConfig(memory_node=config.get("home", 0), bytes_per_cycle=config.get("hbm", 64)),
+            noc=mt.NoCConfig(mesh_cols=config.get("cols", 2), link_bytes_per_cycle=config.get("link", 128),
+                             hop_cycles=config.get("hop", 2)),
+        )
+    dma = mt.DMAConfig(channels=config["channels"], bytes_per_cycle=config["bandwidth"],
+                       queue_depth=config.get("queue", 3), startup_cycles=config.get("startup", mt.DMAConfig.startup_cycles))
+    layout = mt.NPUSRAMConfig(banks=config.get("banks", 32), read_ports=config.get("reads", 1),
+                              write_ports=config.get("writes", 1), port_contention=config.get("contention", False))
+    mxu = mt.MXUConfig(dim=config["dim"], dataflow=config["flow"]) if matrix else mt.MXUConfig()
+    core = mt.NPUCoreConfig(dma=dma, vmem=mt.VMEMConfig(layout=layout), mxu=mxu)
+    hw = mt.NPUHardwareSpec(num_cores=cores, core=core, fabric=fabric)
     if matrix:
         m, n, k = config["m"], config["n"], config["k"]
         bm, bn, bk = map(int, config["tile"].split("x"))
-        fabric = None
-        if config["fabric"]:
-            if config.get("home", 0) >= config["cores"]:
-                raise ValueError("메모리 노드 번호는 코어 수보다 작아야 합니다.")
-            fabric = mt.NPUFabricConfig(
-                hbm_bytes_per_cycle=config.get("hbm", 64), link_bytes_per_cycle=config.get("link", 128),
-                hop_cycles=config.get("hop", 2), mesh_cols=config.get("cols", 2), memory_node=config.get("home", 0),
-            )
-        hw = mt.NPUMatMulHWConfig(**dma, num_cores=config["cores"], fabric=fabric,
-                                  pe_dataflow=config["flow"], mxu_dim=config["dim"])
         kernel = mt.compile_npu_matmul(
             m, n, k, hw=hw, block_m=bm, block_n=bn, block_k=bk, split_k=1,
             num_stages=config["stages"], output_stages=config.get("outputs", 1),
@@ -83,8 +87,8 @@ def simulate(config: dict) -> dict:
         n = config["size"]
         x, y = (rng.standard_normal(n, dtype=np.float32) for _ in range(2))
         out = np.full_like(x, np.nan)
-        hw = mt.NPUTargetConfig(**dma, tile_elems=config["chunk"])
-        kernel = _add.compile(x, y, out, n, BLOCK_SIZE=512, target="npu", npu_config=hw)
+        kernel = _add.compile(x, y, out, n, BLOCK_SIZE=512, target="npu", npu_config=hw,
+                              tile_elems=config["chunk"])
         kernel.launch((n + 511) // 512, [x, y, out, n], trace=True)
         np.testing.assert_array_equal(out, x + y)
     return dict(timeline_data(kernel), config=config)

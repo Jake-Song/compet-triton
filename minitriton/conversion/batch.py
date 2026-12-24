@@ -52,9 +52,9 @@ def tile_product(module, hw, tile=None):
     m, n = result.ty.shape[-2:]
     k = a.ty.shape[-1]
     full_bytes = sum(4 * op.result.ty.numel + 63 for op in source.body.ops if op.result)
-    if tile is None and full_bytes <= hw.vmem_size_bytes and hw.num_cores == 1:
+    if tile is None and full_bytes <= hw.hardware.core.vmem.size_bytes and hw.hardware.num_cores == 1:
         return None
-    bm, bn, bk = tile or _tile_size(m, n, k, hw.vmem_size_bytes)
+    bm, bn, bk = tile or _tile_size(m, n, k, hw.hardware.core.vmem.size_bytes)
     grid = ((m+bm-1)//bm, (n+bn-1)//bn, prod(batch))
     fn = Function(source.name, params=source.params)
 

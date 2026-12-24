@@ -5,11 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from mininpu import NPUSimulationOptions
 from minitriton.conversion.tiles import TileLaunch
 from minitriton.ir.ops import Module, Value
 from minitriton.ir.types import F32, PointerType, TensorType, dot_type
+from minitriton.npu.ir import NPUTargetConfig
 from minitriton.npu.matmul_npu import (
-    CompiledNPUMatMul, MatMulEpilogue, MatMulHints, MatMulPolicy, NPUMatMulHWConfig, NPUMatMulStats, _compile_matmul, validate_tile,
+    CompiledNPUMatMul, MatMulEpilogue, MatMulHints, MatMulPolicy, NPUMatMulStats, _compile_matmul, validate_tile,
 )
 from minitriton.passes.pass_manager import PassSnapshot
 
@@ -91,7 +93,7 @@ class CompiledDSLMatMul(CompiledNPUMatMul):
         return self.ir.name
 
     @property
-    def target(self) -> NPUMatMulHWConfig:
+    def target(self) -> NPUTargetConfig:
         return self.hw
 
     @property
@@ -103,7 +105,8 @@ class CompiledDSLMatMul(CompiledNPUMatMul):
         return self.last_stats
 
     def launch(self, grid: int | tuple[int, ...], runtime_args: list[Any], sync: bool = True,
-               *, trace: bool = False, check_bits: bool = False) -> NPUMatMulStats:
+               *, trace: bool | None = None, check_bits: bool | None = None,
+               simulation: NPUSimulationOptions | None = None) -> NPUMatMulStats:
         if self.tile_launch:
             self.tile_launch.validate(grid, runtime_args)
         elif grid not in (1, (1,), (1, 1), (1, 1, 1)):
@@ -112,10 +115,10 @@ class CompiledDSLMatMul(CompiledNPUMatMul):
         a, b, out, *bias = (args[name] for name in self.operands)
         for buffer in (a, b, out, *bias):
             validate_matrix_buffer(buffer)
-        return self.run(a, b, out, bias=bias[0] if bias else None, trace=trace, check_bits=check_bits)
+        return self.run(a, b, out, bias=bias[0] if bias else None, trace=trace, check_bits=check_bits, simulation=simulation)
 
 
-def lower_dot(module: Module, hw: NPUMatMulHWConfig, options: MatrixOptions, **artifacts) -> CompiledDSLMatMul | None:
+def lower_dot(module: Module, hw: NPUTargetConfig, options: MatrixOptions, **artifacts) -> CompiledDSLMatMul | None:
     fn = module.function
     stores = [op for op in fn.body.ops if op.opcode == "tt.store"]
     if not stores or any(len(s.operands) != 2 for s in stores):

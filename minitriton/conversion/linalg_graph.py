@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -16,7 +16,6 @@ from minitriton.npu.ir import NPUTargetConfig
 from minitriton.npu.matmul_npu import (
     CompiledNPUMatMul,
     MatMulEpilogue,
-    NPUMatMulHWConfig,
     _compile_matmul,
 )
 from minitriton.npu.mlir import lower_model
@@ -39,7 +38,7 @@ class TransposeKernel:
 
     @property
     def side(self):
-        size = min(32, math.isqrt(self.target.vmem_size_bytes // 8))
+        size = min(32, math.isqrt(self.target.hardware.core.vmem.size_bytes // 8))
         if size == 0:
             raise MemoryError("VMEM overflow in transpose")
         return size
@@ -118,11 +117,11 @@ class CompiledGraph:
     def total_vmem_bytes(self):
         return max((stage.kernel.total_vmem_bytes for stage in self.stages), default=0)
 
-    def run(self, inputs, *, trace=False, check_bits=False):
+    def run(self, inputs, *, trace=None, check_bits=None, simulation=None):
         import torch
 
         sim = NPUSimulator().load_binary(self.binary).bind_inputs(*inputs)
-        self.last_sim_stats = sim.run(trace=trace, check_bits=check_bits)
+        self.last_sim_stats = sim.run(trace=trace, check_bits=check_bits, simulation=simulation)
         return [torch.from_numpy(sim.read_output(key)) for key in self.outputs]
 
 
@@ -146,12 +145,12 @@ def _vector_kernel(node, target, name):
     if node["reduce"]:
         result = builder.compute("npu.vpu_reduce_sum", [result])
     body = builder.finish("out", result, scalar=node["reduce"])
-    tile = min(width, target.tile_elems)
+    tile = min(width, target.policy.tile_elems)
     while tile > 1 and width % tile:
         tile -= 1
     params.append("out")
     mod, snapshots = lower_vector_ir(
-        body, replace(target, tile_elems=tile), width, name, params, None, True, "linalg.to_npu"
+        body, target.with_policy(tile_elems=tile), width, name, params, None, True, "linalg.to_npu"
     )
     verify_vliw_hazards(mod)
     return emit_vector_kernel(mod, snapshots, params, {})
@@ -160,11 +159,6 @@ def _vector_kernel(node, target, name):
 def lower_graph(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy):
     plan = lower_model(module)
     trace.append(PassSnapshot("linalg.lower_graph", plan["ir"]))
-    target = hw
-    if isinstance(hw, NPUMatMulHWConfig):
-        target = NPUTargetConfig(
-            **{k: getattr(hw, k) for k in NPUTargetConfig.__dataclass_fields__ if hasattr(hw, k)}
-        )
     stages = []
     sizes = list(shapes)
     for i, node in enumerate(plan["stages"]):
@@ -179,9 +173,9 @@ def lower_graph(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy)
             )
             trace.extend(kernel.pass_trace)
         elif node["op"] == "linalg.transpose":
-            kernel = TransposeKernel(name, sizes[inputs[0]], target)
+            kernel = TransposeKernel(name, sizes[inputs[0]], hw)
         elif node["op"] == "linalg.generic":
-            kernel = _vector_kernel(node, target, name)
+            kernel = _vector_kernel(node, hw, name)
             trace.extend(kernel.npu_pass_trace)
         else:
             raise ValueError(f"Unsupported MLIR stage {node['op']}")
