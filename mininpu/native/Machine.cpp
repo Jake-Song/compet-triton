@@ -30,8 +30,18 @@ Machine::Machine(py::dict header, py::list instructions, py::dict cfg, py::dict 
     vectorUnits.emplace(item.first.cast<string>(), unit);
   }
   auto control = cfg["control"].cast<py::dict>(), scalar = cfg["scalar"].cast<py::dict>();
+  clock.localConfig = {num(cfg, "mxu_a_fifo_depth", 2), num(cfg, "mxu_b_fifo_depth", 2),
+                       num(cfg, "dma_fifo_depth", 2), num(cfg, "dma_sram_bytes_per_cycle", 64) / 4,
+                       num(cfg, "dma_burst_bytes", 256) / 4};
+  if (cfg.contains("timed_pe")) timedPE = cfg["timed_pe"];
   vectorPipelining = simulationFlag(cfg, "vpu_pipelining");
-  clock.vectorIssueWidth = num(control, "vpu_issue_width", 2);
+  auto regs = cfg["register_file"].cast<py::dict>();
+  auto options = cfg.contains("simulation") ? cfg["simulation"].cast<py::dict>() : py::dict();
+  clock.vectorConfig = {num(control, "vpu_issue_width", 2), num(control, "vpu_queue_depth", 8),
+                        num(control, "scoreboard_entries", 16), bool(num(options, "vpu_out_of_order")),
+                        num(options, "vector_forwarding") ? num(regs, "vector_registers") : 0,
+                        num(regs, "vector_register_bytes", 512), num(regs, "vector_read_ports", 2),
+                        num(regs, "vector_write_ports", 1), num(regs, "forwarding_latency")};
   branchLatency = num(control, "branch_latency");
   loopLatency = num(control, "loop_latency");
   aluLatency = num(scalar, "alu_latency");
@@ -77,6 +87,7 @@ void Machine::dispatch(Int limit) {
       c.bundleId = num(d, "bundle");
     }
     if (hw.layout.contend) clock.ports = {};
+    if (hw.layout.dmaCycle) clock.dmaTraffic = {};
     if (timeline.trace) {
       accesses = py::list();
       timeline.history.append(py::make_tuple(cid, pc, op, py::make_tuple(i.dst, i.a, i.b, i.c)));
@@ -225,23 +236,33 @@ py::dict Machine::counters(const MatrixMetrics &matrix) {
     counts.push_back(c.count);
   auto &s = stats;
   auto &vpu = clock.vpuService;
+  auto &mxu = clock.matrixService;
+  auto &dma = clock.dmaService;
   return py::dict(
       "history"_a = timeline.history, "events"_a = timeline.events, "resources"_a = timeline.resources(),
       "core_cycles"_a = clock.clocks(), "counts"_a = counts, "queue"_a = clock.queueWait,
       "port_stalls"_a = clock.portStalls,
+      "vpu_forwarded_bytes"_a = vpu.forwarded, "vpu_register_stall_cycles"_a = vpu.registerWait,
+      "vpu_queue_stall_cycles"_a = clock.vectorQueueWait, "vpu_scoreboard_stall_cycles"_a = clock.scoreboardWait,
+      "vpu_reordered_instructions"_a = clock.reordered,
+      "mxu_sram_read_bytes"_a = 4 * mxu.readWords, "mxu_sram_write_bytes"_a = 4 * mxu.writeWords,
+      "mxu_input_stall_cycles"_a = mxu.inputWait, "dma_fifo_stall_cycles"_a = dma.fifoWait,
+      "dma_sram_read_bytes"_a = 4 * dma.readWords, "dma_sram_write_bytes"_a = 4 * dma.writeWords,
       "vpu_read_words"_a = vpu.readWords, "vpu_write_words"_a = vpu.writeWords,
       "vpu_input_wait"_a = vpu.inputWait, "vpu_output_stall"_a = vpu.outputStall,
       "vpu_coissues"_a = timeline.vectorCoissues, "vpu_overlap"_a = timeline.vectorOverlap,
       "wait"_a = clock.inputWait, "output_wait"_a = clock.outputWait, "hbm_wait"_a = clock.hbmWait,
       "link_wait"_a = clock.linkWait, "link_bytes"_a = clock.nocBytes, "read"_a = (s.read + matrix.hbmRead),
-      "written"_a = s.written, "compute"_a = matrix.mxu, "bank"_a = (s.bank + matrix.bank + vpu.readBank),
-      "bank_write"_a = (s.writeBank + matrix.writeStalls + vpu.writeBank), "vectors"_a = s.vectors, "vpu"_a = s.vpu,
-      "spill_read"_a = s.spillRead, "spill_written"_a = s.spillWritten, "spill_cycles"_a = s.spillCycles,
+      "written"_a = s.written, "compute"_a = hw.layout.mxuCycle ? mxu.compute : matrix.mxu,
+      "bank"_a = (s.bank + matrix.bank + vpu.readBank + mxu.readBank + dma.readBank),
+      "bank_write"_a = (s.writeBank + matrix.writeStalls + vpu.writeBank + mxu.writeBank + dma.writeBank), "vectors"_a = s.vectors, "vpu"_a = s.vpu,
+      "spill_read"_a = s.spillRead, "spill_written"_a = s.spillWritten, "spill_cycles"_a = s.spillCycles + clock.extraSpill,
       "reread"_a = s.reread, "shared_read"_a = s.shared, "peak_shared"_a = matrix.sharedBytes,
       "stage"_a = matrix.staging, "multicast_saved"_a = matrix.multicastSaved, "reused"_a = matrix.reused,
       "a_loads"_a = s.aLoads, "b_loads"_a = s.bLoads, "macs"_a = s.macs, "microtiles"_a = matrix.peTiles,
       "pe_wavefront"_a = matrix.peWavefront, "pe_preload"_a = matrix.pePreload,
-      "epilogue"_a = matrix.epilogue, "store"_a = matrix.store, "reduce"_a = matrix.reduction,
+      "epilogue"_a = matrix.epilogue + clock.extraBias, "store"_a = matrix.store + clock.extraStore,
+      "reduce"_a = matrix.reduction,
       "reduce_bytes"_a = s.reduceBytes);
 }
 } // namespace npu

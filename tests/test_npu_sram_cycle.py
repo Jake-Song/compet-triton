@@ -37,20 +37,22 @@ def check_transfers(stats, capacity):
     traffic = Counter()
     total_read = total_write = 0
     for e in stats.timeline:
-        if e.resource != "VPU":
-            continue
-        assert e.vpu_groups
+        if e.resource == "VPU" and e.execution_unit:
+            assert e.vpu_groups
         assert all(0 <= fetch <= execute <= write <= ready <= e.duration
                    for fetch, execute, write, ready in e.vpu_groups)
-        assert sum(r * 4 for _, r, _ in e.sram_transfers) == e.vpu_sram_read_bytes
-        assert sum(w * 4 for _, _, w in e.sram_transfers) == e.vpu_sram_write_bytes
-        total_read += e.vpu_sram_read_bytes
-        total_write += e.vpu_sram_write_bytes
+        read = sum(r * 4 for _, r, _ in e.sram_transfers)
+        write = sum(w * 4 for _, _, w in e.sram_transfers)
+        assert read == e.vpu_sram_read_bytes + e.mxu_sram_read_bytes + e.dma_sram_read_bytes
+        assert write == e.vpu_sram_write_bytes + e.mxu_sram_write_bytes + e.dma_sram_write_bytes
+        total_read += read
+        total_write += write
         for t, r, w in e.sram_transfers:
             assert 0 <= t < e.duration
             traffic[e.core, e.start_cycle + t, "read"] += r
             traffic[e.core, e.start_cycle + t, "write"] += w
-    assert (total_read, total_write) == (stats.vpu_sram_read_bytes, stats.vpu_sram_write_bytes)
+    assert total_read == stats.vpu_sram_read_bytes + stats.mxu_sram_read_bytes + stats.dma_sram_read_bytes
+    assert total_write == stats.vpu_sram_write_bytes + stats.mxu_sram_write_bytes + stats.dma_sram_write_bytes
     assert max(traffic.values()) <= capacity
     path = critical_path(stats.timeline)
     assert sum(s.end_cycle - s.start_cycle for s in path) == stats.total_cycles
@@ -154,6 +156,14 @@ def test_attention_same_binary_issue_and_data_supply():
         np.testing.assert_allclose(sim.read_output(), expected, atol=1e-4, rtol=1e-4)
         check_transfers(stats, 32 * ports)
         assert stats.vpu_coissued_instructions > 0
+        options = replace(CYCLE, vector_forwarding=True, vpu_out_of_order=True)
+        optimized = sim.run(grid=2, simulation=options)
+        np.testing.assert_allclose(sim.read_output(), expected, atol=1e-5, rtol=1e-5)
+        check_transfers(optimized, 32 * ports)
+        assert optimized.total_cycles < stats.total_cycles
+        assert optimized.vpu_reordered_instructions > 0
+        assert optimized.vpu_forwarded_bytes == stats.vpu_sram_read_bytes - optimized.vpu_sram_read_bytes > 0
+        assert optimized == sim.run(grid=2, simulation=replace(options, trace=False))
         if ports == 2:
             exp, sub = [e for e in stats.timeline if e.pc in (42, 43)][:2]
             assert exp.start_cycle == sub.start_cycle
@@ -186,7 +196,7 @@ def test_reject_invalid_cycle_settings():
 
 def test_dma_and_vector_share_the_same_calendar():
     config = dict(kind="vector", size=1003, chunk=128, channels=2, bandwidth=64,
-                  parallel_math=True, sram_access_model="cycle")
+                  parallel_math=True, sram_access_model="cycle", dma_access_model="interval")
     events = simulate(config)["events"]
     # Every tile here touches all 32 banks. A DMA reserves one port per
     # bank for its transfer beats, excluding the channel startup latency.
@@ -212,6 +222,12 @@ def test_cycle_mode_replays_legacy_hardware_and_preserves_binary():
     baseline = sim.run(simulation=CYCLE)
     program = sim.program
     hw = program.header["hw"]
+    for field in ("dma_burst_bytes", "dma_sram_bytes_per_cycle", "dma_fifo_depth",
+                  "mxu_a_fifo_depth", "mxu_b_fifo_depth"):
+        del hw[field]
+    for field in ("scoreboard_entries", "vpu_queue_depth"):
+        del hw["control"][field]
+    hw["register_file"] = dict(scalar_registers=0)
     for field in ("read_latency", "write_latency", "port_width_bytes"):
         del hw["sram"][field]
     for unit in hw["vpu_units"].values():
@@ -220,3 +236,126 @@ def test_cycle_mode_replays_legacy_hardware_and_preserves_binary():
     replay = mt.NPUSimulator().load_binary(old)
     assert replay.run(simulation=CYCLE) == baseline
     assert replay.program.encode() == old
+
+
+def test_dma_cycle_grants_and_masked_load_fill():
+    config = dict(kind="vector", size=1003, chunk=128, channels=2, bandwidth=64,
+                  startup=0, hbm=256, parallel_math=True, sram_access_model="cycle",
+                  vector_forwarding=True, vpu_out_of_order=True)
+    data = simulate(config)
+    assert data["vectorForwarding"] and data["vpuOutOfOrder"]
+    assert data["dmaAccessModel"] == "cycle"
+    events = data["events"]
+    loads = [e for e in events if e["resource"].startswith("DMA_LD")]
+    assert sum(e["nbytes"] for e in loads) == 2 * 1003 * 4
+    assert sum(e["dma_sram_write_bytes"] for e in loads) == 2 * 1024 * 4
+    assert sum(e["dma_sram_read_bytes"] for e in events) == 1003 * 4
+    assert any(e["port_stall_cycles"] for e in loads)
+    grants = Counter()
+    for e in events:
+        for tick, r, w in e["sram_transfers"]:
+            grants[e["start_cycle"] + tick, "R"] += r
+            grants[e["start_cycle"] + tick, "W"] += w
+    assert max(grants.values()) == 32
+    ideal = simulate(dict(config, sram_port_contention=False))
+    assert all(not e["port_stall_cycles"] for e in ideal["events"])
+
+
+@pytest.mark.parametrize("flow", ["throughput", "output_stationary", "weight_stationary"])
+def test_array_clock_stops_for_operands_and_dma_credits(flow):
+    core = mt.NPUCoreConfig(
+        mxu=mt.MXUConfig(dim=4, dataflow=flow),
+        vmem=mt.VMEMConfig(layout=mt.NPUSRAMConfig(banks=8, read_latency=4, write_latency=3)),
+        dma=mt.DMAConfig(startup_cycles=0, bytes_per_cycle=32))
+    chip = mt.NPUHardwareSpec(core=core)
+    kernel = mt.compile_npu_matmul(7, 5, 9, hw=chip, block_m=8, block_n=8, block_k=8, swizzle=False)
+    a = np.arange(63, dtype=np.float32).reshape(7, 9)
+    b = np.arange(45, dtype=np.float32).reshape(9, 5)
+
+    def execute(depth, dma_depth, **kwargs):
+        mxu = replace(core.mxu, a_fifo_depth=depth, b_fifo_depth=depth)
+        dma = replace(core.dma, fifo_depth=dma_depth, **kwargs)
+        hw = replace(chip, core=replace(core, mxu=mxu, dma=dma))
+        sim = mt.NPUSimulator(hw).load_binary(kernel.binary).bind_inputs(A=a, B=b)
+        updates = []
+        options = replace(CYCLE, check_bits=True, on_pe_update=updates.append if flow != "throughput" else None)
+        stats = sim.run(simulation=options)
+        np.testing.assert_array_equal(sim.read_output(), a @ b)
+        check_transfers(stats, 8)
+        ticks = {e.pe_index: e.mxu_ticks for e in stats.timeline if e.mxu_ticks}
+        assert ticks and stats.mxu_input_stall_cycles > 0
+        if flow != "throughput":
+            assert updates and all(u.cycle in ticks[u.pe_index] for u in updates)
+            assert any(u.preload for u in updates) == (flow == "weight_stationary")
+        assert stats == sim.run(simulation=replace(CYCLE, trace=False))
+        return stats
+
+    shallow, buffered, deep = execute(1, 1), execute(4, 1), execute(4, 4)
+    assert shallow.mxu_input_stall_cycles > buffered.mxu_input_stall_cycles
+    assert buffered.dma_fifo_stall_cycles > deep.dma_fifo_stall_cycles
+    assert shallow.total_cycles > buffered.total_cycles > deep.total_cycles
+    assert execute(4, 4, burst_bytes=32).dma_fifo_stall_cycles > deep.dma_fifo_stall_cycles
+    assert execute(4, 4, sram_bytes_per_cycle=4).total_cycles > deep.total_cycles
+
+
+@pytest.mark.parametrize("cls,settings", [
+    (mt.MXUConfig, dict(a_fifo_depth=0)),
+    (mt.DMAConfig, dict(fifo_depth=False)),
+    (mt.DMAConfig, dict(sram_bytes_per_cycle=3)),
+    (mt.DMAConfig, dict(burst_bytes=0)),
+    (mt.RegisterFileConfig, dict(vector_register_bytes=2)),
+    (mt.RegisterFileConfig, dict(vector_write_ports=0)),
+    (mt.ControlUnitConfig, dict(scoreboard_entries=-1)),
+    (mt.NPUSimulationOptions, dict(mxu_input_model="broken")),
+    (mt.NPUSimulationOptions, dict(dma_access_model="broken")),
+    (mt.NPUSimulationOptions, dict(vector_forwarding=True)),
+    (mt.NPUSimulationOptions, dict(vpu_out_of_order=True, vpu_pipelining=False)),
+])
+def test_pipeline_option_validation(cls, settings):
+    with pytest.raises(ValueError):
+        cls(**settings)
+
+
+def test_mxu_supply_bound_and_independent_mode_selection():
+    # At one word per bank, 2 * 4 * 256 input words need at least 512 cycles.
+    core = mt.NPUCoreConfig(mxu=mt.MXUConfig(dim=4, dataflow="output_stationary"),
+                            vmem=mt.VMEMConfig(layout=mt.NPUSRAMConfig(banks=4, write_ports=8)))
+    kernel = mt.compile_npu_matmul(4, 4, 256, hw=mt.NPUHardwareSpec(core=core),
+                                   block_m=4, block_n=4, block_k=256, swizzle=False)
+    sim = mt.NPUSimulator().load_binary(kernel.binary).bind_inputs(
+        A=np.ones((4, 256), "f"), B=np.ones((256, 4), "f"))
+    for mxu in ("interval", "cycle"):
+        for dma in ("interval", "cycle"):
+            options = mt.NPUSimulationOptions(trace=True, mxu_input_model=mxu, dma_access_model=dma)
+            stats = sim.run(simulation=options)
+            np.testing.assert_array_equal(sim.read_output(), 256)
+            assert bool(stats.dma_sram_write_bytes) == (dma == "cycle")
+            assert stats.store_cycles == sum(e.duration for e in stats.timeline if e.resource == "DMA_ST")
+            product, = [e for e in stats.timeline if e.opcode == "npu.mxu_matmul"]
+            if mxu == "cycle":
+                assert product.mxu_sram_read_bytes == 4 * (2 * 4 * 256 + 16)
+                assert product.duration >= 512
+                assert len(product.mxu_ticks) == 256 + 3 + 3
+                assert product.duration == 4 + product.mxu_input_stall_cycles + len(product.mxu_ticks) + 1
+            else:
+                assert not product.mxu_ticks and product.duration == 322
+
+
+def test_dma_prefetch_overlaps_compute_only_with_a_free_stage():
+    core = mt.NPUCoreConfig(mxu=mt.MXUConfig(dim=4, dataflow="output_stationary"),
+                            vmem=mt.VMEMConfig(layout=mt.NPUSRAMConfig(banks=4, write_ports=8)))
+    totals = []
+    for stages in (1, 2):
+        kernel = mt.compile_npu_matmul(16, 16, 64, hw=mt.NPUHardwareSpec(core=core), num_stages=stages,
+                                       block_m=16, block_n=16, block_k=16, swizzle=False)
+        out = np.empty((16, 16), "f")
+        stats = kernel.run(np.ones((16, 64), "f"), np.ones((64, 16), "f"), out, simulation=CYCLE)
+        np.testing.assert_array_equal(out, 64)
+        loads = [e for e in stats.timeline if e.resource == "DMA_LD"]
+        products = [e for e in stats.timeline if e.mxu_ticks]
+        assert len(loads) == len(products) == 4
+        assert all(a.ready_cycle <= b.start_cycle for a, b in zip(loads, products))
+        assert all(b.end_cycle <= a.start_cycle for a, b in zip(loads[stages:], products))
+        assert any(b.start_cycle < a.start_cycle < b.end_cycle for b in products for a in loads) == (stages == 2)
+        totals.append(stats.total_cycles)
+    assert totals[0] > totals[1]

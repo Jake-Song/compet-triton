@@ -47,6 +47,16 @@ void Machine::mxu(const Instruction &i) {
   if (i.op == "MXU.ZERO") {
     for (Int r = 0; r < m; ++r)
       std::fill_n(dst + r * pitch, n, 0.f);
+    if (hw.layout.mxuCycle) {
+      auto &p = clock.matrixAccess;
+      p.dim = hw.mxu;
+      p.m = m;
+      p.n = n;
+      p.pitch = pitch;
+      p.dst = dst - core().vmem.data();
+      mark("npu.mxu_zero");
+      clock.issue(cid, Timing::MXU, 0);
+    }
     return;
   }
   Int k = num(d, "width");
@@ -58,6 +68,32 @@ void Machine::mxu(const Instruction &i) {
   auto readA = [&](Int r, Int q) { return a[r * bk + column(sa, r, q, bk)]; };
   auto readB = [&](Int q, Int c) { return b[q * bn + column(sb, q, c, bn)]; };
   auto banks = matrixBanks(hw.layout, sa, sb, i.a / 4, i.b / 4, m, n, k, bk, bn, 0, num(d, "packed"));
+  if (hw.layout.mxuCycle) {
+    banks = {};
+    auto &p = clock.matrixAccess;
+    p = {hw.dataflow, hw.mxu, m, n, k, i.a / 4, i.b / 4, dst - core().vmem.data(),
+         bk, bn, pitch, sa, sb, bool(i.flags & 1 || i.op == "MXU.MMA"), {}};
+    // Retain edge operands only when a user asks for PE values. Replay the
+    // arithmetic with the resolved tick map, without buffering every MAC.
+    if (!timedPE.is_none()) {
+      std::vector<float> left(m * k), right(k * n);
+      for (Int r = 0; r < m; ++r)
+        for (Int q = 0; q < k; ++q) left[r * k + q] = readA(r, q);
+      for (Int q = 0; q < k; ++q)
+        for (Int c = 0; c < n; ++c) right[q * n + c] = readB(q, c);
+      p.observe = [this, left = std::move(left), right = std::move(right), m, n, k,
+                   coreId = cid, address = pc, index = stats.mxuIssued](const Shape &ticks) {
+        std::vector<float> output(m * n);
+        auto a = [&](Int r, Int q) { return left[r * k + q]; };
+        auto b = [&](Int q, Int c) { return right[q * n + c]; };
+        auto notify = [&](Int t, auto... fields) { timedPE(coreId, address, index, ticks.at(t), fields...); };
+        if (hw.dataflow == PEDataflow::WeightStationary)
+          runPEArray<true>(hw.mxu, m, n, k, a, b, output.data(), hw.fused, notify);
+        else
+          runPEArray<false>(hw.mxu, m, n, k, a, b, output.data(), hw.fused, notify);
+      };
+    }
+  }
   auto work = hw.step(m, n, k, banks, 0, 0, 0);
   // Accumulate each K tile in FP32 before adding the previous partial.
   std::vector<float> partial(elements({m, n}));

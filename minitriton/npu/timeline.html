@@ -50,18 +50,31 @@
           <option value="throughput">Throughput</option>
         </select>
       </label>
+      <label>MXU 입력<select name="mxu_input_model"><option value="inherit">공통 설정</option><option value="interval">명령 구간</option><option value="cycle">사이클별</option></select></label>
+      <label>A FIFO 깊이<input type="number" name="a_fifo_depth" min="1" max="16" value="2" required></label>
+      <label>B FIFO 깊이<input type="number" name="b_fifo_depth" min="1" max="16" value="2" required></label>
     </fieldset>
     <fieldset id="vector" hidden disabled>
       <label class="check"><input type="checkbox" name="parallel_math">exp(x) + abs(y) 사용 (기본 x + y)</label>
-      <label>VPU SRAM 접근<select name="sram_access_model"><option value="interval">명령 구간</option><option value="cycle">사이클별</option></select></label>
-      <label>포트당 바이트 / 사이클<select name="port_width_bytes"><option>4</option><option>8</option><option>16</option></select></label>
-      <label>SRAM 읽기 지연<input name="read_latency" type="number" min="1" max="16" value="1" required></label>
-      <label>SRAM 쓰기 지연<input name="write_latency" type="number" min="1" max="16" value="1" required></label>
       <label>VPU 발행 폭<select name="vpu_issue_width"><option>1</option><option selected>2</option><option>4</option></select></label>
       <label class="check"><input type="checkbox" name="vpu_pipelining" checked>VPU 파이프라인과 동시 발행</label>
+      <label class="check"><input type="checkbox" name="vpu_out_of_order">VPU 비순차 발행</label>
+      <label class="check"><input type="checkbox" name="vector_forwarding">벡터 결과 전달 (사이클별)</label>
+      <label>명령 큐 깊이<input type="number" name="vpu_queue_depth" min="1" max="32" value="8" required></label>
+      <label>스코어보드 항목<input type="number" name="scoreboard_entries" min="1" max="32" value="16" required></label>
+      <label>벡터 레지스터 수<input type="number" name="vector_registers" min="0" max="64" value="8" required></label>
       <label>벡터 길이<input type="number" name="size" min="1" max="32768" value="1003" required></label>
       <label>타일 원소 수<select name="chunk"><option>64</option><option selected>128</option><option>256</option><option>512</option></select></label>
     </fieldset>
+    <details open>
+      <summary>SRAM 공급과 DMA</summary>
+      <label>SRAM 접근<select name="sram_access_model"><option value="interval">명령 구간</option><option value="cycle">사이클별</option></select></label>
+      <label>포트당 바이트 / 사이클<select name="port_width_bytes"><option>4</option><option>8</option><option>16</option></select></label>
+      <label>SRAM 읽기 지연<input name="read_latency" type="number" min="1" max="16" value="1" required></label>
+      <label>SRAM 쓰기 지연<input name="write_latency" type="number" min="1" max="16" value="1" required></label>
+      <label>DMA 전송<select name="dma_access_model"><option value="inherit">공통 설정</option><option value="interval">명령 구간</option><option value="cycle">사이클별</option></select></label>
+      <label>DMA FIFO 깊이<input type="number" name="dma_fifo_depth" min="1" max="16" value="2" required></label>
+    </details>
     <div>코어 수
       <div class="segment">
         <label><input type="radio" name="cores" value="1">1</label>

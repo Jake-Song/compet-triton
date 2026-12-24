@@ -162,6 +162,8 @@ def timeline_data(source) -> dict:
                 contention=stats.contention, hbmWait=stats.hbm_wait_cycles, linkWait=stats.link_wait_cycles,
                 noc=stats.noc_bytes, vpuPipelining=stats.vpu_pipelining,
                 sramAccessModel=stats.sram_access_model,
+                mxuInputModel=stats.mxu_input_model, dmaAccessModel=stats.dma_access_model,
+                vectorForwarding=stats.vector_forwarding, vpuOutOfOrder=stats.vpu_out_of_order,
                 vpuCoissued=stats.vpu_coissued_instructions, vpuOverlap=stats.vpu_overlap_cycles)
     if isinstance(stats, GraphStats):
         data.update(kind="graph", stageCount=len(stats.stages))
@@ -175,6 +177,7 @@ def timeline_data(source) -> dict:
         dma, layout = hw.core.dma, hw.core.vmem.layout
         data.update(dmaChannels=dma.channels, dmaBandwidth=dma.bytes_per_cycle,
                     dmaStartup=dma.startup_cycles, queueDepth=dma.queue_depth,
+                    mxuConfig=asdict(hw.core.mxu), dmaConfig=asdict(dma),
                     sram=asdict(layout), fabric=hw.fabric.v1_config(),
                     vpuUnits=asdict(hw.core.vpu), control=asdict(hw.core.control),
                     scalar=asdict(hw.core.scalar), registerFile=asdict(hw.core.register_file),

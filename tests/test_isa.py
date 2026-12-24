@@ -216,11 +216,14 @@ def test_cli_roundtrip_and_replay(tmp_path):
     assert (tmp_path / "b.npubin").read_bytes() == kernel.binary
     cli("run", "b.npubin", "in.npz", "out.npz", "--trace", "events.json",
         "--no-hbm-contention", "--no-sram-bank-conflicts", "--no-vpu-pipelining",
-        "--sram-access-model=cycle")
+        "--sram-access-model=cycle", "--mxu-input-model=interval", "--dma-access-model=cycle",
+        "--vector-forwarding")
     with np.load(tmp_path / "out.npz") as outputs:
         assert outputs["Out"].item() == 6
     events = json.loads((tmp_path / "events.json").read_text())
-    assert events["sramAccessModel"] == "cycle"
+    assert events["sramAccessModel"] == events["dmaAccessModel"] == "cycle"
+    assert events["mxuInputModel"] == "interval"
+    assert events["vectorForwarding"] and not events["vpuOutOfOrder"]
     assert events["vpuPipelining"] is False
     assert events["vpuCoissued"] == events["vpuOverlap"] == 0
     assert events["contention"] == dict(hbm_contention=False, noc_contention=True,

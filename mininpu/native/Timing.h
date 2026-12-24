@@ -3,6 +3,7 @@
 
 #include "Hardware.h"
 #include "VectorPipeline.h"
+#include "LocalMemory.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -91,14 +92,21 @@ public:
     Id issueBlocker = 0, issueRelease = 0;
     const char *issueReason = nullptr;
     bool pipelined = false;
-    const VectorService *service = nullptr;
+    const SRAMService *service = nullptr;
+    int64_t queueWait = 0, scoreboardWait = 0;
+    bool reordered = false;
+    std::vector<Admission> forwards{};
   };
   // Trace edges use emission IDs. A command may emit several events as it
   // crosses HBM, links and a local DMA channel, all with the same ISA tag.
   bool tracing = false, localHandles = false;
   PortUse ports;
   int64_t portStalls = 0;
-  VectorService vpuService;
+  int64_t extraStore = 0, extraBias = 0, extraSpill = 0;
+  SRAMService vpuService, matrixService, dmaService;
+  LocalConfig localConfig;
+  DMATraffic dmaTraffic;
+  MatrixAccess matrixAccess;
   std::function<void(const Event &)> observe;
   Id tag = 0;
 
@@ -118,7 +126,8 @@ private:
     Phase phase = Issue;
     int64_t start = 0, src = 0, dst = 0;
     bool yFirst = false;
-    Id tag = 0, vectorIndex = -1;
+    Id tag = 0, vectorIndex = -1, localIndex = -1;
+    Id vectorEnd = 0;
     int64_t latency = 0;
     PortUse ports{};
     Parents sources{};
@@ -152,6 +161,8 @@ private:
   // Keep indices stable and avoid copying large grids during graph growth.
   std::deque<Task> tasks;
   std::deque<VectorCommand> vectors;
+  std::deque<MatrixAccess> matrices;
+  std::deque<DMATraffic> transfers;
   std::map<std::pair<int64_t, int64_t>, Link> links;
   // Arrival order, including simultaneous wakeups, determines FIFO arbitration.
   using Wakeup = std::tuple<int64_t, Id, Id>;
@@ -180,13 +191,41 @@ private:
   }
 
   int64_t reserve(Core &c, Id label, int64_t core, Unit unit, int64_t issue, int64_t cycles, int64_t earliest,
-                  int64_t bytes, bool chooseChannel, Parents &sources, const PortUse &use) {
+                  int64_t bytes, bool chooseChannel, Parents &sources, const PortUse &use, Id localIndex = -1) {
     auto channel = c.channels.begin();
     if (unit == Load && chooseChannel) channel = std::min_element(channel, c.channels.end());
     auto &port = unit == Load ? *channel : c.free[unit];
     auto start = std::max(issue, port);
     PortDelay delay;
-    if (layout.contend) {
+    SRAMService service;
+    if (localIndex >= 0) {
+      // With cross-command contention off the two MXU inputs still share
+      // the bank bandwidth within one command.
+      PortCalendar isolated;
+      auto &calendar = layout.contend ? c.calendar : isolated;
+      calendar.beginCommand(now);
+      auto local = layout;
+      local.contend = true;
+      LocalMemory memory(calendar, local, start, tracing ? emitted + 1 : 0, delay, service);
+      int64_t end;
+      if (unit == MXU) {
+        auto &matrix = matrices.at(localIndex);
+        end = memory.matrix(matrix, localConfig);
+        matrix.observe = {};
+        matrixService.accumulate(service);
+      } else {
+        auto &dma = transfers.at(localIndex);
+        end = memory.dma(dma, cycles, bytes, bandwidth, localConfig);
+        auto extra = end - start - cycles;
+        if (dma.spill) extraSpill += extra;
+        if (dma.bias) extraBias += extra;
+        if (unit == Store) extraStore += extra;
+        dma = {};
+        dmaService.accumulate(service);
+      }
+      cycles = end - start;
+      portStalls += delay.cycles;
+    } else if (layout.contend) {
       // DMA reserves ports only for data beats, not the latency floor.
       auto span = bandwidth && (unit == Load || unit == Store)
                       ? std::min(cycles, ceilRatio(bytes, bandwidth)) : cycles;
@@ -198,6 +237,7 @@ private:
     auto ready = std::max(earliest, port);
     Event e{label, unit, core, issue, start, port, ready, bytes, channel - c.channels.begin()};
     e.port = delay;
+    if (localIndex >= 0) e.service = &service;
     emit(std::move(e), sources);
     return ready;
   }
@@ -210,7 +250,8 @@ private:
   }
 
 public:
-  int64_t vectorIssueWidth = 2;
+  VectorConfig vectorConfig;
+  int64_t vectorQueueWait = 0, scoreboardWait = 0, reordered = 0;
 
   // Vector commands in the same region share its input ticket. Work outside
   // a bundle waits for the entire region, not just the last command issued.
@@ -297,6 +338,16 @@ public:
     if (after < 0 || after >= Id(tickets.size())) throw std::invalid_argument("Invalid completion ticket");
     auto &t = append(unit, core, cycles, bytes, direct);
     t.ports = ports;
+    if (unit == MXU && layout.mxuCycle && matrixAccess.dim) {
+      t.localIndex = matrices.size();
+      matrices.push_back(std::move(matrixAccess));
+      matrixAccess = {};
+    } else if ((unit == Load || unit == Store) && layout.dmaCycle &&
+               (!dmaTraffic.reads.empty() || !dmaTraffic.writes.empty())) {
+      t.localIndex = transfers.size();
+      transfers.push_back(std::move(dmaTraffic));
+      dmaTraffic = {};
+    }
     t.src = peer;
     t.dst = core;
     t.latency = latency;
@@ -386,6 +437,83 @@ private:
     events.emplace(end, sequence++, id);
   }
 
+  void dispatchVectors(Id head) {
+    auto &first = tasks[head];
+    auto &core = cores[first.core];
+    core.pipeline.beginRegion();
+    const auto &cfg = vectorConfig;
+    const auto sources = first.sources;
+    struct Entry {
+      Id id;
+      Admission admission;
+    };
+    std::deque<Entry> queue;
+    Id next = head;
+    while (next < first.vectorEnd && (!cfg.depth || Id(queue.size()) < cfg.depth))
+      queue.push_back({next++, {now, 0}});
+    while (!queue.empty()) {
+      size_t choice = 0;
+      if (cfg.reorder && queue.size() > 1) {
+        int64_t best = INT64_MAX;
+        for (size_t i = 0; i < queue.size(); ++i) {
+          const auto &t = tasks[queue[i].id];
+          const auto &candidate = vectors[t.vectorIndex];
+          // RAW, WAR and WAW against older, unissued instructions cannot
+          // be inferred from the live scoreboard. Check the queue itself.
+          bool blocked = false;
+          for (size_t j = 0; j < i && !blocked; ++j)
+            for (auto a : vectors[tasks[queue[j].id].vectorIndex].accesses)
+              for (auto b : candidate.accesses)
+                if (a.conflicts(b)) blocked = true;
+          if (blocked) continue;
+          auto start = core.pipeline.preview(candidate, now, queue[i].admission, cfg).start;
+          if (!layout.cycle && layout.contend && start < best) {
+            auto trial = core.calendar;
+            auto offset = candidate.latency - 1;
+            start += trial.reserve(layout, t.ports, now, start, t.cycles - offset, 0, offset).cycles;
+          }
+          if (start < best) {
+            best = start;
+            choice = i;
+          }
+          if (best == now) break;
+        }
+      }
+      auto [id, admission] = queue[choice];
+      queue.erase(queue.begin() + choice);
+      auto &t = tasks[id];
+      t.next = t.deps.size();
+      t.sources = sources;
+      auto &cmd = vectors[t.vectorIndex];
+      auto issue = core.pipeline.schedule(cmd, now, t.cycles, admission, cfg, tracing ? emitted + 1 : 0,
+                                          core.calendar, layout, t.ports, t.sources);
+      auto end = issue.start + t.cycles;
+      Event e{t.tag, VPU, t.core, now, issue.start, end, end, 0};
+      e.pipelined = true;
+      if (layout.cycle) {
+        e.service = &issue.service;
+        vpuService.accumulate(issue.service);
+      }
+      e.queueWait = issue.queueWait;
+      e.scoreboardWait = issue.scoreboardWait;
+      e.reordered = choice != 0;
+      e.forwards = std::move(issue.forwards);
+      vectorQueueWait += e.queueWait;
+      scoreboardWait += e.scoreboardWait;
+      reordered += e.reordered;
+      e.port = issue.port;
+      e.issueBlocker = issue.blocker;
+      e.issueRelease = issue.release;
+      e.issueReason = issue.reason;
+      portStalls += issue.port.cycles;
+      emit(std::move(e), t.sources);
+      t.phase = Done;
+      events.emplace(end, sequence++, id);
+      // Dispatch frees an entry at the next clock edge.
+      if (next < first.vectorEnd) queue.push_back({next++, {issue.start + 1, emitted}});
+    }
+  }
+
   void resume(Id id) {
     auto &t = tasks[id];
     auto &c = cores[t.core];
@@ -467,27 +595,10 @@ private:
       }
       case Local: {
         if (t.vectorIndex >= 0) {
-          auto &cmd = vectors[t.vectorIndex];
-          auto issue = c.pipeline.schedule(cmd, now, t.cycles, vectorIssueWidth, tracing ? emitted + 1 : 0,
-                                           c.calendar, layout, t.ports, t.sources);
-          auto end = issue.start + t.cycles;
-          Event e{t.tag, VPU, t.core, now, issue.start, end, end, 0};
-          e.pipelined = true;
-          if (layout.cycle) {
-            e.service = &issue.service;
-            vpuService.accumulate(issue.service);
-          }
-          e.port = issue.port;
-          e.issueBlocker = issue.blocker;
-          e.issueRelease = issue.release;
-          e.issueReason = issue.reason;
-          portStalls += issue.port.cycles;
-          emit(std::move(e), t.sources);
-          t.phase = Done;
-          events.emplace(end, sequence++, id);
+          dispatchVectors(id);
           return;
         }
-        int64_t ready = reserve(c, t.tag, t.core, t.unit, now, t.cycles, t.start + t.latency, t.bytes, true, t.sources, t.ports);
+        int64_t ready = reserve(c, t.tag, t.core, t.unit, now, t.cycles, t.start + t.latency, t.bytes, true, t.sources, t.ports, t.localIndex);
         t.phase = Done;
         if (t.unit == Store) {
           t.src = t.core;
@@ -580,8 +691,20 @@ public:
       return *std::max_element(done.begin(), done.end());
     }
     // All initial submissions precede any zero-cycle wakeups.
-    for (Id id = 0; id < Id(tasks.size()); ++id)
+    for (Id id = 0; id < Id(tasks.size());) {
+      auto &t = tasks[id];
+      Id end = id + 1;
+      if (t.vectorIndex >= 0) {
+        // Only consecutive VPU commands sharing the same input ticket may
+        // reorder. A new bundle, a memory operation or a fence ends the window.
+        while (end < Id(tasks.size()) && tasks[end].core == t.core &&
+               tasks[end].vectorIndex >= 0 && tasks[end].deps == t.deps)
+          ++end;
+        t.vectorEnd = end;
+      }
       resume(id);
+      id = end;
+    }
     while (!events.empty()) {
       auto [cycle, order, id] = events.top();
       events.pop();

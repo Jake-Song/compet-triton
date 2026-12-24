@@ -213,8 +213,7 @@ class NPUSimulator:
         except ImportError as exc:
             raise RuntimeError("Build the C++ simulator with make -C mininpu") from exc
         config = self._prepare(grid)
-        config["simulation"] = dict(options.contention(), vpu_pipelining=options.vpu_pipelining,
-                                    sram_access_model=options.sram_access_model)
+        config["simulation"] = options.timing()
         detailed = config.get("pe_dataflow", "throughput") != "throughput"
         if check_bits:
             from ._replay import Replay
@@ -225,12 +224,20 @@ class NPUSimulator:
             if not detailed:
                 raise ValueError("on_pe_update requires output_stationary or weight_stationary")
 
+            if on_pe_update is not None and config["simulation"]["mxu_input_model"] == "cycle":
+                # Numeric verification runs synchronously. User updates use the
+                # actual array clock once DMA and SRAM reservations are known.
+                config["timed_pe"] = lambda *fields: on_pe_update(PEUpdate(*fields))
+
             def observe(*fields):
                 update = PEUpdate(*fields)
                 if check_bits:
                     reference.check_pe(update)
-                if on_pe_update is not None:
+                if on_pe_update is not None and "timed_pe" not in config:
                     on_pe_update(update)
+
+            if not check_bits and "timed_pe" in config:
+                observe = None
 
         try:
             result = _native.run(
@@ -281,6 +288,21 @@ class NPUSimulator:
             link_wait_cycles=s.link_wait,
             noc_bytes=s.link_bytes,
             contention={k: config["simulation"][k] for k in CONTENTION_FIELDS},
+            mxu_input_model=config["simulation"]["mxu_input_model"],
+            dma_access_model=config["simulation"]["dma_access_model"],
+            mxu_sram_read_bytes=s.mxu_sram_read_bytes,
+            mxu_sram_write_bytes=s.mxu_sram_write_bytes,
+            mxu_input_stall_cycles=s.mxu_input_stall_cycles,
+            dma_sram_read_bytes=s.dma_sram_read_bytes,
+            dma_sram_write_bytes=s.dma_sram_write_bytes,
+            dma_fifo_stall_cycles=s.dma_fifo_stall_cycles,
+            vector_forwarding=config["simulation"]["vector_forwarding"],
+            vpu_out_of_order=config["simulation"]["vpu_out_of_order"],
+            vpu_forwarded_bytes=s.vpu_forwarded_bytes,
+            vpu_register_stall_cycles=s.vpu_register_stall_cycles,
+            vpu_queue_stall_cycles=s.vpu_queue_stall_cycles,
+            vpu_scoreboard_stall_cycles=s.vpu_scoreboard_stall_cycles,
+            vpu_reordered_instructions=s.vpu_reordered_instructions,
             sram_access_model=config["simulation"]["sram_access_model"],
             vpu_sram_read_bytes=s.vpu_read_words * 4,
             vpu_sram_write_bytes=s.vpu_write_words * 4,

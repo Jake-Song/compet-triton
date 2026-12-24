@@ -67,6 +67,8 @@ function error(message){
 function workload(){
   const matrix=form.elements.kind.value==="matrix";
   form.elements.outputs.disabled=el("outputs").hidden=!matrix;
+  form.elements.vector_forwarding.disabled=form.elements.sram_access_model.value!=="cycle";
+  form.elements.vpu_out_of_order.disabled=!form.elements.vpu_pipelining.checked;
   const home=form.elements.home;
   home.max=Number(form.elements.cores.value)-1;
   if(Number(home.value)>Number(home.max))home.value=0;
@@ -128,7 +130,7 @@ function record(data,name=title(data)){
 async function simulate(){
   const config={};
   for(const [key,value] of new FormData(form)){
-    config[key]=["kind","tile","flow","sram_access_model"].includes(key)?value:Number(value);
+    config[key]=["kind","tile","flow","sram_access_model","mxu_input_model","dma_access_model"].includes(key)?value:Number(value);
   }
   for(const box of form.querySelectorAll("input[type=checkbox]:enabled"))config[box.name]=box.checked;
   error("");
@@ -152,7 +154,7 @@ async function simulate(){
 
 // A CLI --trace file has no simulator counters. Only derive observable lane
 // statistics, keeping them separate from complete profile reports.
-function traceData({events,critical_path,profile,contention,sramAccessModel,vpuPipelining,vpuCoissued,vpuOverlap}){
+function traceData({events,critical_path,profile,contention,sramAccessModel,mxuInputModel,dmaAccessModel,vectorForwarding,vpuOutOfOrder,vpuPipelining,vpuCoissued,vpuOverlap}){
   critical_path??=profile?.critical_path;
   const units=new Map(), cores=new Set();
   let total=0;
@@ -174,7 +176,7 @@ function traceData({events,critical_path,profile,contention,sramAccessModel,vpuP
   }
   const resources=Array.from(units.values());
   for(const r of resources)r.idle_cycles=total-r.busy_cycles;
-  return {events,raw:true,contention,sramAccessModel,vpuPipelining,vpuCoissued,vpuOverlap,profile:{total_cycles:total,resources,critical_path,cores:Array.from(cores,core=>({core}))}};
+  return {events,raw:true,contention,sramAccessModel,mxuInputModel,dmaAccessModel,vectorForwarding,vpuOutOfOrder,vpuPipelining,vpuCoissued,vpuOverlap,profile:{total_cycles:total,resources,critical_path,cores:Array.from(cores,core=>({core}))}};
 }
 el("open").onclick=()=>el("file").click();
 el("file").onchange=async event=>{
@@ -308,8 +310,14 @@ function renderCounters(d,lanes){
     units.set(e.execution_unit,(units.get(e.execution_unit)??0)+cycles);
   }
   if(units.size)metrics("VPU 계산 합계 (사이클)",[...units]);
+  const sum=field=>d.events.reduce((n,e)=>n+(e[field]||0),0);
+  if(d.mxuInputModel==="cycle"&&d.events.some(e=>e.mxu_ticks?.length))
+    metrics("MXU 입력 공급",[["배열 정지 (cy)",sum("mxu_input_stall_cycles")],
+      ["SRAM 읽기 (B)",sum("mxu_sram_read_bytes")],["SRAM 쓰기 (B)",sum("mxu_sram_write_bytes")]]);
+  if(d.dmaAccessModel==="cycle")
+    metrics("DMA 전송",[["FIFO 대기 (cy)",sum("dma_fifo_stall_cycles")],
+      ["SRAM 읽기 (B)",sum("dma_sram_read_bytes")],["SRAM 쓰기 (B)",sum("dma_sram_write_bytes")]]);
   if(d.sramAccessModel==="cycle"&&d.events.some(e=>e.vpu_groups?.length)){
-    const sum=field=>d.events.reduce((n,e)=>n+(e[field]||0),0);
     metrics("사이클별 VPU SRAM",[
       ["읽기 (B)",sum("vpu_sram_read_bytes")],["쓰기 (B)",sum("vpu_sram_write_bytes")],
       ["입력 대기 (cy)",sum("vpu_input_wait_cycles")],["결과 버퍼 대기 (cy)",sum("vpu_output_stall_cycles")]]);
@@ -319,6 +327,11 @@ function renderCounters(d,lanes){
       ["중첩 합계 (사이클)",d.vpuOverlap]];
     if(d.control?.vpu_issue_width)rows.splice(1,0,["코어당 발행 폭",d.control.vpu_issue_width]);
     metrics("VPU 발행",rows);
+    if(d.vpuOutOfOrder!=null)metrics("VPU 스케줄링",[
+      ["발행 방식",d.vpuOutOfOrder?"비순차":"순차"],["앞서 발행한 명령",sum("vpu_reordered")],
+      ["큐 대기 (cy)",sum("vpu_queue_stall_cycles")],["스코어보드 대기 (cy)",sum("vpu_scoreboard_stall_cycles")],
+      ["직접 전달 (B)",sum("vpu_forwarded_bytes")],["레지스터 대기 (cy)",sum("vpu_register_stall_cycles")]]);
+
   }
   if(!d.raw){
     metrics("VMEM과 입력 큐 (사이클)",[
@@ -446,7 +459,12 @@ function renderArray(issues,pe){
     e.instruction,"시작 "+fmt(e.start_cycle)
   ].filter(Boolean).join(" · "),i));
   function draw(){
-    const e=issues[issue.value], cycle=Number(tick.value), f=peFrame(e,cycle);
+    const e=issues[issue.value], cycle=Number(tick.value), ticks=e.mxu_ticks;
+    const logical=ticks?.length?ticks.indexOf(cycle):cycle;
+    const frame=logical<0?ticks.findLastIndex(t=>t<cycle):logical;
+    const f=peFrame(e,Math.max(0,frame));
+    const pause=ticks?.length&&cycle>ticks.at(-1)?"결과 쓰기":"입력 대기";
+    if(logical<0)f.cell=()=>["bubble","",pause];
     const size=Math.min(24,f.dim), span=v=>Math.max(0,Math.min(f.dim-size,v-Math.floor(size/2)));
     const pos=input=>Number(input.value=Math.max(0,Math.min(f.dim-1,Math.trunc(Number(input.value)))));
     const r=pos(row), c=pos(col), top=span(r), left=span(c);
@@ -460,19 +478,20 @@ function renderArray(issues,pe){
     }
     el("peFlow").textContent=f.dim+" × "+f.dim+" · "+(f.ws?
       "가중치 고정　A →　부분합 ↓":"출력 고정　A →　B ↓");
-    const count=f.t<0?"가중치 이동 "+fmt((f.local+1)*f.cols)+"개":"MAC "+fmt(f.active)+"개";
+    const count=logical<0?pause:f.t<0?"가중치 이동 "+fmt((f.local+1)*f.cols)+"개":"MAC "+fmt(f.active)+"개";
     el("peState").textContent="사이클 "+fmt(cycle)+" / "+fmt(Number(tick.max))+" · "+count;
     el("peShape").textContent="M × N × K = "+e.pe_shape.join(" × ")+" · "+(f.ws?"K":"M")+" "+f.y+
       ", N "+f.x+"에서 시작하는 "+f.rows+" × "+f.cols+" 조각";
     el("peCell").textContent="PE ("+r+", "+c+") · "+f.cell(r,c)[2];
-    el("peNote").textContent="명령 안의 좌표와 사이클은 0부터 셉니다. 뱅크 지연 "+fmt(e.bank_stall_cycles)+
+    el("peNote").textContent=ticks?.length?"명령 내 실제 사이클 · 입력 공급에 따른 배열 정지 "+fmt(e.mxu_input_stall_cycles)+"사이클":
+      "명령 안의 좌표와 사이클은 0부터 셉니다. 뱅크 지연 "+fmt(e.bank_stall_cycles)+
       "사이클은 제외했습니다. "+(size<f.dim?"선택한 PE 주변 "+size+" × "+size+" 영역을 표시합니다. ":"")+
       (f.t<0?"B를 마지막 행부터 위쪽에 주입합니다.":f.ws?"m은 A의 행 번호입니다.":"k는 누산 중인 K축 위치입니다.");
     el("peBack").disabled=cycle===0;el("peNext").disabled=cycle===Number(tick.max);
   }
   issue.onchange=()=>{
     const e=issues[issue.value];
-    tick.max=e.end_cycle-e.start_cycle-e.bank_stall_cycles-1;
+    tick.max=e.end_cycle-e.start_cycle-(e.mxu_ticks?.length?0:e.bank_stall_cycles)-1;
     tick.value=0;row.max=col.max=e.pe_dim-1;draw();
   };
   el("peNext").onclick=()=>{tick.stepUp();draw()};
@@ -545,6 +564,7 @@ function renderPath(profile,index,jump){
 }
 
 const reasons={dma_input:"입력 DMA 완료",output_slot:"출력 슬롯 반환",dma_queue:"DMA 큐 포화",
+  vpu_forward:"벡터 결과 전달",vpu_scoreboard:"스코어보드 포화",vpu_queue:"명령 큐 포화",
   vpu_dependency:"VMEM 데이터 의존성",vpu_pipeline:"VPU 발행 간격",vpu_issue_order:"선행 명령 발행 대기",
   vpu_issue_width:"VPU 발행 폭 제한",resource_busy:"자원 사용 중",bank_conflict:"명령 내부 뱅크 충돌",sram_port:"SRAM 포트 경합",latency:"결과 준비 지연"};
 
@@ -708,11 +728,16 @@ function renderTimeline(d,lanes,peIssues){
       if(v==null)continue;
       const part=add(values,"span",k+" ");add(part,"b",fmt(v));
     }
-    if(e.vpu_groups?.length){
+    if(e.vpu_reordered)add(info,"strong","대기 중인 선행 명령보다 먼저 발행");
+    if(e.vpu_forwarded_bytes)add(info,"div","레지스터에서 직접 전달 "+fmt(e.vpu_forwarded_bytes)+" B");
+    if(e.vpu_groups?.length||e.sram_transfers?.length){
+
       const details=add(info,"details");
-      add(details,"summary","VPU 그룹과 사이클별 SRAM 전송");
-      const group=add(details,"pre","그룹  읽기 요청  계산 시작  쓰기 요청  준비 완료");
-      group.textContent+="\n"+e.vpu_groups.map((row,i)=>[i,...row.map(t=>t+e.start_cycle)].join("      ")).join("\n");
+      add(details,"summary",e.vpu_groups?.length?"VPU 그룹과 사이클별 SRAM 전송":"사이클별 SRAM 전송");
+      if(e.vpu_groups?.length){
+        const group=add(details,"pre","그룹  읽기 요청  계산 시작  쓰기 요청  준비 완료");
+        group.textContent+="\n"+e.vpu_groups.map((row,i)=>[i,...row.map(t=>t+e.start_cycle)].join("      ")).join("\n");
+      }
       const transfers=add(details,"pre","사이클  읽기 (B)  쓰기 (B)");
       transfers.textContent+="\n"+e.sram_transfers.map(([t,r,w])=>[t+e.start_cycle,r*4,w*4].join("      ")).join("\n");
     }

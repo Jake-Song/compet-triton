@@ -5,6 +5,21 @@ from .events import NPUEvent, NPUResourceStats
 
 @dataclass(frozen=True, kw_only=True)
 class _ExecutionStats:
+    mxu_input_model: str = "interval"
+    dma_access_model: str = "interval"
+    mxu_sram_read_bytes: int = 0
+    mxu_sram_write_bytes: int = 0
+    mxu_input_stall_cycles: int = 0
+    dma_sram_read_bytes: int = 0
+    dma_sram_write_bytes: int = 0
+    dma_fifo_stall_cycles: int = 0
+    vector_forwarding: bool = False
+    vpu_out_of_order: bool = False
+    vpu_forwarded_bytes: int = 0
+    vpu_register_stall_cycles: int = 0
+    vpu_queue_stall_cycles: int = 0
+    vpu_scoreboard_stall_cycles: int = 0
+    vpu_reordered_instructions: int = 0
     sram_access_model: str = "interval"
     vpu_sram_read_bytes: int = 0
     vpu_sram_write_bytes: int = 0
@@ -154,6 +169,66 @@ class TileProgramStats(_PEStats):
 @dataclass(frozen=True)
 class GraphStats:
     stages: tuple
+
+    @property
+    def mxu_input_model(self):
+        return self.stages[0].mxu_input_model if self.stages else "interval"
+
+    @property
+    def dma_access_model(self):
+        return self.stages[0].dma_access_model if self.stages else "interval"
+
+    @property
+    def mxu_sram_read_bytes(self):
+        return sum(s.mxu_sram_read_bytes for s in self.stages)
+
+    @property
+    def mxu_sram_write_bytes(self):
+        return sum(s.mxu_sram_write_bytes for s in self.stages)
+
+    @property
+    def mxu_input_stall_cycles(self):
+        return sum(s.mxu_input_stall_cycles for s in self.stages)
+
+    @property
+    def dma_sram_read_bytes(self):
+        return sum(s.dma_sram_read_bytes for s in self.stages)
+
+    @property
+    def dma_sram_write_bytes(self):
+        return sum(s.dma_sram_write_bytes for s in self.stages)
+
+    @property
+    def dma_fifo_stall_cycles(self):
+        return sum(s.dma_fifo_stall_cycles for s in self.stages)
+
+    @property
+    def vector_forwarding(self):
+        return self.stages[0].vector_forwarding if self.stages else False
+
+    @property
+    def vpu_out_of_order(self):
+        return self.stages[0].vpu_out_of_order if self.stages else False
+
+    @property
+    def vpu_forwarded_bytes(self):
+        return sum(s.vpu_forwarded_bytes for s in self.stages)
+
+    @property
+    def vpu_register_stall_cycles(self):
+        return sum(s.vpu_register_stall_cycles for s in self.stages)
+
+    @property
+    def vpu_queue_stall_cycles(self):
+        return sum(s.vpu_queue_stall_cycles for s in self.stages)
+
+    @property
+    def vpu_scoreboard_stall_cycles(self):
+        return sum(s.vpu_scoreboard_stall_cycles for s in self.stages)
+
+    @property
+    def vpu_reordered_instructions(self):
+        return sum(s.vpu_reordered_instructions for s in self.stages)
 
     @property
     def sram_access_model(self):

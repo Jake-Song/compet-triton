@@ -59,15 +59,22 @@ void Machine::linear(const Instruction &i) {
     external = valid ? buf.mutable_data() + start : nullptr;
   }
   if (load) std::fill_n(local, n, d.contains("other") ? d["other"].cast<float>() : 0.f);
-  if (!valid) return;
-  if (load && num(d, "broadcast_row"))
-    std::fill_n(local, n, *external);
-  else if (load)
-    std::copy_n(external, valid, local);
-  else
-    std::copy_n(local, valid, external);
+  if (valid) {
+    if (load && num(d, "broadcast_row"))
+      std::fill_n(local, n, *external);
+    else if (load)
+      std::copy_n(external, valid, local);
+    else
+      std::copy_n(local, valid, external);
+  } else if (!load || !hw.layout.dmaCycle) {
+    return;
+  }
   auto bytes = 4 * valid;
-  auto stall = hw.bankPenalty * contiguous(hw.layout, {i.dst}, valid, load);
+  if (hw.layout.dmaCycle) {
+    clock.dmaTraffic.spill = d.contains("spill_offset");
+    clock.dmaTraffic.add(load, i.dst / 4, load ? n : valid, hw.layout.banks);
+  }
+  auto stall = hw.layout.dmaCycle ? 0 : hw.bankPenalty * contiguous(hw.layout, {i.dst}, valid, load);
   auto cycles = hw.dma(bytes) + stall;
   mark(num(d, "reread") ? "npu.reread" : strval(d, "event"), stall);
   clock.issue(cid, load ? Timing::Load : Timing::Store, cycles, bytes, load ? bytes : 0, true);
@@ -142,6 +149,10 @@ void Machine::pair(const Instruction &i) {
     if (!spans.empty() && spans[0].overlaps(span)) throw Hazard("Overlapping DMA destinations");
     spans.push_back(span);
     auto sw = j ? sb : sa;
+    if (hw.layout.dmaCycle)
+      for (Int y = 0; y < rows; ++y)
+        for (Int x = 0; x < cols; ++x)
+          clock.dmaTraffic.add(true, addr / 4 + y * pitch + column(sw, y, x, pitch), 1, hw.layout.banks);
     auto key = std::make_tuple(name, origin.at(j), num(d, "origin"));
     bool broadcast = i.op == "DMA.MULTICAST" && !shared[j];
     std::vector<float> data(size);
@@ -182,6 +193,10 @@ void Machine::pair(const Instruction &i) {
     ++(j ? stats.bLoads : stats.aLoads);
   }
   auto banks = matrixBanks(hw.layout, sa, sb, i.dst / 4, i.a / 4, m, n, k, bk, bn, hit, num(d, "packed"));
+  if (hw.layout.dmaCycle) {
+    clock.dmaTraffic.paired = true;
+    banks = {};
+  }
   auto work = hw.step(m, n, k, banks, promotion, hit, mask);
   stats.shared += work.shared;
   mark("npu.dma_load_2d", work.write, work.shared + work.multicast, work.reused);
@@ -244,6 +259,10 @@ void Machine::dma(const Instruction &i) {
       stride *= buf.shape(axis);
     }
     live += valid;
+    if (hw.layout.dmaCycle && (load || valid || !explicitTile)) {
+      auto index = load ? idx : idx / shape.back() * pitch + idx % shape.back();
+      clock.dmaTraffic.add(load, addr / 4 + index * words(type), words(type), hw.layout.banks);
+    }
     if (load)
       writeLane(local, idx, type, valid ? buffer.read(offset) : other);
     else if (valid)
@@ -256,6 +275,7 @@ void Machine::dma(const Instruction &i) {
       stats.read += bytes;
       clock.issue(cid, Timing::Load, cycles, bytes, bytes);
     } else {
+      clock.dmaTraffic.bias = true;
       clock.bias(cid, bytes);
     }
   } else {

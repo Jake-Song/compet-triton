@@ -33,13 +33,14 @@ class PortCalendar {
     PortUse use;
   };
   std::vector<Window> windows;
-  // Cycle-mode VPU grants are in words. An interval reservation (e.g. DMA)
+  // Cycle-mode SRAM grants are in words. An interval reservation (e.g. DMA)
   // consumes a whole physical port on each selected bank.
   struct Grant {
-    int64_t words = 0, event = 0;
+    int64_t words = 0, event = 0, command = 0;
   };
   using Cycle = std::array<std::vector<std::pair<int64_t, Grant>>, 2>;
   std::map<int64_t, Cycle> grants;
+  int64_t command = 0;
 
   void retire(int64_t floor) {
     windows.erase(std::remove_if(windows.begin(), windows.end(),
@@ -47,8 +48,8 @@ class PortCalendar {
     grants.erase(grants.begin(), grants.lower_bound(floor));
   }
 
-  // A DMA request arriving after a vector issue must honor its future grants.
-  bool vectorConflict(const BankLayout &layout, const PortUse::Mask &mask, bool write,
+  // A DMA request arriving after a cycle-level issue must honor its future grants.
+  bool grantConflict(const BankLayout &layout, const PortUse::Mask &mask, bool write,
                       int64_t start, int64_t duration, PortDelay &delay) const {
     if (mask.none()) return false;
     auto capacity = (write ? layout.writes : layout.reads) * layout.portWords;
@@ -107,12 +108,12 @@ class PortCalendar {
   }
 
 public:
-  void beginVector(int64_t now) { retire(now); }
+  void beginCommand(int64_t now) { ++command; retire(now); }
 
   // Grant one bank at a time. Previously accepted requests have priority.
   // Return the earliest tick worth retrying if the bank is saturated.
   int64_t grant(const BankLayout &layout, bool write, int64_t tick, int64_t bank,
-                int64_t requested, int64_t event, int64_t &retry) {
+                int64_t requested, int64_t event, int64_t &retry, bool &external) {
     auto capacity = (write ? layout.writes : layout.reads) * layout.portWords;
     if (!layout.contend) return std::min(requested, capacity);
     for (const auto &w : windows) {
@@ -121,14 +122,21 @@ public:
       capacity -= layout.portWords;
       retry = std::min(retry, w.end);
     }
-    if (capacity <= 0) return 0;
+    if (capacity <= 0) {
+      external = true;
+      return 0;
+    }
     auto &slots = grants[tick][write];
     auto pos = std::lower_bound(slots.begin(), slots.end(), bank,
                                 [](const auto &p, int64_t b) { return p.first < b; });
     if (pos == slots.end() || pos->first != bank) pos = slots.emplace(pos, bank, Grant{});
     auto &slot = pos->second;
     auto served = std::min(requested, capacity - slot.words);
+    if (served < std::min(requested, (write ? layout.writes : layout.reads) * layout.portWords) &&
+        (slot.command != command || capacity < (write ? layout.writes : layout.reads) * layout.portWords))
+      external = true;
     if (served) {
+      if (!slot.words) slot.command = command;
       slot.words += served;
       slot.event = event;
     }
@@ -149,8 +157,8 @@ public:
         start = blocked->end - (delay.write ? writeOffset : 0);
         delay.blocker = blocked->event;
       } else if (!grants.empty() &&
-                 (vectorConflict(layout, use.read, false, start, duration, delay) ||
-                  vectorConflict(layout, use.write, true, start + writeOffset, duration, delay))) {
+                 (grantConflict(layout, use.read, false, start, duration, delay) ||
+                  grantConflict(layout, use.write, true, start + writeOffset, duration, delay))) {
         start = delay.cycles - (delay.write ? writeOffset : 0);
       } else break;
     }

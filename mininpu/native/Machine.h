@@ -186,18 +186,37 @@ public:
     // (ready). A WAIT observes its producer and does not add service time.
     std::map<Int, Int> edges;
     for (auto source : e.parents) edges[source] = ready.at(source);
+    for (auto [cycle, source] : e.forwards) edges[source] = std::max(edges[source], cycle);
     auto &last = previous[{id, unit}];
     if (e.issueBlocker) edges[e.issueBlocker] = std::max(edges[e.issueBlocker], e.issueRelease);
     if (!e.pipelined && last && released > e.issue && released <= e.start)
       edges[last] = std::max(edges[last], released);
+    if (e.pipelined) {
+      meta["vpu_queue_stall_cycles"] = e.queueWait;
+      meta["vpu_scoreboard_stall_cycles"] = e.scoreboardWait;
+      meta["vpu_reordered"] = e.reordered;
+    }
     if (e.service) {
       const auto &s = *e.service;
       meta["bank_stall_cycles"] = s.readBank + s.writeBank;
-      meta["vpu_sram_read_bytes"] = 4 * s.readWords;
-      meta["vpu_sram_write_bytes"] = 4 * s.writeWords;
-      meta["vpu_input_wait_cycles"] = s.inputWait;
-      meta["vpu_output_stall_cycles"] = s.outputStall;
-      meta["vpu_compute_cycles"] = s.compute;
+      if (e.unit == T::MXU) {
+        meta["mxu_sram_read_bytes"] = 4 * s.readWords;
+        meta["mxu_sram_write_bytes"] = 4 * s.writeWords;
+        meta["mxu_input_stall_cycles"] = s.inputWait;
+        meta["mxu_ticks"] = py::tuple(py::cast(s.ticks));
+      } else if (e.unit == T::Load || e.unit == T::Store) {
+        meta["dma_sram_read_bytes"] = 4 * s.readWords;
+        meta["dma_sram_write_bytes"] = 4 * s.writeWords;
+        meta["dma_fifo_stall_cycles"] = s.fifoWait;
+      } else {
+        meta["vpu_sram_read_bytes"] = 4 * s.readWords;
+        meta["vpu_sram_write_bytes"] = 4 * s.writeWords;
+        meta["vpu_input_wait_cycles"] = s.inputWait;
+        meta["vpu_output_stall_cycles"] = s.outputStall;
+        meta["vpu_compute_cycles"] = s.compute;
+        meta["vpu_forwarded_bytes"] = s.forwarded;
+        meta["vpu_register_stall_cycles"] = s.registerWait;
+      }
       py::tuple groups(s.groups.size()), transfers(s.transfers.size());
       size_t index = 0;
       for (auto [fetch, compute, write, done] : s.groups)
@@ -278,6 +297,11 @@ inline BankLayout runtimeLayout(const py::dict &cfg) {
   layout.contend = simulationFlag(cfg, "sram_port_contention");
   layout.cycle = cfg.contains("simulation") &&
                  strval(cfg["simulation"].cast<py::dict>(), "sram_access_model") == "cycle";
+  if (cfg.contains("simulation")) {
+    auto options = cfg["simulation"].cast<py::dict>();
+    layout.mxuCycle = strval(options, "mxu_input_model") == "cycle";
+    layout.dmaCycle = strval(options, "dma_access_model") == "cycle";
+  }
   layout.conflicts = simulationFlag(cfg, "sram_bank_conflicts");
   return layout;
 }
@@ -324,7 +348,7 @@ class Machine {
   Hardware hw;
   MatrixEngine clock;
   Timeline timeline;
-  py::object onPEUpdate, onResult;
+  py::object onPEUpdate, onResult, timedPE = py::none();
   Counters stats;
   std::map<string, VectorUnit> vectorUnits;
   bool vectorPipelining = false;

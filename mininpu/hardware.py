@@ -14,8 +14,14 @@ class MXUConfig:
     dim: int = 16
     dataflow: Literal["throughput", "output_stationary", "weight_stationary"] = "throughput"
     mac: Literal["mul_add", "fma"] = "mul_add"
+    a_fifo_depth: int = 2
+    b_fifo_depth: int = 2
 
     def __post_init__(self):
+        for name in ("a_fifo_depth", "b_fifo_depth"):
+            value = getattr(self, name)
+            if type(value) is not int or not 1 <= value <= 2**31 - 1:
+                raise ValueError(f"{name} must be a positive 32-bit integer")
         if self.dataflow not in PE_DATAFLOWS:
             raise ValueError(f"pe_dataflow must be one of {PE_DATAFLOWS}")
         if self.mac not in ("mul_add", "fma"):
@@ -97,13 +103,15 @@ class VPUConfig:
 
 @dataclass(frozen=True)
 class ControlUnitConfig:
-    """In-order vector issue and control timing. Zero capacities mean unbounded in v1."""
+    """Vector issue, dependency tracking and control timing. Zero capacities mean unbounded in v1."""
 
     branch_latency: int = 0
     loop_latency: int = 0
     loop_stack_depth: int = 0
     instruction_capacity: int = 0
     vpu_issue_width: int = 2
+    vpu_queue_depth: int = 8
+    scoreboard_entries: int = 16
 
     def __post_init__(self):
         _check_fields(self)
@@ -125,16 +133,33 @@ class ScalarUnitConfig:
 
 @dataclass(frozen=True)
 class RegisterFileConfig:
-    """Per-core scalar register slots. Zero preserves the unbounded v1 file."""
+    """Per-core scalar slots and optional write-through vector register file."""
 
     scalar_registers: int = 0
+    vector_registers: int = 8
+    vector_register_bytes: int = 512
+    vector_read_ports: int = 2
+    vector_write_ports: int = 1
+    forwarding_latency: int = 0
 
     def __post_init__(self):
         _check_fields(self)
+        if not self.vector_register_bytes or self.vector_register_bytes % 4:
+            raise ValueError("vector_register_bytes must be a positive multiple of 4")
+        if not self.vector_read_ports or not self.vector_write_ports:
+            raise ValueError("vector_read_ports and vector_write_ports must be positive")
 
 
 def normalize_core_config(config):
     """Expand old v1 headers without mutating the image or accepting partial unit tables."""
+    for name, default in (("mxu_a_fifo_depth", 2), ("mxu_b_fifo_depth", 2), ("dma_fifo_depth", 2)):
+        value = config.setdefault(name, default)
+        if type(value) is not int or not 1 <= value <= 2**31 - 1:
+            raise ValueError(f"{name} must be a positive 32-bit integer")
+    for name, default in (("dma_sram_bytes_per_cycle", 64), ("dma_burst_bytes", 256)):
+        value = config.setdefault(name, default)
+        if type(value) is not int or not 4 <= value <= 2**31 - 1 or value % 4:
+            raise ValueError(f"{name} must be a positive 32-bit multiple of 4")
     if "vpu_units" in config:
         table = config["vpu_units"]
         if not isinstance(table, dict) or set(table) != {f.name for f in fields(VPUConfig)}:
@@ -166,6 +191,17 @@ class DMAConfig:
     startup_cycles: int = 100
     channels: int = 1
     queue_depth: int = 0
+    fifo_depth: int = 2
+    sram_bytes_per_cycle: int = 64
+    burst_bytes: int = 256
+
+    def __post_init__(self):
+        for name in ("sram_bytes_per_cycle", "burst_bytes"):
+            value = getattr(self, name)
+            if type(value) is not int or not 4 <= value <= 2**31 - 1 or value % 4:
+                raise ValueError(f"{name} must be a positive 32-bit multiple of 4")
+        if type(self.fifo_depth) is not int or not 1 <= self.fifo_depth <= 2**31 - 1:
+            raise ValueError("fifo_depth must be a positive 32-bit integer")
 
 
 @dataclass(frozen=True)
@@ -270,6 +306,11 @@ _V1_PATHS = {
     "name": "name",
     "num_cores": "num_cores",
     "mxu_dim": "core.mxu.dim",
+    "mxu_a_fifo_depth": "core.mxu.a_fifo_depth",
+    "mxu_b_fifo_depth": "core.mxu.b_fifo_depth",
+    "dma_fifo_depth": "core.dma.fifo_depth",
+    "dma_sram_bytes_per_cycle": "core.dma.sram_bytes_per_cycle",
+    "dma_burst_bytes": "core.dma.burst_bytes",
     "pe_dataflow": "core.mxu.dataflow",
     "pe_mac": "core.mxu.mac",
     "vpu_width": "core.vpu.width",

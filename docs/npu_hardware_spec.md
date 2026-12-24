@@ -35,9 +35,9 @@ NPUHardwareSpec
 |---|---|---|---|
 | 칩 | `name`, `num_cores` | `minitpu-mxu-v1`, 1코어 | [NPUHardwareSpec](../mininpu/hardware.py) |
 | 코어 | `core.mxu` | 16×16, 처리량 모드 | [MXUConfig](../mininpu/hardware.py) |
-| 코어 | `core.control` | VPU 발행 폭 2, 분기·루프 지연 0, 용량 제한 없음 | [ControlUnitConfig](../mininpu/hardware.py) |
+| 코어 | `core.control` | VPU 발행 폭 2, 큐 8칸, 스코어보드 16칸, 분기·루프 지연 0 | [ControlUnitConfig](../mininpu/hardware.py) |
 | 코어 | `core.scalar` | ALU·곱셈·나눗셈 지연 0 | [ScalarUnitConfig](../mininpu/hardware.py) |
-| 코어 | `core.register_file` | 스칼라 레지스터 수 제한 없음 | [RegisterFileConfig](../mininpu/hardware.py) |
+| 코어 | `core.register_file` | 스칼라 레지스터 수 제한 없음, 벡터 8개 × 512 B | [RegisterFileConfig](../mininpu/hardware.py) |
 | 코어 | `core.vpu` | 6종 각각 128레인 × 1개, 지연·발행 간격 각 1사이클 | [VPUConfig](../mininpu/hardware.py) |
 | 코어 | `core.vmem` | 64 KiB, 뱅크 구간 모델에서 충돌당 4사이클 | [VMEMConfig](../mininpu/hardware.py) |
 | 코어 | `core.vmem.layout` | 32뱅크, 읽기·쓰기 각 1포트, 16레인 | [NPUSRAMConfig](../mininpu/sram.py) |
@@ -63,6 +63,11 @@ NPUHardwareSpec
 
 r과 c는 현재 조각에서 사용하는 행과 열 수다. 출력 고정은 M과 N, 가중치 고정은 K와 N을 분할한다.
 각 조각은 순차 실행한다. 표의 시간에는 메모리 대기가 포함되지 않는다.
+
+`core.mxu.a_fifo_depth`와 `b_fifo_depth`는 각각 기본 2이며 양의 정수다. 한 칸은 배열 한 틱에 해당 입력 가장자리에서 주입할 유효 워드를 담는다.
+[사이클 모델](../mininpu/native/LocalMemory.h)은 피치와 XOR 배치를 반영해 A와 B를 미리 읽고, 해당 틱에 두 입력이 준비되면 배열을 한 번 전진시킨다. 하나라도 늦으면 배열 전체가 멈춘다.
+가중치 고정에서는 B 적재도 같은 규칙을 따른다. 처리량 모드의 사이클 모델은 M과 N을 배열 크기로 분할하고 조각마다 시차 없이 K번 주입하므로 경계 조각에 빈 레인이 생길 수 있다.
+누산 명령은 기존 누산기 값을 먼저 읽고, 모든 조각이 끝나면 결과를 쓴다. `MXU.ZERO`는 쓰기만 수행한다.
 
 `core.mxu.mac="mul_add"`는 곱셈과 덧셈을 따로 반올림한다. `"fma"`는 한 번 반올림한다.
 표준 GEMM은 K 타일마다 FP32 부분합을 계산해 기존 누산기에 더한다.
@@ -99,14 +104,14 @@ Split-K는 코어별 부분합을 첫 코어에 모아 합산하고 후처리와
 #### 코어별 명령 발행과 결과 준비
 
 [실행기](../mininpu/native/Units.h)가 명령별 처리 시간을 계산하고 [발행기](../mininpu/native/VectorPipeline.h)가 여섯 종류의 유닛별로 다음 발행 가능 시각을 관리한다.
-한 사이클에 `core.control.vpu_issue_width`개까지 명령 순서대로 발행한다. 앞선 명령이 대기하면 뒤의 명령도 기다린다.
+한 사이클에 `core.control.vpu_issue_width`개까지 발행한다. 기본은 프로그램 순서다. `vpu_out_of_order=True`이면 큐에서 준비된 독립 명령이 먼저 발행될 수 있다.
 `count`개 유닛은 한 명령의 그룹을 나눠 처리한다. 명령을 추가로 받는 슬롯 수는 발행 폭이 정한다.
 
 아래는 기본 구간 모델의 규칙이다. [사이클 모델](npu_simulation_options_spec.md#sram-cycle)에서는 발행 후에 입력 공급, 계산과 결과 쓰기가 단계별로 진행된다.
 
 - 다른 종류의 유닛은 VMEM 의존성과 포트 여유가 허용하면 같은 사이클에 시작한다.
 - 같은 종류는 첫 명령을 시작하고 `그룹 수 × initiation_interval + 축약 트리 지연 + 뱅크 지연` 후 다음 독립 명령을 받을 수 있다. 예를 들어 지연 8, 발행 간격 2인 SFU가 두 그룹을 받으면 결과는 10사이클 뒤에 준비되고 다음 명령은 4사이클 뒤부터 받을 수 있다.
-- 실제 VMEM 바이트 범위가 일부라도 겹치고 한쪽이 쓰기이면 선행 명령 완료를 기다린다. 쓰기 후 읽기(RAW), 읽기 후 쓰기(WAR), 쓰기 후 쓰기(WAW)에 적용한다. 두 명령이 같은 입력을 읽을 때는 포트 제약만 남는다. 중간 결과 전달은 모델링하지 않는다.
+- 실제 VMEM 바이트 범위가 일부라도 겹치고 한쪽이 쓰기이면 선행 명령 완료를 기다린다. 쓰기 후 읽기(RAW), 읽기 후 쓰기(WAR), 쓰기 후 쓰기(WAW)에 적용한다. 두 명령이 같은 입력을 읽을 때는 포트 제약만 남는다. 사이클 모델에서는 벡터 레지스터를 통한 RAW 전달도 선택할 수 있다.
 - 포트 경합을 켜면 명령 시작부터 읽기 포트를, 시작 후 `latency − 1`부터 쓰기 포트를 예약한다. 각 구간 길이는 `명령 처리 시간 − latency + 1`이다. 두 구간 중 한쪽이라도 포트가 부족하면 명령 시작을 늦춘다. 그룹 사이의 빈 사이클도 예약 구간에 포함한다.
 
 적용 범위는 벡터 커널의 같은 VLIW 번들과 명시적 타일의 연속 VPU 명령이다. 번들 경계와 명시적 타일의 후속 동기 명령은 먼저 시작한 명령 중 가장 늦게 끝나는 결과까지 기다린다.
@@ -136,10 +141,10 @@ Split-K는 코어별 부분합을 첫 코어에 모아 합산하고 후처리와
 | `read_latency` | 1 | 읽기 요청을 처리한 뒤 데이터가 도착하기까지의 사이클 |
 | `write_latency` | 1 | 쓰기 요청을 처리한 뒤 결과를 읽을 수 있기까지의 사이클 |
 
-뱅크 수, 방향별 포트 수와 `lanes`는 1~256이다. 포트 폭과 읽기·쓰기 지연은 VPU 사이클 모델에 적용하며 지연은 양의 32비트 정수다.
+뱅크 수, 방향별 포트 수와 `lanes`는 1~256이다. 포트 폭과 읽기·쓰기 지연은 MXU·VPU·DMA의 사이클 모델에 적용하며 지연은 양의 32비트 정수다.
 포트 폭을 늘려도 주소를 뱅크에 배정하는 단위는 4 B다. 각 뱅크가 한 사이클에 처리할 워드 수는 방향별로 `포트 수 × port_width_bytes / 4`다. 읽기와 쓰기는 독립적이다.
 
-GEMM과 벡터는 같은 배치를 사용한다. GEMM은 A와 B를 함께 읽는 표본으로, 벡터는 연속 접근 그룹으로 [뱅크 충돌](../mininpu/native/BankLayout.h)을 계산한다.
+GEMM과 벡터는 같은 배치를 사용한다. 구간 모델에서 GEMM은 A와 B를 함께 읽는 표본으로, 벡터는 연속 접근 그룹으로 [뱅크 충돌](../mininpu/native/BankLayout.h)을 계산한다.
 VPU 사이클 모델에서는 [메모리 요청 처리기](../mininpu/native/VectorMemory.h)가 실제 레인 주소로 그룹별 뱅크 요청을 만든다. 이때 `bank_conflict_penalty`를 더하지 않는다.
 서로 다른 명령의 [포트 예약](../mininpu/native/Ports.h)은 별도로 계산한다. 두 계산은 [실행 옵션](npu_simulation_options_spec.md)에서 독립적으로 선택한다.
 
@@ -162,16 +167,23 @@ FP16/BF16 입력은 VMEM에서 확장된다. 전송량 절감만으로 VMEM 사�
 | `core.dma.queue_depth` | 0 | 코어당 미완료 비동기 입력 요청 한도. 0이면 무제한 |
 | `core.dma.bytes_per_cycle` | 64 | 로컬 전송 채널 대역폭 |
 | `core.dma.startup_cycles` | 100 | 시작 지연 |
+| `core.dma.fifo_depth` | 2 | 채널에서 동시에 응답을 기다릴 수 있는 SRAM 전송 수. 양의 정수 |
+| `core.dma.sram_bytes_per_cycle` | 64 | 채널당 한 사이클에 SRAM에 요청할 수 있는 바이트 수. 4의 양의 배수 |
+| `core.dma.burst_bytes` | 256 | SRAM 버스트 크기. 4의 양의 배수이며 다음 버스트는 앞선 응답을 모두 받은 뒤 시작 |
 
 [일반 DMA](../mininpu/native/Memory.h)는 0보다 큰 전송에 `startup_cycles + ceil(바이트 / bytes_per_cycle)`을 기본으로 쓴다.
 GEMM의 A/B 비동기 입력에 HBM 직접 전송이 포함되면 시작 지연은 요청 수락부터 결과 준비까지의 하한이다.
 결과 준비 전에 채널이 비면 다음 전송을 시작할 수 있다. 벡터는 유효 원소만, 패딩한 GEMM은 패딩을 포함한 타일 크기로 계산한다.
+
+사이클 모델에서는 채널 대역폭과 SRAM 대역폭을 함께 적용한다. 마스크로 건너뛴 HBM 읽기에도 VMEM 채움 쓰기가 발생할 수 있다. 입력 슬롯을 여러 개 사용하는 기존 바이너리는 다음 타일의 DMA와 현재 타일의 계산을 겹칠 수 있다. 명령별 FIFO 깊이와 타일 슬롯 수는 독립적이다.
 
 ### 2.5 제어 유닛, 스칼라 연산기와 레지스터 파일
 
 | 구성요소 | 필드 | 동작 |
 |---|---|---|
 | `control` | `vpu_issue_width` | 코어당 한 사이클에 발행 가능한 VPU 명령 수다. 기본 2이며 양의 정수다. 1로 설정해도 서로 다른 사이클에 발행한 명령은 겹칠 수 있다. |
+| `control` | `vpu_queue_depth` | 발행 대기 명령 수. 기본 8이며 0은 무제한이다. 발행 다음 사이클에 빈자리가 생긴다. |
+| `control` | `scoreboard_entries` | 발행 후 결과 준비를 기다리는 명령 수. 기본 16이며 0은 무제한이다. |
 | `control` | `branch_latency` | `BR`을 실행할 때 분기 결과에 관계없이 한 번 부과한다. |
 | `control` | `loop_latency` | `LOOP` 진입과 `ENDLOOP` 실행마다 부과한다. 반복 횟수가 K이면 총 K+1번이다. |
 | `control` | `loop_stack_depth` | 동시에 중첩할 수 있는 ISA 루프 수다. |
@@ -179,9 +191,12 @@ GEMM의 A/B 비동기 입력에 HBM 직접 전송이 포함되면 시작 지연�
 | `scalar` | `alu_latency` | 레지스터 이동, 프로그램 번호, 비교, 주소 계산 등 일반 스칼라 명령의 시간이다. |
 | `scalar` | `mul_latency`, `div_latency` | 스칼라 `MUL`과 `DIV`·`REM`의 시간이다. |
 | `register_file` | `scalar_registers` | 코어별 스칼라 레지스터 슬롯 수다. 번호는 0부터 시작한다. |
+| `register_file` | `vector_registers`, `vector_register_bytes` | 기본 8개, 각 512 B. 개수 0은 전달을 끈다. 크기는 4의 양의 배수다. |
+| `register_file` | `vector_read_ports`, `vector_write_ports` | 기본 읽기 2개, 쓰기 1개. 각 포트는 한 사이클에 레지스터 하나를 처리한다. |
+| `register_file` | `forwarding_latency` | 마지막 레지스터 쓰기부터 소비자가 읽을 때까지 추가 지연. 기본 0사이클 |
 
-`vpu_issue_width`를 제외한 표의 필드는 기본값이 0이다. 지연 0은 별도 사이클을 부과하지 않고, 용량 0은 한도를 두지 않는다.
-양의 지연을 주면 [명령 실행기](../mininpu/native/Machine.cpp)는 해당 코어에서 명령 완료를 기다린다. 타임라인의 `CONTROL`과 `SCALAR`가 이 시간을 나타낸다. `CTRL`은 기존 DMA·출력 대기 구간이다.
+별도 기본값을 표기하지 않은 필드는 0이다. 스칼라 레지스터 수, 명령 용량과 루프 깊이의 0은 무제한이다.
+분기·루프·스칼라 연산에 양의 지연을 주면 [명령 실행기](../mininpu/native/Machine.cpp)는 해당 코어에서 명령 완료를 기다린다. 타임라인의 `CONTROL`과 `SCALAR`가 이 시간을 나타낸다. `CTRL`은 기존 DMA·출력 대기 구간이다.
 [ISA 검증기](../mininpu/isa.py)는 정적 명령 수, 루프 깊이, 스칼라 레지스터 번호를 검사한다. 하드웨어를 바꿔 재실행할 때도 한도를 검사한다.
 한도를 초과하면 오류를 보고한다. 레지스터 재할당이나 자동 스필은 지원하지 않는다. 실행 중 반복 횟수까지 세는 `NPUSimulationOptions.max_steps`는 별도 안전 한도다.
 
@@ -373,11 +388,11 @@ for width, latency, count in [(128, 1, 1), (16, 12, 1), (16, 12, 2)]:
 ### 시간 모델의 적용 범위
 
 정적 GEMM 비용과 기본 옵션의 ISA 실행은 [같은 시간 모델](../mininpu/native/Hardware.h)을 사용한다.
-두 값의 일치는 구현의 일관성을 확인한다. MXU의 SRAM 접근은 [대표 접근 표본](../mininpu/native/BankLayout.h)과 [명령 구간 예약](../mininpu/native/Ports.h)을 사용하며, 사이클별 데이터 공급에 따라 PE를 정지시키지 않는다.
+두 값의 일치는 구현의 일관성을 확인한다. 기본 구간 모델에서 MXU의 SRAM 접근은 [대표 접근 표본](../mininpu/native/BankLayout.h)과 [명령 구간 예약](../mininpu/native/Ports.h)을 사용하며, 사이클별 데이터 공급에 따라 PE를 정지시키지 않는다.
 예를 들어 4×4 출력 고정 배열, M=N=4, K=256, 한 타일, XOR 끔, 4뱅크, 읽기 1·쓰기 8포트, 포트 경합 켬에서 MXU 점유 시간은 322사이클이다.
-포트당 4 B/사이클이고 모든 입력을 MXU 실행 중 VMEM에서 읽는다고 가정하면 최소 512사이클이 필요하다. 이 구성에서는 현재 모델이 공급 제약을 과소평가한다.
+포트당 4 B/사이클이고 모든 입력을 MXU 실행 중 VMEM에서 읽는다고 가정하면 최소 512사이클이 필요하다. 같은 바이너리에서 [사이클 모델](../tests/test_npu_sram_cycle.py)의 MXU 명령은 누산기 읽기 4, 배열 전진 262, 입력 대기 257, 결과 쓰기 1로 총 524사이클이다. 별도의 초기화 명령은 1사이클이다.
 
-HBM 행·뱅크 타이밍, 메시의 유한 버퍼와 흐름 제어, 명령 인출·디코드 비용, 레지스터 포트 경합, 유한한 동기화 자원은 모델링하지 않는다.
+HBM 행·뱅크 타이밍, 메시의 유한 버퍼와 흐름 제어, 명령 인출·디코드 비용, 스칼라 레지스터 포트 경합, 유한한 동기화 자원은 모델링하지 않는다.
 하드웨어 명세의 변경은 [공통 설정 테스트](../tests/test_npu_target.py)와 [웹 프로파일러 테스트](../tests/test_web_profiler.py)에서 확인한다.
 
 ```bash

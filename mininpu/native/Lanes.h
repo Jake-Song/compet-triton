@@ -128,8 +128,10 @@ struct Operand {
   Shape shape;
   Type type = Type::F32;
   VectorTraffic *traffic = nullptr;
-  Int wordBase = 0;
+  Int wordBase = 0, dmaBanks = 0;
+  DMATraffic *dma = nullptr;
   Number at(Int index) const {
+    if (dma) dma->add(false, wordBase + index * words(type), words(type), dmaBanks);
     if (traffic) traffic->read(wordBase + index * words(type), words(type));
     return data ? readLane(data, index, type) : constant;
   }

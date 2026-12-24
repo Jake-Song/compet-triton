@@ -42,7 +42,7 @@ Transformer 추론을 목표로 행렬곱·벡터·명시적 타일이 [하나�
 같은 `chip = mt.NPUHardwareSpec()`을 PyTorch와 행렬곱에는 `hw=chip`, DSL에는 `npu_config=chip`으로 전달하세요.
 [컴파일 정책](minitriton/npu/target.py)은 `mt.NPUTargetConfig(hardware=chip, policy=mt.NPUCompilerPolicy(tile_elems=128))`로 지정합니다.
 [실행 옵션](mininpu/options.py)은 `simulation=mt.NPUSimulationOptions(trace=True)`로 실행할 때 전달합니다. 같은 바이너리에서 HBM 포트, NoC 링크, 명령 내부 SRAM 뱅크 충돌과 유닛 간 SRAM 포트 경합을 각각 켜거나 끌 수 있습니다. 기본값은 모두 켜짐입니다.
-VPU의 SRAM 공급과 결과 쓰기를 사이클별로 확인하려면 `mt.NPUSimulationOptions(sram_access_model="cycle", trace=True)`를 사용하세요. 기본값 `"interval"`은 기존 구간 모델입니다. [두 방식의 차이와 FlashAttention 실험](docs/npu_simulation_options_spec.md#sram-cycle)을 확인할 수 있습니다.
+MXU·VPU·DMA가 SRAM 포트를 함께 사용하는 과정을 사이클별로 확인하려면 `mt.NPUSimulationOptions(sram_access_model="cycle", trace=True)`를 사용하세요. 기본값 `"interval"`은 기존 구간 모델입니다. [두 방식의 차이와 FlashAttention 실험](docs/npu_simulation_options_spec.md#sram-cycle)을 확인할 수 있습니다.
 기존 `mt.NPUMatMulHWConfig`와 개별 키워드 인자도 사용할 수 있습니다.
 
 | 작성 대상 | 진입점 | 컴파일 경로 |
@@ -180,7 +180,9 @@ HBM 전송량은 160 KiB로 유지됩니다. **경합 시뮬레이션**에서 �
 - **PE 배열**에서는 출력 고정 또는 가중치 고정 모드의 MXU 명령을 사이클별로 살펴볼 수 있습니다.
   **입력 재사용 자동 튜닝**은 타일과 스테이지 설정을 유지하고 재사용 후보를 최대 3개 실행합니다.
 - 웹에서 실행할 수 있는 연산은 행렬곱과 ReLU(`M, N, K` 각각 1~256), 벡터 덧셈과 `exp(x) + abs(y)`(길이 1~32,768)입니다.
-- **벡터 연산 → VPU SRAM 접근 → 사이클별**을 선택하고 실행하세요. 타임라인의 VPU 막대를 누른 뒤 **VPU 그룹과 사이클별 SRAM 전송**을 열면 그룹별 입력 요청, 계산 시작, 쓰기 요청과 결과 준비 시각이 표시됩니다.
+- **SRAM 접근 → 사이클별**을 선택하고 실행하세요. 타임라인의 VPU 막대를 누른 뒤 **VPU 그룹과 사이클별 SRAM 전송**을 열면 그룹별 입력 요청, 계산 시작, 쓰기 요청과 결과 준비 시각이 표시됩니다.
+- **행렬곱**에서 MXU 입력을 사이클별로 설정하면 PE 배열에서 입력 대기와 실제 연산 시각을 확인할 수 있습니다. A와 B의 FIFO 깊이를 각각 바꿔 비교해 보세요.
+- **벡터 연산**의 **벡터 결과 전달**과 **VPU 비순차 발행**은 독립적으로 선택합니다. Python에서는 `mt.NPUSimulationOptions(sram_access_model="cycle", vector_forwarding=True, vpu_out_of_order=True)`로 함께 켭니다.
 - **벡터 연산**에서 `exp(x) + abs(y)`를 선택하고 읽기·쓰기 포트를 각각 2개로 설정하면 SFU와 FP ALU의 동시 발행을 확인할 수 있습니다. **VPU 발행 폭**을 1로 바꿔 비교해 보세요.
   [로컬 서버](minitriton/profiler.py)는 고정 시드로 입력을 생성하고 C++ 시뮬레이터의 결과를 NumPy와 대조합니다.
 - 다른 커널은 아래의 `mt.write_npu_timeline`으로 저장한 HTML을 **열기**로 불러오세요.

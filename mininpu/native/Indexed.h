@@ -69,6 +69,13 @@ void Machine::indexed(const Instruction &i) {
   Shape sources;
   auto args = operands(i, shape, arity, sources);
   IndexMap locate(d, shape, buffer.array.size(), args[0]);
+  if (hw.layout.dmaCycle) {
+    for (auto &arg : args) {
+      if (!arg.data) continue;
+      arg.dma = &clock.dmaTraffic;
+      arg.dmaBanks = hw.layout.banks;
+    }
+  }
   bool scalar = num(d, "scalar_result");
   if (scalar && count != 1) throw std::invalid_argument("Invalid scalar destination");
   auto dst = (load || atomic) && !scalar ? view(cid, i.dst, count * words(type), true) : nullptr;
@@ -96,7 +103,9 @@ void Machine::indexed(const Instruction &i) {
     if (dst) writeLane(dst, j, type, result);
     if (scalar) core().regs[i.dst] = result;
   }
-  if (!live) return;
+  if (!live && !hw.layout.dmaCycle) return;
+  if (dst && hw.layout.dmaCycle)
+    clock.dmaTraffic.add(true, i.dst / 4, count * words(type), hw.layout.banks);
   Int bytes = live * byteWidth(type);
   if (load || atomic) {
     mark(atomic ? "npu.atomic_read" : "npu.dma_gather");
@@ -150,6 +159,8 @@ void Machine::blocked(const Instruction &i) {
       }
       address += Number(pos) * strides[k];
     }
+    if (hw.layout.dmaCycle && (valid || load))
+      clock.dmaTraffic.add(load, i.dst / 4 + lane * words(type), words(type), hw.layout.banks);
     if (!valid) {
       if (load) writeLane(local, lane, type, num(d, "nan") ? NAN : 0);
       continue;
@@ -160,7 +171,7 @@ void Machine::blocked(const Instruction &i) {
     else buffer.write(Int(address), readLane(local, lane, type));
     ++live;
   }
-  if (!live) return;
+  if (!live && !(load && hw.layout.dmaCycle)) return;
   Int bytes = live * byteWidth(type);
   mark(load ? "npu.dma_load_block" : "npu.dma_store_block");
   if (load) {

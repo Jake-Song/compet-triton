@@ -50,9 +50,15 @@ def simulate(config: dict) -> dict:
     matrix = config["kind"] == "matrix"
     fields = _COMMON | (_MATRIX if matrix else _VECTOR)
     optional = _MEMORY | _MESH | dict(fabric=(False, True)) | (dict(outputs=(1, 2, 3)) if matrix else _DEVICE)
-    if not matrix:
-        optional.update(sram_access_model=("interval", "cycle"), port_width_bytes=(4, 8, 16),
-                        read_latency=range(1, 17), write_latency=range(1, 17))
+    optional.update(sram_access_model=("interval", "cycle"), port_width_bytes=(4, 8, 16),
+                    read_latency=range(1, 17), write_latency=range(1, 17),
+                    dma_access_model=("inherit", "interval", "cycle"), dma_fifo_depth=range(1, 17))
+    if matrix:
+        optional.update(mxu_input_model=("inherit", "interval", "cycle"), a_fifo_depth=range(1, 17),
+                        b_fifo_depth=range(1, 17))
+    else:
+        optional.update(vector_forwarding=(False, True), vpu_out_of_order=(False, True),
+                        vector_registers=range(65), vpu_queue_depth=range(1, 33), scoreboard_entries=range(1, 33))
         optional.update(vpu_issue_width=(1, 2, 4), vpu_pipelining=(False, True), parallel_math=(False, True))
     optional.update({name: (False, True) for name in CONTENTION_FIELDS})
     fields.update({k: v for k, v in optional.items() if k in config})
@@ -72,7 +78,15 @@ def simulate(config: dict) -> dict:
                          hop_cycles=config.get("hop", 2)),
     )
     # Older reports had one switch for the fabric and one for SRAM ports.
+    def model(name):
+        value = config.get(name)
+        return None if value == "inherit" else value
+
     simulation = mt.NPUSimulationOptions(
+        mxu_input_model=model("mxu_input_model"),
+        dma_access_model=model("dma_access_model"),
+        vector_forwarding=config.get("vector_forwarding", False),
+        vpu_out_of_order=config.get("vpu_out_of_order", False),
         trace=True,
         sram_access_model=config.get("sram_access_model", "interval"),
         vpu_pipelining=config.get("vpu_pipelining", True),
@@ -81,14 +95,19 @@ def simulate(config: dict) -> dict:
         sram_bank_conflicts=config.get("sram_bank_conflicts", True),
         sram_port_contention=config.get("sram_port_contention", config.get("contention", True)),
     )
-    dma = mt.DMAConfig(channels=config["channels"], bytes_per_cycle=config["bandwidth"],
+    dma = mt.DMAConfig(fifo_depth=config.get("dma_fifo_depth", 2), channels=config["channels"], bytes_per_cycle=config["bandwidth"],
                        queue_depth=config.get("queue", 3), startup_cycles=config.get("startup", mt.DMAConfig.startup_cycles))
     layout = mt.NPUSRAMConfig(banks=config.get("banks", 32), read_ports=config.get("reads", 1),
                               write_ports=config.get("writes", 1), port_width_bytes=config.get("port_width_bytes", 4),
                               read_latency=config.get("read_latency", 1), write_latency=config.get("write_latency", 1))
-    mxu = mt.MXUConfig(dim=config["dim"], dataflow=config["flow"]) if matrix else mt.MXUConfig()
-    control = mt.ControlUnitConfig(vpu_issue_width=config.get("vpu_issue_width", 2))
-    core = mt.NPUCoreConfig(dma=dma, vmem=mt.VMEMConfig(layout=layout), mxu=mxu, control=control)
+    mxu = mt.MXUConfig(dim=config["dim"], dataflow=config["flow"], a_fifo_depth=config.get("a_fifo_depth", 2),
+                       b_fifo_depth=config.get("b_fifo_depth", 2)) if matrix else mt.MXUConfig()
+    control = mt.ControlUnitConfig(vpu_issue_width=config.get("vpu_issue_width", 2),
+                                   vpu_queue_depth=config.get("vpu_queue_depth", 8),
+                                   scoreboard_entries=config.get("scoreboard_entries", 16))
+    registers = mt.RegisterFileConfig(vector_registers=config.get("vector_registers", 8))
+    core = mt.NPUCoreConfig(dma=dma, vmem=mt.VMEMConfig(layout=layout), mxu=mxu, control=control,
+                            register_file=registers)
     hw = mt.NPUHardwareSpec(num_cores=cores, core=core, fabric=fabric)
     if matrix:
         m, n, k = config["m"], config["n"], config["k"]

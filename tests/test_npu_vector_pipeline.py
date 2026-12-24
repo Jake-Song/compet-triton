@@ -153,3 +153,88 @@ def test_issue_configuration_validation():
             hardware(width=bad)
     with pytest.raises(ValueError, match="vpu_pipelining"):
         mt.NPUSimulationOptions(vpu_pipelining=1)
+
+
+def test_ready_first_issue_queue_and_scoreboard():
+    ops = EXP, ("ADD", 96, 64, 32), FMA, ("ADD", 192, 96, 160)
+    opts = replace(ISOLATED, vpu_out_of_order=True)
+    stats = run(*ops, options=opts)
+    assert [(e.pc, e.start_cycle) for e in stats.timeline] == [(0, 0), (2, 0), (1, 8), (3, 11)]
+    assert stats.vpu_reordered_instructions == sum(e.vpu_reordered for e in stats.timeline) == 1
+    assert stats.total_cycles == 14 < run(*ops).total_cycles
+    assert run(*ops, options=replace(opts, trace=False)) == stats
+
+    def limited(**values):
+        chip = hardware()
+        core = replace(chip.core, control=replace(chip.core.control, **values))
+        result = run(*ops, chip=replace(chip, core=core), options=opts)
+        assert sum(s.end_cycle - s.start_cycle for s in critical_path(result.timeline)) == result.total_cycles
+        return result
+
+    assert limited(vpu_queue_depth=0, scoreboard_entries=0) == stats
+    shallow = limited(vpu_queue_depth=1)
+    assert shallow.vpu_reordered_instructions == shallow.vpu_coissued_instructions == 0
+    assert shallow.vpu_queue_stall_cycles == 1 + 9 + 10
+    assert shallow.timeline[2].stall_reason == "vpu_queue"
+    serial = limited(scoreboard_entries=1)
+    assert not serial.vpu_overlap_cycles
+    assert serial.timeline[2].stall_reason == "vpu_scoreboard"
+    assert serial.vpu_scoreboard_stall_cycles == 3
+
+
+@pytest.mark.parametrize("younger", [
+    ("FMA", 160, 108, 0, 0),  # RAW with the last word of the waiting ADD
+    ("FMA", 44, 0, 0, 0),     # WAR
+    ("FMA", 108, 0, 0, 0),    # WAW
+])
+def test_ready_first_issue_protects_unissued_operands(younger):
+    opts = replace(ISOLATED, vpu_out_of_order=True)
+    for last in [(younger,), (("FENCE",), FMA)]:
+        stats = run(EXP, ("ADD", 96, 64, 32), *last, options=opts)
+        assert [e.pc for e in stats.timeline[:2]] == [0, 1]
+        assert stats.timeline[-1].start_cycle >= stats.timeline[1].ready_cycle
+        assert not stats.vpu_reordered_instructions
+
+
+def test_register_forwarding_visibility_eviction_and_barrier():
+    opts = replace(ISOLATED, sram_access_model="cycle", vector_forwarding=True)
+    use = ("ADD", 96, 64, 32)
+
+    def execute(*ops, **values):
+        chip = hardware()
+        core = replace(chip.core, register_file=mt.RegisterFileConfig(**values))
+        return run(*ops, chip=replace(chip, core=core), options=opts)
+
+    stats = execute(EXP, use)
+    exp, add = stats.timeline
+    assert add.start_cycle == exp.ready_cycle - 1 and add.stall_reason == "vpu_forward"
+    assert add.dependency_cycles == (add.start_cycle,)
+    assert stats.vpu_forwarded_bytes == 16 and add.vpu_sram_read_bytes == 16
+    assert stats.vpu_sram_write_bytes == 32
+    assert execute(EXP, use, forwarding_latency=2).vpu_forwarded_bytes == 0
+    assert execute(EXP, use, vector_registers=0).vpu_forwarded_bytes == 0
+    assert execute(EXP, FMA, use, vector_registers=1).vpu_forwarded_bytes == 0
+    assert execute(EXP, ("FENCE",), use).vpu_forwarded_bytes == 0
+    assert execute(EXP, use, vector_register_bytes=4, vector_registers=3).vpu_forwarded_bytes == 0
+
+
+def test_two_forwarded_inputs_keep_both_edges_and_use_register_ports():
+    opts = replace(ISOLATED, sram_access_model="cycle", vector_forwarding=True)
+    chip = hardware(vpu=replace(UNITS, fp_alu=replace(UNITS.fp_alu, latency=8)))
+    layout = mt.NPUSRAMConfig(write_latency=5)
+    core = replace(chip.core, vmem=mt.VMEMConfig(layout=layout))
+    ops = EXP, ADD, ("FMA", 160, 64, 96, 64)
+
+    def execute(ports):
+        regs = mt.RegisterFileConfig(vector_write_ports=2, vector_read_ports=ports)
+        return run(*ops, chip=replace(chip, core=replace(core, register_file=regs)), options=opts)
+
+    fast = execute(2)
+    first, second, use = fast.timeline
+    assert use.start_cycle < min(first.ready_cycle, second.ready_cycle)
+    assert use.dependency_ids == (first.event_id, second.event_id)
+    assert use.dependency_cycles == (9, 9)
+    assert use.vpu_forwarded_bytes == 48 and use.vpu_sram_read_bytes == 0
+    slow = execute(1)
+    assert slow.vpu_register_stall_cycles == 1
+    assert slow.total_cycles == fast.total_cycles + 1
