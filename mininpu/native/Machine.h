@@ -125,6 +125,12 @@ public:
     case T::VPU:
       unit = "VPU";
       break;
+    case T::Scalar:
+      unit = "SCALAR";
+      break;
+    case T::Control:
+      unit = "CONTROL";
+      break;
     case T::InputWait:
       unit = "CTRL";
       opcode = "npu.wait";
@@ -160,6 +166,7 @@ public:
     if (!trace) return;
     auto meta = py::dict(metadata.at(e.tag).attr("copy")());
     string name = meta.attr("pop")("opcode").cast<string>();
+    if (e.unit == T::VPU && !meta.contains("execution_unit")) meta["execution_unit"] = "fp_alu";
     if (e.unit == T::VPU && name == "npu.reduce") meta.attr("pop")("peer", py::none());
     if (e.unit == T::HBMRead || e.unit == T::HBMWrite || e.unit == T::LinkHop || e.unit == T::QueueWait) {
       meta["peer"] = e.core;
@@ -261,6 +268,10 @@ inline Hardware hardware(const py::dict &cfg) {
     throw std::invalid_argument("Invalid pe_mac");
   hw.fused = mac == "fma";
   hw.vpuLatency = num(cfg, "vpu_op_latency");
+  if (cfg.contains("vpu_units")) {
+    auto fp = cfg["vpu_units"]["fp_alu"].cast<py::dict>();
+    hw.vpuInterval = num(fp, "initiation_interval");
+  }
   if (hw.vpuLatency < 0 || hw.vpuLatency > INT32_MAX)
     throw std::invalid_argument("Invalid VPU latency");
   if (!hw.layout.valid() ||
@@ -279,6 +290,8 @@ class Machine {
   Timeline timeline;
   py::object onPEUpdate, onResult;
   Counters stats;
+  std::map<string, VectorUnit> vectorUnits;
+  Int branchLatency = 0, loopLatency = 0, aluLatency = 0, mulLatency = 0, divLatency = 0;
   std::vector<Instruction> code;
   std::vector<Core> cores;
   std::vector<float> scratch;
@@ -336,12 +349,13 @@ class Machine {
   }
 
   void mark(const string &op, Int bank = 0, Int shared = 0, Int reuse = 0, Int peer = -1,
-            std::array<Int, 3> mxuShape = {}) {
+            std::array<Int, 3> mxuShape = {}, const char *executionUnit = nullptr) {
     if (!timeline.trace) return;
     auto &i = code.at(pc);
     py::dict meta("opcode"_a = op, "pc"_a = pc, "instruction"_a = i.op,
                   "operands"_a = py::make_tuple(i.dst, i.a, i.b, i.c), "accesses"_a = py::tuple(accesses),
                   "bank_stall_cycles"_a = bank, "shared_bytes"_a = shared, "reused_bytes"_a = reuse);
+    if (executionUnit) meta["execution_unit"] = executionUnit;
     if (i.d.contains("bundle")) {
       meta["block"] = idx;
       meta["bundle"] = i.d["bundle"];

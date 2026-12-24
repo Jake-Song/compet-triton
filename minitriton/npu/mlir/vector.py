@@ -62,6 +62,8 @@ def lower_vector_ir(body, target, block_size, name, params, length, reuse, origi
                    reuse=reuse, allow_spill=policy.allow_spill, reorder_vpu=policy.reorder_vpu)
     options.update(**core.vmem.layout.options(), bank_aware=policy.bank_aware,
                    bank_conflict_penalty=core.vmem.bank_conflict_penalty, vpu_width=core.vpu.width)
+    options.update(sfu_width=core.vpu.sfu.lanes, fma_width=core.vpu.fma.lanes,
+                   reduction_width=core.vpu.reduction.lanes)
     plan, trace = compile_module(
         body, options,
         (origin, "npu.sram_tiling", "npu.static_sram_alloc", "npu.dma_double_buffer_vliw"), pattern=pattern,

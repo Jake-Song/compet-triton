@@ -2,7 +2,8 @@
 
 from mininpu import NPUSimulationOptions, NPUSimulator, PEUpdate, assemble, disassemble
 from mininpu.hardware import (
-    DMAConfig, InterconnectConfig, MXUConfig, NPUCoreConfig, NPUHardwareSpec, SharedSRAMConfig, VMEMConfig, VPUConfig,
+    ControlUnitConfig, DMAConfig, ExecutionUnitConfig, InterconnectConfig, MXUConfig, NPUCoreConfig,
+    NPUHardwareSpec, RegisterFileConfig, ScalarUnitConfig, SharedSRAMConfig, VMEMConfig, VPUConfig,
 )
 from minitriton import language
 from minitriton.compiler import JITFunction, jit
@@ -34,6 +35,7 @@ from minitriton.passes import fuse_ttir_kernels
 
 __all__ = [
     "DMAConfig", "HBMConfig", "NoCConfig", "InterconnectConfig", "MXUConfig", "NPUCoreConfig", "NPUHardwareSpec",
+    "ControlUnitConfig", "ExecutionUnitConfig", "RegisterFileConfig", "ScalarUnitConfig",
     "SharedSRAMConfig", "VMEMConfig", "VPUConfig",
     *language.__all__,
     "NPUSimulationOptions",

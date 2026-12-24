@@ -36,7 +36,8 @@ make -C minitriton/npu/mlir
 ## PyTorch 모델과 MiniTriton 커널
 
 Transformer 추론을 목표로 행렬곱·벡터·명시적 타일이 [하나의 장치 설정](docs/npu_hardware_spec.md)을 사용합니다.
-[NPUHardwareSpec](mininpu/hardware.py)에 코어별 MXU·VPU·VMEM·DMA와 칩 공용 SRAM·HBM·NoC를 정의합니다.
+[NPUHardwareSpec](mininpu/hardware.py)에 코어별 제어 유닛·스칼라 연산기·레지스터 파일·MXU·VPU·VMEM·DMA와 칩 공용 SRAM·HBM·NoC를 정의합니다.
+[VPU 실행 유닛](docs/npu_hardware_spec.md#vpu)은 FP ALU, 정수 ALU, FMA, SFU, 축약, 재배열의 여섯 종류입니다. 예를 들어 `mt.VPUConfig(sfu=mt.ExecutionUnitConfig(width=16, latency=12, count=2))`로 SFU만 바꿀 수 있습니다.
 같은 `chip = mt.NPUHardwareSpec()`을 PyTorch와 행렬곱에는 `hw=chip`, DSL에는 `npu_config=chip`으로 전달하세요.
 [컴파일 정책](minitriton/npu/target.py)은 `mt.NPUTargetConfig(hardware=chip, policy=mt.NPUCompilerPolicy(tile_elems=128))`로 지정합니다.
 [실행 옵션](mininpu/options.py)은 `simulation=mt.NPUSimulationOptions(trace=True)`로 실행할 때 전달합니다. 같은 바이너리에서 HBM 포트, NoC 링크, 명령 내부 SRAM 뱅크 충돌과 유닛 간 SRAM 포트 경합을 각각 켜거나 끌 수 있습니다. 기본값은 모두 켜짐입니다.

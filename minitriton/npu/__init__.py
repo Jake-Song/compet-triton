@@ -4,7 +4,8 @@ from mininpu import NPUSimulationOptions, NPUSimulator, PEUpdate, assemble, disa
 from mininpu.events import NPUEvent, NPUResourceStats
 from mininpu.fabric import HBMConfig, NoCConfig, NPUFabricConfig
 from mininpu.hardware import (
-    DMAConfig, InterconnectConfig, MXUConfig, NPUCoreConfig, NPUHardwareSpec, SharedSRAMConfig, VMEMConfig, VPUConfig,
+    ControlUnitConfig, DMAConfig, ExecutionUnitConfig, InterconnectConfig, MXUConfig, NPUCoreConfig,
+    NPUHardwareSpec, RegisterFileConfig, ScalarUnitConfig, SharedSRAMConfig, VMEMConfig, VPUConfig,
 )
 from mininpu.sram import NPUSRAMConfig
 from minitriton.npu.codegen import emit_npu_assembly
@@ -17,6 +18,7 @@ from minitriton.npu.simulator import NPURuntime, NPUSimStats
 
 __all__ = [
     "DMAConfig", "HBMConfig", "NoCConfig", "InterconnectConfig", "MXUConfig", "NPUCoreConfig", "NPUHardwareSpec",
+    "ControlUnitConfig", "ExecutionUnitConfig", "RegisterFileConfig", "ScalarUnitConfig",
     "SharedSRAMConfig", "VMEMConfig", "VPUConfig",
     "NPUSimulationOptions",
     "NPUSimulator",

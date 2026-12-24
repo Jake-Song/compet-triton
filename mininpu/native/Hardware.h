@@ -2,6 +2,7 @@
 #pragma once
 #include "BankLayout.h"
 #include "PEArray.h"
+#include "VectorUnit.h"
 
 namespace npu {
 struct MatrixStep {
@@ -16,11 +17,14 @@ struct Hardware {
   BankLayout layout;
   PEDataflow dataflow = PEDataflow::Throughput;
   bool fused = false;
-  int64_t vpuLatency = 0;
+  int64_t vpuLatency = 0, vpuInterval = 1;
 
   int64_t dma(int64_t bytes) const { return bytes ? startup + ceilRatio(bytes, bandwidth) : 0; }
-  int64_t vectorOps(int64_t count) const { return ceilRatio(count, vpu); }
-  int64_t vector(int64_t count) const { return vpuLatency + vectorOps(count); }
+  // Bias, ReLU and element-wise additions of Split-K partials all use the FP ALU.
+  int64_t vector(int64_t count) const {
+    VectorUnit fp{vpu, 1 + vpuLatency, vpuInterval};
+    return fp.cycles(fp.groups(count));
+  }
   int64_t peer(int64_t bytes) const { return linkStartup + ceilRatio(bytes, linkBandwidth); }
 
   MatrixStep step(int64_t m, int64_t n, int64_t k, BankCost stalls, int64_t promotion, int64_t hit,

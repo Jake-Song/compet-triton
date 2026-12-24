@@ -5,6 +5,8 @@ import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .hardware import ControlUnitConfig, RegisterFileConfig
+
 HEADER = struct.Struct("<8sII")
 WORD = struct.Struct("<HH7I")
 MAGIC = b"MNPUv1\0\0"
@@ -71,6 +73,41 @@ def _verify_tile_operands(i, pc, dtypes):
             raise ValueError(f"Invalid memory mask at PC {pc}")
 
 
+def _scalar_registers(i):
+    # ISA operands share the same integer encoding for register IDs and VMEM
+    # offsets. Only scalar operands count against the physical register file.
+    d = i.desc
+    if i.op in ("GET_PID", "GET_GRID", "LOOP", "MOV"):
+        yield i.dst
+        if i.op == "MOV" and i.flags:
+            yield i.a
+    elif i.op == "BR" and i.flags:
+        yield i.a
+    elif "shape" not in d and i.op in ("ADD", "SUB", "MUL", "DIV", "REM", "SHL", "CMP", "AND", "OR", "XOR"):
+        yield from (i.dst, i.a, i.b)
+    elif d.get("scalar_result"):
+        yield i.dst
+        if not i.op.startswith(("DMA.", "ATOMIC.")):
+            yield from i.operands[1:1 + d.get("arity", 0)]
+    for index in d.get("registers", {}):
+        yield (i.a, i.b, i.c, i.token)[int(index)]
+    if i.op.startswith("DMA."):
+        yield from d.get("coords", ())
+
+
+def _width_annotation(hw, opcode):
+    units = hw.get("vpu_units")
+    if not units:
+        return f".W{hw['vpu_width']}"
+    # Pure Python disassembly remains possible without the simulator library.
+    try:
+        from ._native import vector_unit
+    except ImportError:
+        return ""
+    unit = units[vector_unit(opcode[5:-4].lower())]
+    return f".W{unit['width'] * unit['count']}"
+
+
 def dump(obj):
     return json.dumps(obj, separators=(",", ":"), sort_keys=True)
 
@@ -104,6 +141,21 @@ class Program:
 
     def emit(self, op, *args, **kw):
         self.code.append(Instruction(op, *args, **kw))
+
+    def check_core_limits(self, config):
+        control = ControlUnitConfig(**config.get("control", {}))
+        slots = RegisterFileConfig(**config.get("register_file", {})).scalar_registers
+        if control.instruction_capacity and len(self.code) > control.instruction_capacity:
+            raise ValueError(f"instruction_capacity exceeded (need {len(self.code)} words)")
+        if not (slots or control.loop_stack_depth):
+            return
+        depth = 0
+        for pc, i in enumerate(self.code):
+            depth += (i.op == "LOOP") - (i.op == "ENDLOOP")
+            if control.loop_stack_depth and depth > control.loop_stack_depth:
+                raise ValueError(f"loop_stack_depth exceeded at PC {pc}")
+            if slots and any(not 0 <= reg < slots for reg in _scalar_registers(i)):
+                raise ValueError(f"scalar_registers exceeded at PC {pc}")
 
     def verify(self):
         if not self.code or self.code[-1].op != "HALT":
@@ -159,6 +211,7 @@ class Program:
                 raise ValueError(f"Invalid branch at PC {pc}")
         if depth:
             raise ValueError("Unterminated LOOP")
+        self.check_core_limits(self.header["hw"])
         for pc, i in enumerate(self.code):
             if i.op == "BR" and levels[i.imm] != levels[pc]:
                 raise ValueError(f"Branch crosses loop boundary at PC {pc}")
@@ -201,7 +254,7 @@ class Program:
                 for j, val in i.desc.get("constants", {}).items():
                     args[1 + int(j)] = f"#{float(val)}"
                 lines.append(
-                    f"; {i.op}.W{self.header['hw']['vpu_width']}  {', '.join(args)}, len={i.desc['shape'][0]} ;"
+                    f"; {i.op}{_width_annotation(self.header['hw'], i.op)}  {', '.join(args)}, len={i.desc['shape'][0]} ;"
                 )
             fields = " ".join(hex(x) for x in (*i.operands, i.token, i.imm, i.flags))
             lines.append(f"  {i.op} {fields} {dump(i.desc)}")

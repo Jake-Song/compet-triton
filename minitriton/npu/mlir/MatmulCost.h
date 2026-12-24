@@ -26,11 +26,11 @@ struct MatrixProblem {
   int64_t multicast = 0;     // -1: auto, 0: off, 1: wave panel multicast
   int64_t prefetch = -1; // -2: auto, -1: default (stages - 1), >=0: explicit lookahead
   PEDataflow dataflow = PEDataflow::Throughput;
-  int64_t vpuLatency = 0;
+  int64_t vpuLatency = 0, vpuInterval = 1;
 
   Hardware hardware() const {
     return {mxu, vpu, startup, bandwidth, bankPenalty, sharedBandwidth, linkStartup, linkBandwidth,
-            layout, dataflow, false, vpuLatency};
+            layout, dataflow, false, vpuLatency, vpuInterval};
   }
 };
 
@@ -453,14 +453,15 @@ inline void scoreTile(const MatrixProblem &p, int64_t bm, int64_t bn, int64_t bk
   if (p.split > limit)
     return;
   // Bound all serialized work (including staging and reduction) before i64 arithmetic.
+  __int128 vectorExtra = p.vpuLatency + __int128(acc) * (p.vpuInterval - 1);
   __int128 perStep = __int128(acc) * bk + (p.layout.banks ? 4 * p.layout.lanes : 30) * p.bankPenalty + 8 * pair +
-                     2 * p.startup + p.linkStartup + 5 * acc + p.vpuLatency;
+                     2 * p.startup + p.linkStartup + 5 * acc + vectorExtra;
   // Every streaming tick has at least one MAC. Weight shifts are extra.
   if (p.dataflow == PEDataflow::WeightStationary)
     perStep += __int128(bk) * bn;
   if (p.fabric.hbm)
     perStep += (__int128(p.cores) + 1) * (16 * pair + 16 * acc + 4 * p.fabric.hop);
-  if ((perStep * count + 10 * acc + 2 * (p.startup + p.vpuLatency)) > INT64_MAX / outputs)
+  if ((perStep * count + 10 * acc + 2 * (p.startup + vectorExtra)) > INT64_MAX / outputs)
     return;
   for (int64_t mode = 0; mode <= 3; ++mode) {
     if (p.promotion != -1 && p.promotion != mode)

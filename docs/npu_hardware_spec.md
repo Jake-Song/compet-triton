@@ -11,7 +11,16 @@ Transformer 추론을 목표로 한다. 아래 기본값은 현재 시뮬레이�
 NPUHardwareSpec
 ├── core × num_cores                각 코어가 독립적으로 소유
 │   ├── mxu                         행렬 연산기와 PE 배열
-│   ├── vpu                         벡터 연산기
+│   ├── control                     분기, 루프, 명령 저장 용량
+│   ├── scalar                      레지스터 산술과 주소 계산
+│   ├── register_file               스칼라 레지스터 파일
+│   ├── vpu                         벡터 실행 유닛
+│   │   ├── fp_alu                  부동소수점 산술과 비교
+│   │   ├── int_alu                 정수 산술과 논리 연산
+│   │   ├── fma                     융합 곱셈·덧셈
+│   │   ├── sfu                     특수함수와 부동소수점 나눗셈
+│   │   ├── reduction               축약, 스캔, 정렬
+│   │   └── permutation             원소 재배열
 │   ├── vmem                        로컬 SRAM
 │   │   └── layout                  뱅크와 포트
 │   └── dma                         입력 채널, 대기열, 출력 전송
@@ -26,7 +35,10 @@ NPUHardwareSpec
 |---|---|---|---|
 | 칩 | `name`, `num_cores` | `minitpu-mxu-v1`, 1코어 | [NPUHardwareSpec](../mininpu/hardware.py) |
 | 코어 | `core.mxu` | 16×16, 처리량 모드 | [MXUConfig](../mininpu/hardware.py) |
-| 코어 | `core.vpu` | 128레인, 추가 지연 0사이클 | [VPUConfig](../mininpu/hardware.py) |
+| 코어 | `core.control` | 분기·루프 지연 0, 용량 제한 없음 | [ControlUnitConfig](../mininpu/hardware.py) |
+| 코어 | `core.scalar` | ALU·곱셈·나눗셈 지연 0 | [ScalarUnitConfig](../mininpu/hardware.py) |
+| 코어 | `core.register_file` | 스칼라 레지스터 수 제한 없음 | [RegisterFileConfig](../mininpu/hardware.py) |
+| 코어 | `core.vpu` | 6종 각각 128레인 × 1개, 지연·발행 간격 각 1사이클 | [VPUConfig](../mininpu/hardware.py) |
 | 코어 | `core.vmem` | 64 KiB, 뱅크 충돌당 4사이클 | [VMEMConfig](../mininpu/hardware.py) |
 | 코어 | `core.vmem.layout` | 32뱅크, 읽기·쓰기 각 1포트, 16레인 | [NPUSRAMConfig](../mininpu/sram.py) |
 | 코어 | `core.dma` | 입력 1채널, 64 B/사이클, 시작 지연 100사이클 | [DMAConfig](../mininpu/hardware.py) |
@@ -56,12 +68,40 @@ r과 c는 현재 조각에서 사용하는 행과 열 수다. 출력 고정은 M
 표준 GEMM은 K 타일마다 FP32 부분합을 계산해 기존 누산기에 더한다.
 Split-K는 코어별 부분합을 첫 코어에 모아 합산하고 후처리와 저장을 한 번 수행한다.
 
+<a id="vpu"></a>
 ### 2.2 VPU
 
-`core.vpu.width`는 한 번에 처리하는 원소 수다. `core.vpu.op_latency`는 명령당 고정 추가 시간이다.
-원소별 기본 시간은 `op_latency + ceil(원소 수 / width)`다. 축약 트리와 뱅크 지연은 별도로 더할 수 있다.
-GEMM 후처리와 Split-K 합산도 같은 폭과 추가 지연을 사용한다. 초월함수마다 별도 파이프라인을 모델링하지 않는다.
-[연산기](../mininpu/native/Units.h) · [비용 계산](../mininpu/native/MatrixEngine.h)
+[ExecutionUnitConfig](../mininpu/hardware.py)는 한 종류의 벡터 실행 유닛을 정의한다. `core.vpu`의 각 필드에 하나씩 지정한다.
+기본값은 기존 벡터 비용을 재현하기 위한 가정이다. 실제 NPU의 측정값은 없다.
+
+| 필드 | 기본값 | 의미 |
+|---|---:|---|
+| `width` | 128 | 유닛 하나가 한 번에 받는 원소 수 |
+| `count` | 1 | 한 명령에 병렬로 투입할 같은 종류의 유닛 수 |
+| `latency` | 1 | 첫 그룹을 발행한 뒤 첫 결과가 나올 때까지의 사이클 |
+| `initiation_interval` | 1 | 같은 명령에서 다음 그룹을 발행하기까지의 사이클 |
+
+네 값은 모두 양의 정수다. 한 그룹의 처리 폭은 `width × count`다. N개 원소를 처리하는 그룹 수는 `ceil(N / (width × count))`다.
+기본 시간은 `latency + (그룹 수 − 1) × initiation_interval`이다. 16레인 SFU 한 개에 지연 12, 발행 간격 1을 주면 1,024개 원소의 EXP는 64그룹, 75사이클이 걸린다.
+동일한 SFU를 두 개 두면 32그룹, 43사이클이다. 뱅크 지연과 포트 대기는 별도로 계산한다.
+
+| 구성요소 | [명령 배정](../mininpu/native/VectorUnit.h) |
+|---|---|
+| `fp_alu` | FP 덧셈·뺄셈·곱셈·비교, min/max, GEMM bias·ReLU, Split-K 부분합의 원소별 덧셈 |
+| `int_alu` | 정수 산술, 비트 연산, 정수 비교, 인덱스 벡터 생성 |
+| `fma` | 벡터 FMA. MXU의 `mac` 반올림 설정과 독립적이다. |
+| `sfu` | FP 나눗셈, 거듭제곱, EXP·LOG·SQRT·RSQRT, 삼각함수, sigmoid 등 |
+| `reduction` | 축약, scan, sort, argsort, top-k. 그룹 처리 시간에 축약 트리 깊이를 더한다. |
+| `permutation` | 전치, 복사, reshape, reindex, concatenate, VMEM gather/scatter 등 |
+
+[실행기](../mininpu/native/Units.h)는 유닛별 처리 시간을 계산한다. 명령 간 발행은 코어당 하나의 `VPU` 자원에서 직렬화한다.
+`count`는 한 명령의 처리 폭을 늘린다. 서로 다른 유닛의 독립 명령 동시 실행이나 파이프라인 간 전달은 아직 모델링하지 않는다.
+`trace=True`로 실행하면 `NPUEvent.execution_unit`에서 각 VPU 명령이 사용한 유닛을 확인할 수 있다. 웹 프로파일러의 **성능 카운터**는 유닛별 계산 사이클을 모든 코어에 걸쳐 합산하며 뱅크 지연은 제외한다.
+
+기존 `VPUConfig(width=32, op_latency=3)`은 여섯 종류에 각각 `width=32, count=1, latency=4, initiation_interval=1`을 적용한다.
+이전 형식의 `width`를 지정하면 각 유닛의 폭을 일괄 변경하고 개수를 1로 설정한다. `op_latency`도 모든 유닛에 적용한다. 서로 다른 유닛을 구성할 때는 개별 필드를 사용한다.
+기존 `vpu_width`와 `vpu_op_latency`를 읽으면 FP ALU의 총 레인 수와 `latency − 1`을 반환한다.
+이전 바이너리에 `vpu_units`가 없으면 두 필드로 모든 유닛을 복원한다.
 
 ### 2.3 VMEM, 뱅크와 포트
 
@@ -103,6 +143,23 @@ FP16/BF16 입력은 VMEM에서 확장된다. 전송량 절감만으로 VMEM 사�
 [일반 DMA](../mininpu/native/Memory.h)는 0보다 큰 전송에 `startup_cycles + ceil(바이트 / bytes_per_cycle)`을 기본으로 쓴다.
 GEMM의 A/B 비동기 입력에 HBM 직접 전송이 포함되면 시작 지연은 요청 수락부터 결과 준비까지의 하한이다.
 결과 준비 전에 채널이 비면 다음 전송을 시작할 수 있다. 벡터는 유효 원소만, 패딩한 GEMM은 패딩을 포함한 타일 크기로 계산한다.
+
+### 2.5 제어 유닛, 스칼라 연산기와 레지스터 파일
+
+| 구성요소 | 필드 | 동작 |
+|---|---|---|
+| `control` | `branch_latency` | `BR`을 실행할 때 분기 결과에 관계없이 한 번 부과한다. |
+| `control` | `loop_latency` | `LOOP` 진입과 `ENDLOOP` 실행마다 부과한다. 반복 횟수가 K이면 총 K+1번이다. |
+| `control` | `loop_stack_depth` | 동시에 중첩할 수 있는 ISA 루프 수다. |
+| `control` | `instruction_capacity` | 한 엔트리의 정적 명령 수 한도다. `HALT`를 포함하며 한 워드는 32 B다. |
+| `scalar` | `alu_latency` | 레지스터 이동, 프로그램 번호, 비교, 주소 계산 등 일반 스칼라 명령의 시간이다. |
+| `scalar` | `mul_latency`, `div_latency` | 스칼라 `MUL`과 `DIV`·`REM`의 시간이다. |
+| `register_file` | `scalar_registers` | 코어별 스칼라 레지스터 슬롯 수다. 번호는 0부터 시작한다. |
+
+모든 필드의 기본값은 0이다. 지연 0은 별도 사이클을 부과하지 않고, 용량 0은 한도를 두지 않는다.
+양의 지연을 주면 [명령 실행기](../mininpu/native/Machine.cpp)는 해당 코어에서 명령 완료를 기다린다. 타임라인의 `CONTROL`과 `SCALAR`가 이 시간을 나타낸다. `CTRL`은 기존 DMA·출력 대기 구간이다.
+[ISA 검증기](../mininpu/isa.py)는 정적 명령 수, 루프 깊이, 스칼라 레지스터 번호를 검사한다. 하드웨어를 바꿔 재실행할 때도 한도를 검사한다.
+한도를 초과하면 오류를 보고한다. 레지스터 재할당이나 자동 스필은 지원하지 않는다. 실행 중 반복 횟수까지 세는 `NPUSimulationOptions.max_steps`는 별도 안전 한도다.
 
 ## 3. 칩 공용 자원과 코어 간 전송
 
@@ -226,7 +283,7 @@ PyTorch와 표준 GEMM은 `hw=chip`, DSL은 `npu_config=chip`, 독립 실행기�
 `fabric=None`과 `VMEMConfig(layout=None)`은 허용하지 않는다. `NPUSRAMConfig(port_contention=...)`은 `NPUSimulationOptions(sram_port_contention=...)`으로 옮긴다.
 
 `dataclasses.asdict(target)`은 `hardware`와 `policy`로 나뉜 중첩 구조를 반환한다. v1 실행기에 필요한 평면 값은 `chip.v1_config()`로 얻는다.
-[바이너리 인코더](../minitriton/npu/codegen.py)는 새 커널에 `sram`과 `fabric`을 기록한다. 이전 v1 바이너리에서 생략된 구성요소는 기본값으로 채우며 기존 포트 경합 플래그는 무시한다. 이전과 실행 사이클이 달라질 수 있다.
+[바이너리 인코더](../minitriton/npu/codegen.py)는 새 커널에 `vpu_units`, `control`, `scalar`, `register_file`, `sram`과 `fabric`을 기록한다. 이전 v1 바이너리에서 생략된 구성요소는 기본값으로 채우며 기존 포트 경합 플래그는 무시한다. 이전과 실행 사이클이 달라질 수 있다.
 
 ## 6. Transformer 적용 및 검증
 
@@ -251,6 +308,43 @@ Q는 17×32, K와 V는 49×32, BM과 BN은 16이다. 정적 63개 명령을 두 
 Q는 한 번, K와 V는 두 프로그램에서 각각 한 번씩 읽는다. 따라서 읽기는 `4 × (17×32 + 2×2×49×32)`바이트다.
 전체 점수 행렬은 HBM에 쓰지 않는다. 이 예제의 마스크는 마지막 타일 경계만 처리한다.
 
+### 같은 Attention 바이너리에서 SFU만 바꾸기
+
+[FlashAttention 커널](../examples/flash_attention.py)을 한 번 컴파일한 뒤, SFU의 처리 폭·지연·개수만 바꿔 비교한다.
+입력, 명령 순서, VMEM 주소와 네 가지 경합 옵션은 고정한다. 아래 숫자는 하드웨어 후보를 비교하기 위한 가상 사이클이다.
+
+```python
+import numpy as np
+import minitriton as mt
+from examples.flash_attention import flash_attention_tiled
+
+rng = np.random.default_rng(7)
+q, k, v = (rng.standard_normal((rows, 32), dtype=np.float32) for rows in (17, 49, 49))
+kernel = flash_attention_tiled.compile(q, k, v, np.empty_like(q), 17, 49, 32,
+                                       BM=16, BN=16, SCALE=32**-0.5)
+scores = (q @ k.T) * 32**-0.5
+weights = np.exp(scores - scores.max(axis=1, keepdims=True))
+expected = (weights / weights.sum(axis=1, keepdims=True)) @ v
+
+for width, latency, count in [(128, 1, 1), (16, 12, 1), (16, 12, 2)]:
+    sfu = mt.ExecutionUnitConfig(width=width, latency=latency, count=count)
+    chip = mt.NPUHardwareSpec(core=mt.NPUCoreConfig(vpu=mt.VPUConfig(sfu=sfu)))
+    sim = mt.NPUSimulator(chip).load_binary(kernel.binary).bind_inputs(Q=q, K=k, V=v)
+    stats = sim.run(grid=2, trace=True)
+    np.testing.assert_allclose(sim.read_output(), expected, atol=1e-4, rtol=1e-4)
+    cost = sum(e.duration - e.bank_stall_cycles for e in stats.timeline if e.execution_unit == "sfu")
+    print(width, latency, count, cost, stats.total_cycles)
+```
+
+| SFU 폭 | 지연 | 개수 | SFU 계산 사이클 | 전체 사이클 |
+|---:|---:|---:|---:|---:|
+| 128 | 1 | 1 | 32 | 8,986 |
+| 16 | 12 | 1 | 398 | 9,352 |
+| 16 | 12 | 2 | 302 | 9,256 |
+
+이 커널은 SFU에서 EXP 16회와 FP 나눗셈 2회를 수행한다. 16레인 유닛을 한 개 더 두면 96사이클이 줄어든다.
+각 명령의 첫 결과 지연과 다른 유닛의 계산 시간은 유지된다. [실행 유닛 테스트](../tests/test_npu_execution_units.py)에서 개별 명령의 처리 시간과 자원 한도를 검증한다.
+
 ### 시간 모델의 적용 범위
 
 정적 GEMM 비용과 기본 옵션의 ISA 실행은 [같은 시간 모델](../mininpu/native/Hardware.h)을 사용한다.
@@ -258,7 +352,7 @@ Q는 한 번, K와 V는 두 프로그램에서 각각 한 번씩 읽는다. 따�
 예를 들어 4×4 출력 고정 배열, M=N=4, K=256, 한 타일, XOR 끔, 4뱅크, 읽기 1·쓰기 8포트, 포트 경합 켬에서 MXU 점유 시간은 322사이클이다.
 포트당 4 B/사이클이고 모든 입력을 MXU 실행 중 VMEM에서 읽는다고 가정하면 최소 512사이클이 필요하다. 이 구성에서는 현재 모델이 공급 제약을 과소평가한다.
 
-HBM 행·뱅크 타이밍, 메시의 유한 버퍼와 흐름 제어, 명령 인출·디코드 비용, 유한한 레지스터·동기화 자원은 모델링하지 않는다.
+HBM 행·뱅크 타이밍, 메시의 유한 버퍼와 흐름 제어, 명령 인출·디코드 비용, 레지스터 포트 경합, 유한한 동기화 자원은 모델링하지 않는다.
 하드웨어 명세의 변경은 [공통 설정 테스트](../tests/test_npu_target.py)와 [웹 프로파일러 테스트](../tests/test_web_profiler.py)에서 확인한다.
 
 ```bash

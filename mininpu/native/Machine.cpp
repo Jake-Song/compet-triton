@@ -17,6 +17,23 @@ Machine::Machine(py::dict header, py::list instructions, py::dict cfg, py::dict 
       cores(num(cfg, "num_cores", 1)),
       length(length), block(num(h, "block")),
       sharedCapacity(num(cfg, "shared_sram_bytes")) {
+  for (auto item : cfg["vpu_units"].cast<py::dict>()) {
+    auto d = item.second.cast<py::dict>();
+    auto width = num(d, "width"), count = num(d, "count");
+    if (width < 1 || count < 1 || width > INT32_MAX / count)
+      throw std::invalid_argument("Invalid VPU lane count");
+    VectorUnit unit{width * count, num(d, "latency"), num(d, "initiation_interval")};
+    if (std::min(unit.latency, unit.interval) < 1 ||
+        std::max(unit.latency, unit.interval) > INT32_MAX)
+      throw std::invalid_argument("Invalid VPU pipeline");
+    vectorUnits.emplace(item.first.cast<string>(), unit);
+  }
+  auto control = cfg["control"].cast<py::dict>(), scalar = cfg["scalar"].cast<py::dict>();
+  branchLatency = num(control, "branch_latency");
+  loopLatency = num(control, "loop_latency");
+  aluLatency = num(scalar, "alu_latency");
+  mulLatency = num(scalar, "mul_latency");
+  divLatency = num(scalar, "div_latency");
   auto bytes = num(h, "vmem"), spill = num(h, "spill");
   if (bytes < 0 || bytes > num(cfg, "vmem_size_bytes") || bytes % 4 || spill < 0 || spill % 4)
     throw Overflow("VMEM overflow or invalid spill size");
@@ -63,10 +80,17 @@ void Machine::dispatch(Int limit) {
     }
     Int next = pc + 1;
     if (op == "HALT") break;
+    auto service = [&](Timing::Unit unit, Int cycles) {
+      if (!cycles) return;
+      mark(unit == Timing::Control ? "npu.control" : "npu.scalar");
+      clock.issue(cid, unit, cycles);
+    };
     if (op == "LOOP") {
+      service(Timing::Control, loopLatency);
       loops.push_back({next, i.imm, i.dst});
       r[i.dst] = num(d, "start");
     } else if (op == "ENDLOOP") {
+      service(Timing::Control, loopLatency);
       if (loops.empty()) throw Hazard("Unmatched ENDLOOP");
       auto &loop = loops.back();
       if (--loop.remaining) {
@@ -76,17 +100,22 @@ void Machine::dispatch(Int limit) {
         loops.pop_back();
       }
     } else if (op == "BR") {
+      service(Timing::Control, branchLatency);
       if (!i.flags || bool(r.at(i.a)) == (i.flags == 1)) next = i.imm;
     } else if (op == "GET_PID") {
+      service(Timing::Scalar, aluLatency);
       r[i.dst] = pid.at(i.imm);
     } else if (op == "GET_GRID") {
+      service(Timing::Scalar, aluLatency);
       r[i.dst] = gridSize.at(i.imm);
     } else if (op == "MOV") {
+      service(Timing::Scalar, aluLatency);
       r[i.dst] = i.flags ? r.at(i.a) : d.contains("param") ? literal(mem[d["param"]])
                      : d.contains("value") ? literal(d["value"]) : i.imm;
     } else if (!d.contains("shape") && (op == "ADD" || op == "SUB" || op == "MUL" || op == "DIV" ||
                                         op == "REM" || op == "SHL" || op == "CMP" ||
                                         op == "AND" || op == "OR" || op == "XOR")) {
+      service(Timing::Scalar, op == "MUL" ? mulLatency : (op == "DIV" || op == "REM") ? divLatency : aluLatency);
       r[i.dst] = scalar(op == "CMP" ? strval(d, "predicate", "cmplt") : op, r.at(i.a), r.at(i.b));
     } else if (op == "WAIT_OUTPUT" || op == "WAIT") {
       bool input = op == "WAIT";
@@ -127,6 +156,7 @@ void Machine::dispatch(Int limit) {
     } else if (op == "REDUCE.ADD.F32" || op == "SEND" || op == "RECV") {
       network(i);
     } else if (op != "NOP") {
+      if (num(d, "scalar_result")) service(Timing::Scalar, aluLatency);
       vector(i);
     }
     pc = next;
@@ -210,6 +240,7 @@ py::dict Machine::counters(const MatrixMetrics &matrix) {
 PYBIND11_MODULE(_native, m) {
   using namespace npu;
   EventClock::expose(m);
+  m.def("vector_unit", [](const string &name) { return vectorUnitName(name); });
   m.def("next_hop", [](Int cols, Int src, Int dst, bool yFirst) {
     if (cols < 1 || src < 0 || dst < 0 || src > UINT32_MAX || dst > UINT32_MAX)
       throw std::invalid_argument("Invalid mesh coordinates");

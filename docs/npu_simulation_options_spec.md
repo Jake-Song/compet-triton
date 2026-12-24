@@ -74,6 +74,7 @@ CLI에서는 `--no-hbm-contention`, `--no-noc-contention`, `--no-sram-bank-confl
 | `issue_cycle` | 명령이 발행된 시점 |
 | `start_cycle`, `end_cycle` | 자원을 점유한 반개구간. 점유 시간은 `end_cycle - start_cycle`이다. |
 | `ready_cycle` | 결과를 사용할 수 있는 시점. 자원 점유 종료보다 늦을 수 있다. |
+| `execution_unit` | VPU 명령을 처리한 [실행 유닛](npu_hardware_spec.md#vpu). 다른 자원은 `None`이다. |
 | `dependency_ids`, `stall_reason` | 선행 이벤트와 대기 원인 |
 
 [`profile_npu(stats)`](../minitriton/npu/profile.py)는 비어 있지 않은 타임라인으로 자원 대기, 중첩과 임계 경로를 계산한다.

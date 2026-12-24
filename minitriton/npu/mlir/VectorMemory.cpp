@@ -1,5 +1,6 @@
 #include "VectorMemory.h"
 #include "BankLayout.h"
+#include "VectorUnit.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/MathExtras.h"
@@ -122,9 +123,12 @@ static LogicalResult insertSpills(Block &body, int64_t capacity) {
 static int64_t bankStride(ModuleOp module, Block &body, int64_t slots,
                           int64_t bytes, int64_t stride) {
   int64_t banks = number(module, "npu.banks"), ports = number(module, "npu.read_ports");
-  int64_t lanes = std::min(number(module, "npu.bank_lanes"), number(module, "npu.vpu_width"));
+  int64_t bankLanes = number(module, "npu.bank_lanes"), width = number(module, "npu.vpu_width");
+  int64_t sfu = number(module, "npu.sfu_width", width), fma = number(module, "npu.fma_width", width);
+  int64_t reduction = number(module, "npu.reduction_width", width);
   if (!number(module, "npu.bank_aware") || !number(module, "npu.bank_conflict_penalty") ||
-      banks < 1 || banks > 256 || lanes < 1 || lanes > 256 || ports < 1 || slots <= 1)
+      banks < 1 || banks > 256 || bankLanes < 1 || bankLanes > 256 || ports < 1 ||
+      std::min({width, sfu, fma, reduction}) < 1 || slots <= 1)
     return stride;
   int64_t best = INT64_MAX, chosen = stride;
   int64_t period = banks / std::gcd<int64_t>(banks, 16);
@@ -135,6 +139,14 @@ static int64_t bankStride(ModuleOp module, Block &body, int64_t slots,
     for (auto &op : body.without_terminator()) {
       if (isa<StoreOp, SpillOp, ReloadOp>(op))
         continue;
+      auto name = op.getName().getStringRef();
+      name.consume_front("npu.vpu_");
+      std::string_view unit = vectorUnitName({name.data(), name.size()});
+      int64_t lanes = width;
+      if (unit == "sfu") lanes = sfu;
+      if (unit == "fma") lanes = fma;
+      if (unit == "reduction") lanes = reduction;
+      lanes = std::min(bankLanes, lanes);
       auto cost = [&](int64_t n) {
         BankGroup group;
         for (auto v : op.getOperands())

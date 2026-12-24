@@ -1,6 +1,6 @@
 """MiniNPU chip components and their mapping to the flat v1 hardware header."""
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import MISSING, asdict, dataclass, fields, replace
 from operator import attrgetter
 from typing import Literal
 
@@ -22,10 +22,126 @@ class MXUConfig:
             raise ValueError("pe_mac must be 'mul_add' or 'fma'")
 
 
+def _check_fields(config, minimum=0):
+    for field in fields(config):
+        value = getattr(config, field.name)
+        if type(value) is not int or not minimum <= value <= 2**31 - 1:
+            raise ValueError(f"{type(config).__name__}.{field.name} must be an integer in [{minimum}, 2147483647]")
+
+
 @dataclass(frozen=True)
-class VPUConfig:
+class ExecutionUnitConfig:
+    """One class of parallel pipelines. Latency includes the first issue cycle."""
+
     width: int = 128
-    op_latency: int = 0
+    latency: int = 1
+    count: int = 1
+    initiation_interval: int = 1
+
+    def __post_init__(self):
+        _check_fields(self, 1)
+        if self.lanes > 2**31 - 1:
+            raise ValueError("Execution unit width times count exceeds 32-bit range")
+
+    @property
+    def lanes(self):
+        return self.width * self.count
+
+
+def _legacy_latency(extra):
+    if type(extra) is not int or not 0 <= extra < 2**31 - 1:
+        raise ValueError("vpu_op_latency must be a nonnegative integer below INT32_MAX")
+    return extra + 1
+
+
+@dataclass(frozen=True, init=False)
+class VPUConfig:
+    """Physical vector pipelines. Flat width and op_latency configure all six."""
+
+    fp_alu: ExecutionUnitConfig
+    int_alu: ExecutionUnitConfig
+    fma: ExecutionUnitConfig
+    sfu: ExecutionUnitConfig
+    reduction: ExecutionUnitConfig
+    permutation: ExecutionUnitConfig
+
+    def __init__(self, width=MISSING, op_latency=MISSING, *,
+                 fp_alu: ExecutionUnitConfig = ExecutionUnitConfig(),
+                 int_alu: ExecutionUnitConfig = ExecutionUnitConfig(),
+                 fma: ExecutionUnitConfig = ExecutionUnitConfig(),
+                 sfu: ExecutionUnitConfig = ExecutionUnitConfig(),
+                 reduction: ExecutionUnitConfig = ExecutionUnitConfig(),
+                 permutation: ExecutionUnitConfig = ExecutionUnitConfig()):
+        # The original flat arguments are global overrides, including when
+        # dataclasses.replace supplies the six existing pipelines.
+        overrides = {}
+        if width is not MISSING:
+            overrides.update(width=width, count=1)
+        if op_latency is not MISSING:
+            overrides["latency"] = _legacy_latency(op_latency)
+        for field, unit in zip(fields(self), (fp_alu, int_alu, fma, sfu, reduction, permutation), strict=True):
+            if not isinstance(unit, ExecutionUnitConfig):
+                raise TypeError(f"VPU {field.name} requires ExecutionUnitConfig")
+            object.__setattr__(self, field.name, replace(unit, **overrides) if overrides else unit)
+
+    @property
+    def width(self):
+        return self.fp_alu.lanes
+
+    @property
+    def op_latency(self):
+        return self.fp_alu.latency - 1
+
+
+@dataclass(frozen=True)
+class ControlUnitConfig:
+    """Branch and loop service cycles. Zero capacities mean unbounded in v1."""
+
+    branch_latency: int = 0
+    loop_latency: int = 0
+    loop_stack_depth: int = 0
+    instruction_capacity: int = 0
+
+    def __post_init__(self):
+        _check_fields(self)
+
+
+@dataclass(frozen=True)
+class ScalarUnitConfig:
+    """Blocking register operations, including address arithmetic."""
+
+    alu_latency: int = 0
+    mul_latency: int = 0
+    div_latency: int = 0
+
+    def __post_init__(self):
+        _check_fields(self)
+
+
+@dataclass(frozen=True)
+class RegisterFileConfig:
+    """Per-core scalar register slots. Zero preserves the unbounded v1 file."""
+
+    scalar_registers: int = 0
+
+    def __post_init__(self):
+        _check_fields(self)
+
+
+def normalize_core_config(config):
+    """Expand old v1 headers without mutating the image or accepting partial unit tables."""
+    if "vpu_units" in config:
+        table = config["vpu_units"]
+        if not isinstance(table, dict) or set(table) != {f.name for f in fields(VPUConfig)}:
+            raise ValueError("Invalid vpu_units table")
+        vpu = VPUConfig(**{name: ExecutionUnitConfig(**unit) for name, unit in table.items()})
+    else:
+        vpu = VPUConfig(config["vpu_width"], config.get("vpu_op_latency", 0))
+    # The full table is authoritative for both the vector and GEMM clocks.
+    config.update(vpu_units=asdict(vpu), vpu_width=vpu.width, vpu_op_latency=vpu.op_latency)
+    for name, cls in (("control", ControlUnitConfig), ("scalar", ScalarUnitConfig),
+                      ("register_file", RegisterFileConfig)):
+        config[name] = asdict(cls(**config.get(name, {})))
 
 
 @dataclass(frozen=True)
@@ -55,10 +171,15 @@ class NPUCoreConfig:
     vpu: VPUConfig = VPUConfig()
     vmem: VMEMConfig = VMEMConfig()
     dma: DMAConfig = DMAConfig()
+    control: ControlUnitConfig = ControlUnitConfig()
+    scalar: ScalarUnitConfig = ScalarUnitConfig()
+    register_file: RegisterFileConfig = RegisterFileConfig()
 
     def __post_init__(self):
         for unit, expected in ((self.mxu, MXUConfig), (self.vpu, VPUConfig),
-                               (self.vmem, VMEMConfig), (self.dma, DMAConfig)):
+                               (self.vmem, VMEMConfig), (self.dma, DMAConfig),
+                               (self.control, ControlUnitConfig), (self.scalar, ScalarUnitConfig),
+                               (self.register_file, RegisterFileConfig)):
             if not isinstance(unit, expected):
                 raise TypeError(f"Expected {expected.__name__}")
 
@@ -115,6 +236,10 @@ class NPUHardwareSpec:
         """Include defaults so replay overrides can reset a non-default binary."""
         self.validate()
         result = {key: read(self) for key, read in _V1_GETTERS.items()}
+        result["vpu_units"] = asdict(self.core.vpu)
+        result["control"] = asdict(self.core.control)
+        result["scalar"] = asdict(self.core.scalar)
+        result["register_file"] = asdict(self.core.register_file)
         result["sram"] = asdict(self.core.vmem.layout)
         result["fabric"] = self.fabric.v1_config()
         return result

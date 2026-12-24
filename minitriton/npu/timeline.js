@@ -42,7 +42,7 @@ function icons(root){
   }
 }
 
-const colors={MXU:"var(--mxu)",VPU:"var(--vpu)",DMA_LD:"var(--load)",DMA_ST:"var(--store)",
+const colors={SCALAR:"#c3a6ff",CONTROL:"#f0ae74",MXU:"var(--mxu)",VPU:"var(--vpu)",DMA_LD:"var(--load)",DMA_ST:"var(--store)",
   HBM:"#ed91c3",LINK:"#58c8f1",INTERCONNECT:"#58c8f1",SHARED_DMA:"#93d98d",CTRL:"var(--wait)"};
 const order=Object.keys(colors);
 const kind=unit=>unit.split(".")[0], color=unit=>colors[kind(unit)]||"var(--wait)";
@@ -300,6 +300,13 @@ function renderCounters(d,lanes){
       add(row,"span",k);add(row,"b",typeof v==="number"?fmt(v):v);
     }
   }
+  const units=new Map();
+  for(const e of d.events){
+    if(e.resource!=="VPU"||!e.execution_unit)continue;
+    const cycles=e.end_cycle-e.start_cycle-e.bank_stall_cycles;
+    units.set(e.execution_unit,(units.get(e.execution_unit)??0)+cycles);
+  }
+  if(units.size)metrics("VPU 계산 합계 (사이클)",[...units]);
   if(!d.raw){
     metrics("VMEM과 입력 큐 (사이클)",[
       ["뱅크 읽기 지연",p.bank_read_stall_cycles],["뱅크 쓰기 지연",p.bank_write_stall_cycles],
@@ -638,6 +645,12 @@ function renderTimeline(d,lanes,peIssues){
       return;
     }
     const context=[key(e),e.opcode];
+    if(e.execution_unit){
+      context.push("실행 유닛 "+e.execution_unit);
+      const unit=d.vpuUnits?.[e.execution_unit];
+      if(unit)context.push(unit.width+"레인 × "+unit.count+"개","지연 "+unit.latency+" cy",
+                           "발행 간격 "+unit.initiation_interval+" cy");
+    }
     if(e.event_id)context.unshift("#"+e.event_id);
     if(pathIds.has(e.event_id))context.push("임계 경로");
     if(e.tile)context.push("타일 ("+tag(e)+")");

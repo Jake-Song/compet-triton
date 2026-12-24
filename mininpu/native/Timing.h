@@ -72,6 +72,8 @@ public:
     MXU,
     Peer,
     VPU,
+    Scalar,
+    Control,
     Store,
     QueueWait,
     HBMRead,

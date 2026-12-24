@@ -159,10 +159,12 @@ static LogicalResult tileMatrix(ModuleOp module, std::vector<MatrixCost> &costs,
        number(module, "npu.noc_routing")},
       number(module, "npu.weight_packing"), number(module, "npu.multicast"),
       number(module, "npu.prefetch_distance", -1),
-      static_cast<PEDataflow>(number(module, "npu.pe_dataflow")), number(module, "npu.vpu_op_latency")};
+      static_cast<PEDataflow>(number(module, "npu.pe_dataflow")), number(module, "npu.vpu_op_latency"),
+      number(module, "npu.vpu_interval", 1)};
   int64_t swizzle = number(module, "npu.swizzle");
   if (!problem.layout.valid() || budget <= 0 || problem.mxu <= 0 || problem.vpu <= 0 || problem.bandwidth <= 0 ||
       problem.vpuLatency < 0 || problem.vpuLatency > INT32_MAX ||
+      problem.vpuInterval < 1 || problem.vpuInterval > INT32_MAX ||
       problem.startup < 0 || problem.bankPenalty < 0 || swizzle < (search ? -1 : 0) || swizzle > 1 ||
       problem.dataflow < PEDataflow::Throughput || problem.dataflow > PEDataflow::WeightStationary ||
       problem.promotion < -1 || problem.promotion > 3 ||

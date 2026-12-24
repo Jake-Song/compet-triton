@@ -9,7 +9,7 @@ import numpy as np
 
 from .events import PE_DATAFLOWS, PEUpdate, decode_events, decode_resources, validate_dma
 from .fabric import NPUFabricConfig
-from .hardware import NPUHardwareSpec
+from .hardware import NPUHardwareSpec, normalize_core_config
 from .isa import Program
 from .options import NPUSimulationOptions
 from .sram import NPUSRAMConfig
@@ -118,6 +118,9 @@ class NPUSimulator:
         if config.get("pe_mac", "mul_add") not in ("mul_add", "fma"):
             raise ValueError("pe_mac must be 'mul_add' or 'fma'")
         validate_dma(config.get("dma_channels", 1), config.get("dma_queue_depth", 0))
+        normalize_core_config(config)
+        if self.config is not None:
+            self.program.check_core_limits(config)
         # Older v1 images could omit entire components or embed a port switch.
         # Normalize a private copy, leaving the decoded image unchanged.
         layout = {} if config.get("sram") is None else dict(config["sram"])

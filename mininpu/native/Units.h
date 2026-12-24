@@ -251,7 +251,12 @@ void Machine::vector(const Instruction &i) {
   Shape sources;
   auto args = operands(i, shape, num(d, "arity"), sources);
   auto &x = args[0];
-  Int count = hw.vectorOps(n);
+  // Comparison outputs are predicates, so classify them by input type.
+  auto operandType = name.find("cmp") == 0 ? x.type : type;
+  bool integerLane = operandType == Type::I1 || operandType == Type::I32 || operandType == Type::I64;
+  auto unitName = vectorUnitName(name, integerLane);
+  const auto &unit = vectorUnits.at(unitName);
+  Int groups = unit.groups(n), tree = 0;
   std::vector<Number> result(n);
   if (name.find("reduce_") == 0 || i.op == "SCAN" || i.op == "SORT" ||
       i.op == "TOPK" || i.op == "ARGSORT") {
@@ -260,9 +265,9 @@ void Machine::vector(const Instruction &i) {
     collective(name, d, x, result, lines);
     // Typed collectives issue one vector per input group before the tree.
     // Legacy v1 reductions were billed by destination width.
-    if (d.contains("input_types")) count = hw.vectorOps(elements(x.shape));
-    for (Int t = std::min(lines.width, hw.vpu)-1; t; t >>= 1)
-      ++count;
+    if (d.contains("input_types")) groups = unit.groups(elements(x.shape));
+    for (Int t = std::min(lines.width, unit.lanes)-1; t; t >>= 1)
+      ++tree;
   } else if (i.op == "GATHER" || i.op == "SCATTER") {
     auto indexShape = d["index_shape"].cast<Shape>();
     Int size = elements(x.shape), updates = elements(indexShape);
@@ -349,14 +354,14 @@ void Machine::vector(const Instruction &i) {
     for (Int j = 0; j < n; ++j) writeLane(dst, j, type, result[j]);
   }
   if (type == Type::F32 || type == Type::BF16 || type == Type::F16) report(dst, 1, n, n);
-  auto read = hw.bankPenalty * contiguous(hw.layout, sources, n, false, hw.vpu);
-  auto write = hw.bankPenalty * contiguous(hw.layout, {i.dst}, n, true, hw.vpu);
-  auto cycles = hw.vpuLatency + count + read + write;
-  stats.vectors += count;
+  auto read = hw.bankPenalty * contiguous(hw.layout, sources, n, false, unit.lanes);
+  auto write = hw.bankPenalty * contiguous(hw.layout, {i.dst}, n, true, unit.lanes);
+  auto cycles = unit.cycles(groups) + tree + read + write;
+  stats.vectors += groups + tree;
   stats.bank += read;
   stats.writeBank += write;
   stats.vpu += cycles;
-  mark("npu.vpu_" + name, read + write);
+  mark("npu.vpu_" + name, read + write, 0, 0, -1, {}, unitName);
   clock.issue(cid, Timing::VPU, cycles, 0, 0, d.contains("bundle"));
 }
 } // namespace npu

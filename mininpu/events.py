@@ -76,6 +76,7 @@ class NPUEvent:
     port_stall_cycles: int = 0
     port_bank: int | None = None
     port_access: str | None = None
+    execution_unit: str | None = None
 
     @property
     def duration(self) -> int:

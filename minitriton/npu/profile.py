@@ -174,6 +174,8 @@ def timeline_data(source) -> dict:
         data.update(dmaChannels=dma.channels, dmaBandwidth=dma.bytes_per_cycle,
                     dmaStartup=dma.startup_cycles, queueDepth=dma.queue_depth,
                     sram=asdict(layout), fabric=hw.fabric.v1_config(),
+                    vpuUnits=asdict(hw.core.vpu), control=asdict(hw.core.control),
+                    scalar=asdict(hw.core.scalar), registerFile=asdict(hw.core.register_file),
                     order=kernel.grid.core_order if matrix else list(range(hw.num_cores)))
     if matrix:
         data.update(stages=stats.num_stages, outputs=stats.output_stages, split=stats.split_k,
