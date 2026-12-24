@@ -135,6 +135,12 @@ print(backend.paths[-1])
 서로 다른 차원이나 브로드캐스트를 쓰는 배치는 `mt.dot`으로 출력합니다. `tile=(BM, BN, BK)`로 분할 크기를
 정할 수 있습니다. 2차원 GEMM 전용 스케줄 정책은 배치 행렬곱에 적용할 수 없습니다.
 
+[디코더 블록 예제](examples/torch_transformer.py)는 `nn.RMSNorm`, Q·K·V 투영,
+`F.scaled_dot_product_attention`, 잔차 연결과 SiLU 게이트를 함께 컴파일합니다.
+`python -m examples.torch_transformer`를 실행하면 5토큰과 1토큰 입력을 각각 PyTorch와 대조하고
+생성한 소스를 `build/npu/dsl/`에 저장합니다. Attention은 `dropout_p=0`에서 기본·사용자 지정 배율,
+인과 마스크, 가산 마스크, GQA를 지원합니다. 점수와 확률 행렬은 HBM에 저장합니다.
+
 생성한 DSL의 축약은 행 전체가 VMEM에 들어가야 합니다. 두 PyTorch 백엔드 모두 입력의 자료형과 장치 변환은 모델 호출 전에 수행하세요.
 현재 Torch-MLIR 패스에서 `Tensor.to()`가 생성하는 `_assert_tensor_metadata`를 처리하면 프로세스가 중단되므로
 이 연산을 발견하면 컴파일 오류를 반환합니다. 이미 FP32인 입력의 `.float()`도 같은 검사를 생성할 수 있습니다.

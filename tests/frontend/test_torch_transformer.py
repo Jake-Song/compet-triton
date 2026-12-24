@@ -195,3 +195,91 @@ def test_batch_matmul_verifier():
         verify_npu_ir(source.replace("2x4x5", "3x4x5"))
     with pytest.raises(ValueError, match="expected static"):
         verify_npu_ir(source.replace("2x4x5", "2x6x5"))
+
+
+@pytest.mark.parametrize("batch,queries,keys,causal,scale", [
+    ((), 3, 7, True, None),
+    ((2,), 7, 4, True, 0.25),
+    ((1, 3), 1, 9, False, 0.0),
+    ((2, 2), 5, 7, False, None),
+])
+def test_sdpa(tmp_path, batch, queries, keys, causal, scale):
+    class SDPA(torch.nn.Module):
+        def forward(self, q, k, v):
+            return F.scaled_dot_product_attention(q, k, v, is_causal=causal, scale=scale)
+
+    args = tensors((*batch, queries, 5), (*batch, keys, 5), (*batch, keys, 7))
+    direct, dsl = check_backends(tmp_path, SDPA(), args, dynamo=True)
+    assert direct.npuir.count('"npu.batch_matmul"') == 2
+    assert '"npu.attention_softmax"' in direct.npuir
+    assert "mt.max(" in dsl.dsl_source and "mt.exp(" in dsl.dsl_source
+    if causal:
+        assert "mt.arange(" in dsl.dsl_source and "mt.where(" in dsl.dsl_source
+
+
+@pytest.mark.parametrize("mask_shape", [(4, 7), (2, 1, 4, 7), (1, 3, 1, 7)])
+def test_sdpa_additive_mask_and_fully_masked_rows(tmp_path, mask_shape):
+    class Masked(torch.nn.Module):
+        def forward(self, q, k, v, mask):
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=-0.5)
+
+    q, k, v, mask = tensors((2, 3, 4, 9), (2, 3, 7, 9), (2, 3, 7, 11), mask_shape)
+    mask[..., 0, :] = -torch.inf
+    check_backends(tmp_path, Masked(), (q, k, v, mask))
+
+
+def test_grouped_query_attention(tmp_path):
+    class Grouped(torch.nn.Module):
+        def forward(self, q, k, v):
+            return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+
+    args = tensors((2, 4, 5, 7), (2, 2, 9, 7), (2, 2, 9, 8))
+    check_backends(tmp_path, Grouped(), args)
+
+
+def test_sdpa_dropout_rejected_before_codegen(tmp_path):
+    class Dropout(torch.nn.Module):
+        def forward(self, x):
+            return F.scaled_dot_product_attention(x, x, x, dropout_p=0.5)
+
+    backend = mt.DSLBackend(tmp_path)
+    with pytest.raises(ValueError, match="dropout_p=0"):
+        backend(Dropout(), tensors((1, 2, 3, 4)))
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("shape,normalized", [((13,), (13,)), ((2, 3, 17), (17,)), ((1, 5, 3, 7), (3, 7))])
+def test_rmsnorm_module_and_functional(tmp_path, shape, normalized):
+    class Norm(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = torch.nn.RMSNorm(normalized)
+            self.norm.weight.copy_(tensors(normalized)[0])
+
+        def forward(self, x):
+            return self.norm(x), F.rms_norm(x, normalized, eps=1e-5)
+
+    x, = tensors(shape)
+    x = x * 0.001
+    with torch.no_grad():
+        check_backends(tmp_path, Norm().eval(), (x,), dynamo=True)
+
+
+@torch.no_grad()
+def test_decoder_block_compiles_as_one_graph(tmp_path):
+    from examples.torch_transformer import DecoderBlock
+
+    torch.manual_seed(37)
+    model = DecoderBlock().eval()
+    backend = mt.DSLBackend(tmp_path)
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    for tokens in (5, 1):
+        x, = tensors((2, tokens, 16))
+        direct = mt.compile_torch(model, x)
+        expected = model(x)
+        torch.testing.assert_close(direct(x), expected, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(compiled(x), expected, atol=1e-4, rtol=1e-4)
+        assert backend.source.count("mt.bmm(") == 2
+        assert "mt.rsqrt(" in backend.source
+        assert "npu.attention_softmax" in direct.npuir
+    assert len(backend.programs) == 2

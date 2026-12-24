@@ -5,12 +5,29 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/Support/JSON.h"
 
 using namespace mlir;
 namespace npu {
+
+// The generic Linalg fusion pass also expands reshapes into iteration
+// domains. That can combine a permutation and a broadcast into one affine
+// map which is neither a row DMA nor a tile permutation. Keep views explicit.
+LogicalResult fuseRows(ModuleOp module) {
+  RewritePatternSet patterns(module.getContext());
+  auto singleUse = [](OpOperand *operand) {
+    auto *producer = operand->get().getDefiningOp();
+    return producer && producer->hasOneUse() && isa<linalg::GenericOp>(producer);
+  };
+  linalg::populateElementwiseOpsFusionPatterns(patterns, singleUse);
+  GreedyRewriteConfig config;
+  config.useTopDownTraversal = true;
+  return applyPatternsGreedily(module, std::move(patterns), config);
+}
 
 static bool zero(Value v) {
   auto c = v.getDefiningOp<arith::ConstantFloatOp>();
@@ -364,8 +381,8 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     ValueRange operands = op.getOperands();
     if (auto mm = dyn_cast<MatmulOp>(op)) {
       node["activation"] = mm.getActivation();
-    } else if (isa<BatchMatmulOp>(op)) {
-      // Both operands are already explicit in the NPU operation.
+    } else if (auto attention = dyn_cast<AttentionSoftmaxOp>(op)) {
+      node["causal"] = attention.getCausal();
     } else if (auto trans = dyn_cast<linalg::TransposeOp>(op)) {
       node["permutation"] = dimensions(trans.getPermutation());
       operands = op.getOperands().take_front(1);
@@ -373,7 +390,7 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
       if (failed(exportMap(generic, node)))
         return failure();
       operands = op.getOperands().take_front(generic.getNumDpsInputs());
-    } else {
+    } else if (!isa<BatchMatmulOp>(op)) {
       return op.emitError("Unsupported Linalg operation");
     }
     Array inputs;

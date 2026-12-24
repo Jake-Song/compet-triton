@@ -57,6 +57,12 @@ NB_MODULE(_site_initialize_0, m) {
   PassPipelineRegistration<>(
       "npu-select-batch-matmul", "Preserve batched products before Linalg fusion",
       [](OpPassManager &pm) { pm.addPass(std::make_unique<npu::NPUPass<npu::selectBatchMatmul>>()); });
+  PassPipelineRegistration<>(
+      "npu-lower-attention", "Lower TMTensor attention to MXU products and masked softmax",
+      [](OpPassManager &pm) { pm.addPass(std::make_unique<npu::NPUPass<npu::lowerAttention>>()); });
+  PassPipelineRegistration<>(
+      "npu-fuse-rows", "Fuse elementwise operations while keeping views and permutations explicit",
+      [](OpPassManager &pm) { pm.addPass(std::make_unique<npu::NPUPass<npu::fuseRows>>()); });
   registerTransformsPasses();
   registerLinalgPasses();
   m.def("register_dialects", [](MlirDialectRegistry handle) {

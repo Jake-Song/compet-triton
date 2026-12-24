@@ -38,6 +38,15 @@ def BatchMatmulOp : NPU_Op<"batch_matmul"> {
   let hasVerifier = 1;
 }
 
+// Attention normalizes a row of logits with optional masking. A fully
+// masked row contributes zero to the following value product.
+def AttentionSoftmaxOp : NPU_Op<"attention_softmax"> {
+  let arguments = (ins AnyRankedTensor:$scores, Optional<AnyRankedTensor>:$mask,
+                       BoolAttr:$causal);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}
+
 // Physical 3D allocation [slots, rows, columns]. C slots retire at store completion.
 def AllocOp : NPU_Op<"vmem_alloc"> {
   let arguments = (ins Offset:$offset, Positive:$phase);

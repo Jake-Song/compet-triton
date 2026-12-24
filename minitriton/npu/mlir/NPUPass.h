@@ -12,6 +12,8 @@ struct NPUPass : mlir::PassWrapper<NPUPass<Run>, mlir::OperationPass<mlir::Modul
   }
 };
 
+mlir::LogicalResult fuseRows(mlir::ModuleOp module);
+mlir::LogicalResult lowerAttention(mlir::ModuleOp module);
 mlir::LogicalResult prepareTorch(mlir::ModuleOp module);
 mlir::LogicalResult selectBatchMatmul(mlir::ModuleOp module);
 } // namespace npu

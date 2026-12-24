@@ -10,7 +10,7 @@ import numpy as np
 
 from minitriton.ir.elementwise import VPU_OPS
 from minitriton.ir.ops import Function, Module, Value
-from minitriton.ir.types import F32, I32, PointerType, TensorType
+from minitriton.ir.types import F32, I1, I32, PointerType, TensorType
 
 
 class Tiles:
@@ -59,6 +59,53 @@ class Tiles:
         self.fn.add_op("tt.store", [self.out, result])
         self.fn.add_op("tt.return")
         return Module(self.fn)
+
+    def lower(self, node, hw, limit):
+        if node["op"] == "linalg.transpose":
+            return self.transpose(node["permutation"], hw.hardware.core.vmem.size_bytes)
+        if node["op"] == "npu.attention_softmax":
+            return self.attention(node["causal"])
+        if node["op"] == "linalg.generic":
+            return self.vector(node, limit)
+        raise ValueError(f"Unsupported MLIR stage {node['op']}")
+
+    def attention(self, causal):
+        batch, rows, width = self.out.ty.shape
+        head, row = self.coordinates((batch, rows))
+        origin = (head, row, self.index(0))
+        tile = TensorType((1, 1, width), F32)
+        ty = TensorType((width,), F32)
+        scalar = TensorType((1,), F32)
+
+        def load(x):
+            return self.emit("tt.reshape", self.emit("tt.load_tile", x, *origin, ty=tile), ty=ty)
+
+        scores = load(self.inputs[0])
+        lowest = self.emit("arith.constant", ty=ty, value=float(np.finfo(np.float32).min))
+        if causal:
+            lanes = 1 << (width - 1).bit_length()
+            col = self.emit("tt.make_range", ty=TensorType((lanes,), I32), start=0, end=lanes)
+            if lanes != width:
+                col = self.emit("tt.slice", col, ty=TensorType((width,), I32), start=0, strides=(1,))
+            query = self.emit("tt.splat", row, ty=col.ty)
+            keep = self.emit("arith.cmpi", col, query, ty=TensorType((width,), I1), predicate="sle")
+            scores = self.emit("arith.select", keep, scores, lowest, ty=ty)
+        elif len(self.inputs) == 2:
+            scores = self.emit("arith.addf", scores, load(self.inputs[1]), ty=ty)
+
+        # Clamp only the all-negative-infinity maximum. In a nonempty
+        # finite row one exp term is exactly 1, so the sum is at least 1.
+        peak = self.emit("tt.reduce_max", scores, ty=scalar)
+        peak = self.emit("arith.maximumf", self.emit("tt.broadcast", peak, ty=ty), lowest, ty=ty)
+        weights = self.emit("math.exp", self.emit("arith.subf", scores, peak, ty=ty), ty=ty)
+        if causal:
+            zero = self.emit("arith.constant", ty=ty, value=0.0)
+            weights = self.emit("arith.select", keep, weights, zero, ty=ty)
+        total = self.emit("tt.reduce_sum", weights, ty=scalar)
+        one = self.emit("arith.constant", ty=scalar, value=1.0)
+        denom = self.emit("arith.maximumf", total, one, ty=scalar)
+        result = self.emit("arith.divf", weights, self.emit("tt.broadcast", denom, ty=ty), ty=ty)
+        return self.store(origin, self.emit("tt.reshape", result, ty=tile), (batch * rows,))
 
     def transpose(self, order, capacity):
         # Two live tiles, each aligned to a 64-byte VMEM slot. Limit the

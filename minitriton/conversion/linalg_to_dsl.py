@@ -24,7 +24,7 @@ _INFIX = {
     "arith.addf": "+", "arith.subf": "-", "arith.mulf": "*", "arith.divf": "/",
 }
 _FUNCTIONS = {
-    "tt.trans": "trans",
+    "tt.trans": "trans", "arith.select": "where",
     **{op: name for name, op in UNARY.items()},
     "arith.maximumf": "maximum", "arith.minimumf": "minimum", "math.powf": "pow",
     "math.atan2": "atan2", "arith.remf": "fmod", "arith.fma": "fma",
@@ -79,6 +79,15 @@ def _tile_body(module, node):
             continue
         if code == "tt.get_program_id":
             expr = f"mt.program_id({'xyz'.index(op.attrs['axis'])})"
+        elif code == "tt.make_range":
+            expr = f"mt.arange({op.attrs['start']}, {op.attrs['end']})"
+        elif code == "tt.slice":
+            expr = f"{args[0]}[:{op.result.ty.shape[0]}]"
+        elif code == "tt.splat":
+            names[op.result.name] = args[0]
+            continue
+        elif code == "arith.cmpi" and op.attrs["predicate"] == "sle":
+            expr = f"{args[0]} <= {args[1]}"
         elif code == "tt.load_tile":
             expr = f"mt.load_tile({args[0]}, {offsets(args[1:])}, {op.result.ty.shape})"
         elif code == "tt.permute":
@@ -156,17 +165,12 @@ def compile_dsl_graph(plan, trace, shapes, labels, hw, tile, num_stages, swizzle
                                                ("swizzle", swizzle)) if v is not None]
             if attrs:
                 decorator += "(" + ", ".join(attrs) + ")"
-        elif node["op"] in ("linalg.transpose", "linalg.generic"):
-            if node["op"] == "linalg.transpose":
-                name = f"transpose_{i}"
-                module, grid = Tiles(name, inputs, shape).transpose(node["permutation"], hw.hardware.core.vmem.size_bytes)
-            else:
-                name = f"{node.get('reduction', 'pointwise')}_{i}"
-                limit = tile[0] if tile and len(tile) == 1 else hw.policy.tile_elems
-                module, grid = Tiles(name, inputs, shape).vector(node, limit)
-            params, body = _tile_body(module, node)
         else:
-            raise ValueError(f"Unsupported DSL graph stage {node['op']}")
+            kind = node.get("reduction", "pointwise") if node["op"] == "linalg.generic" else node["op"].split(".")[-1]
+            name = f"{kind}_{i}"
+            limit = tile[0] if tile and len(tile) == 1 else hw.policy.tile_elems
+            module, grid = Tiles(name, inputs, shape).lower(node, hw, limit)
+            params, body = _tile_body(module, node)
         params.append("out")
         source = f"{decorator}\ndef {name}({', '.join(params)}):\n    " + "\n    ".join(body)
         sections.append(source)

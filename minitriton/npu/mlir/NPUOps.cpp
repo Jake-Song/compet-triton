@@ -62,6 +62,17 @@ LogicalResult BatchMatmulOp::verify() {
   return success();
 }
 
+LogicalResult AttentionSoftmaxOp::verify() {
+  if (!validShape(getScores()) || getScores().getType() != getResult().getType() ||
+      shape(getScores()).size() != 3)
+    return emitOpError("expected FP32 [batch, queries, keys] scores and result");
+  if (Value mask = getMask()) {
+    if (getCausal() || mask.getType() != getScores().getType())
+      return emitOpError("expected a matching non-causal attention mask");
+  }
+  return success();
+}
+
 static bool ring(Value v) {
   auto ty = cast<MemRefType>(v.getType());
   return ty.getRank() == 3 && llvm::all_of(ty.getShape(), [](int64_t d) { return d > 0; });

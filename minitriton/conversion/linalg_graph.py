@@ -151,12 +151,7 @@ def lower_graph(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy,
             trace.extend(kernel.npu_pass_trace)
         else:
             tiles = Tiles(name, operands, shape)
-            if node["op"] == "linalg.transpose":
-                module, blocks = tiles.transpose(node["permutation"], hw.hardware.core.vmem.size_bytes)
-            elif node["op"] == "linalg.generic":
-                module, blocks = tiles.vector(node, hw.policy.tile_elems)
-            else:
-                raise ValueError(f"Unsupported MLIR stage {node['op']}")
+            module, blocks = tiles.lower(node, hw, hw.policy.tile_elems)
             kernel = compile_npu_ttir_module(module, npu_config=hw)
             trace.extend(kernel.npu_pass_trace)
         stages.append(Stage(kernel, inputs, shape, blocks))

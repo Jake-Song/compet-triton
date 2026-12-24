@@ -103,6 +103,7 @@ np.testing.assert_array_equal(out, x[::2])
 ### L2. 텐서와 연산자
 
 - **모델**은 FP32 행렬곱과 배치 행렬곱, 열·행·배치·헤드 브로드캐스트, 원소별 산술과 활성화, 마지막 축 합·평균·최댓값·최솟값, 뷰와 축 순열을 지원한다. 뷰는 원본 버퍼를 참조하고 [다차원 타일 변환](../minitriton/conversion/linalg_tiles.py)은 축 순열과 부분 브로드캐스트에 필요한 주소를 계산한다. [단일 토큰과 Softmax 테스트](../tests/frontend/test_torch_transformer.py)는 크기 1인 축의 인덱싱과 최댓값을 먼저 빼는 정규화를 검증한다. 배치 행렬곱은 원소별 융합 전에 `npu.batch_matmul`로 보존하고 [MXU 타일 변환](../minitriton/conversion/batch.py)을 공유한다. 2D 입력의 열별 합계처럼 지원하지 않는 축약은 오류로 처리한다.
+- **Transformer** 변환은 [Torch MLIR 패스](../minitriton/npu/mlir/Torch.cpp)에서 RMSNorm의 정규화 축을 한 행으로 묶고, SDPA를 두 배치 행렬곱과 행 단위 Softmax로 내린다. 인과 마스크는 프로그램의 행 번호와 열 인덱스로 계산하며 전부 가린 행의 가중치는 0이다. GQA의 K·V 헤드 반복과 점수·확률 행렬은 중간 버퍼를 사용한다. [디코더 블록](../examples/torch_transformer.py)은 이 경로에서 동작한다.
 - **DSL**은 [TTIR 상수 접기·FMA 융합·CSE·DCE](../minitriton/passes/ttir.py), [행 단위 축약과 softmax](../tests/frontend/test_dsl_pipeline.py), 비교·선택 및 초월함수를 지원한다. 단일 출력의 연속 FP32 벡터는 VLIW 경로를 사용한다. [DSL 타일 경로](../minitriton/conversion/tile_program.py)는 다중 출력, 축별 축약, top-k, 스캔, 배치 행렬곱, 임베딩과 원자 연산도 실행한다.
 - **명시적 타일**로 [FlashAttention](../examples/flash_attention.py), [SwiGLU·RMSNorm·LayerNorm과 다중 출력](../tests/frontend/test_dsl_extensions_and_l5_l8.py)을 검증했다. 타일 경계 처리와 연산 순서는 커널 작성자가 결정한다.
 
