@@ -11,6 +11,7 @@ from mininpu import Binary, NPUSimulator, Program, disassemble
 from mininpu.stats import GraphStats
 from minitriton.conversion.linalg_tiles import Tiles
 from minitriton.conversion.tile_program import CompiledTileProgram
+from minitriton.conversion.ttir_to_matmul import MatrixOptions
 from minitriton.ir.elementwise import VPU_OPS
 from minitriton.npu.compiler import CompiledNPUKernel, compile_npu_ttir_module, emit_vector_kernel
 from minitriton.npu.ir import NPUTargetConfig
@@ -135,6 +136,12 @@ def lower_graph(module, trace, shapes, *, hw, tile, num_stages, swizzle, policy,
                 name, *shape, sizes[inputs[0]][1], tile, num_stages, swizzle, hw, epilogue, policy=policy
             )
             trace.extend(kernel.pass_trace)
+        elif node["op"] == "npu.batch_matmul":
+            options = MatrixOptions(tile, num_stages, swizzle, policy)
+            product = Tiles(name, operands, shape).product()
+            kernel = compile_npu_ttir_module(product, npu_config=hw, options=options)
+            trace.extend(kernel.ttir_pass_trace)
+            trace.extend(kernel.npu_pass_trace)
         elif node["op"] == "linalg.generic" and all(
             math.prod(s[:-1]) in (1, blocks) for s in operands
         ):

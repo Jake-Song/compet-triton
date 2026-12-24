@@ -39,13 +39,17 @@ def _expression(op, args):
     return f"mt.{_FUNCTIONS[op]}({', '.join(args)})"
 
 
-def _matmul(node):
-    body = ["acc = mt.dot(a, b)"]
+def _matmul(node, inputs):
+    # mt.bmm requires equal rank-3 batches. mt.dot also supports broadcast
+    # batch dimensions and the rank-4 head layout.
+    a, b = inputs[:2]
+    op = "bmm" if len(a) == len(b) == 3 and a[0] == b[0] else "dot"
+    body = [f"acc = mt.{op}(a, b)"]
     params = ["a", "b"]
     if len(node["inputs"]) == 3:
         params.append("bias")
         body.append("acc = acc + mt.load(bias)")
-    if node["activation"] == "relu":
+    if node.get("activation") == "relu":
         body.append("acc = mt.relu(acc)")
     body.append("mt.store(out, acc)")
     return params, body, (1,)
@@ -144,9 +148,9 @@ def compile_dsl_graph(plan, trace, shapes, labels, hw, tile, num_stages, swizzle
         sizes[key] = shape
         options = MatrixOptions()
         decorator = "@mt.jit"
-        if node["op"] == "npu.matmul":
-            name = f"matmul_{i}"
-            params, body, grid = _matmul(node)
+        if node["op"] in ("npu.matmul", "npu.batch_matmul"):
+            name = f"{node['op'].removeprefix('npu.')}_{i}"
+            params, body, grid = _matmul(node, inputs)
             options = MatrixOptions(tile, num_stages, swizzle, policy)
             attrs = [f"{k}={v!r}" for k, v in (("tile", tile), ("num_stages", num_stages),
                                                ("swizzle", swizzle)) if v is not None]

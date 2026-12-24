@@ -46,6 +46,22 @@ LogicalResult MatmulOp::verify() {
   return success();
 }
 
+LogicalResult BatchMatmulOp::verify() {
+  auto a = shape(getA()), b = shape(getB()), c = shape(getResult());
+  if (!validShape(getA()) || !validShape(getB()) || !validShape(getResult()) ||
+      a.size() < 2 || b.size() < 2 || c.size() < 3 || c.size() > 4 ||
+      c.size() != std::max(a.size(), b.size()) ||
+      a.back() != b[b.size()-2] || a[a.size()-2] != c[c.size()-2] || b.back() != c.back())
+    return emitOpError("expected static [...,M,K] x [...,K,N] -> [...,M,N]");
+  for (size_t d = 3; d <= c.size(); ++d) {
+    int64_t lhs = d > a.size() ? 1 : a[a.size()-d];
+    int64_t rhs = d > b.size() ? 1 : b[b.size()-d];
+    if ((lhs != rhs && lhs != 1 && rhs != 1) || c[c.size()-d] != std::max(lhs, rhs))
+      return emitOpError("incompatible batch dimensions");
+  }
+  return success();
+}
+
 static bool ring(Value v) {
   auto ty = cast<MemRefType>(v.getType());
   return ty.getRank() == 3 && llvm::all_of(ty.getShape(), [](int64_t d) { return d > 0; });

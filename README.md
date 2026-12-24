@@ -130,7 +130,12 @@ print(backend.paths[-1])
 [실행 검증](tests/frontend/test_torch_dsl.py)은 GEMM과 bias·ReLU, 전치, 브로드캐스트, 꼬리 타일, 마지막 축 축약과
 안정적인 Softmax를 조합한 단일 헤드 Attention을 포함합니다. 정적 1~4차원 입력에서 `view`·`reshape`·`flatten`은
 버퍼를 공유합니다. `transpose`·`permute`는 NPU 타일을 재배치하며, 배치·헤드 축 브로드캐스트와
-마지막 축 축약을 지원합니다. 생성한 DSL의 축약은 행 전체가 VMEM에 들어가야 합니다. 두 PyTorch 백엔드 모두 입력의 자료형과 장치 변환은 모델 호출 전에 수행하세요.
+마지막 축 축약을 지원합니다. [배치 행렬곱](tests/frontend/test_torch_transformer.py)은 `torch.bmm`과
+`[..., M, K] @ [..., K, N]`을 `MXU.BATCH`로 실행합니다. 같은 크기의 3차원 배치는 `mt.bmm`,
+서로 다른 차원이나 브로드캐스트를 쓰는 배치는 `mt.dot`으로 출력합니다. `tile=(BM, BN, BK)`로 분할 크기를
+정할 수 있습니다. 2차원 GEMM 전용 스케줄 정책은 배치 행렬곱에 적용할 수 없습니다.
+
+생성한 DSL의 축약은 행 전체가 VMEM에 들어가야 합니다. 두 PyTorch 백엔드 모두 입력의 자료형과 장치 변환은 모델 호출 전에 수행하세요.
 현재 Torch-MLIR 패스에서 `Tensor.to()`가 생성하는 `_assert_tensor_metadata`를 처리하면 프로세스가 중단되므로
 이 연산을 발견하면 컴파일 오류를 반환합니다. 이미 FP32인 입력의 `.float()`도 같은 검사를 생성할 수 있습니다.
 

@@ -5,7 +5,10 @@ from minitriton._mlir import ir, passmanager
 
 def optimize(module: ir.Module) -> None:
     """Fuse compatible elementwise producers before selecting an MXU epilogue."""
-    pipeline = "builtin.module(canonicalize,cse,func.func(linalg-fuse-elementwise-ops),canonicalize,cse)"
+    # Folding reshape operations into a contraction first can turn it into
+    # a generic region with extra producers in its multiply-accumulate body.
+    pipeline = ("builtin.module(canonicalize,cse,npu-select-batch-matmul,canonicalize,"
+                "func.func(linalg-fuse-elementwise-ops),canonicalize,cse)")
     passmanager.PassManager.parse(pipeline).run(module.operation)
     module.operation.verify()
 

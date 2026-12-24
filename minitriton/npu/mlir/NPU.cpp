@@ -1,5 +1,6 @@
 // The Python extension and CLI run the same passes on a native module.
 #include "NPU.h"
+#include "NPUPass.h"
 #include "MatmulCost.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -444,14 +445,6 @@ namespace {
 using namespace npu;
 using namespace llvm::json;
 
-template <LogicalResult (*Run)(ModuleOp)>
-struct NPUPass : PassWrapper<NPUPass<Run>, OperationPass<ModuleOp>> {
-  void runOnOperation() override {
-    if (failed(Run(this->getOperation())))
-      this->signalPassFailure();
-  }
-};
-
 // Keep the full ranking out of the lowered IR and the pass snapshots.
 struct TilePass : PassWrapper<TilePass, OperationPass<ModuleOp>> {
   std::vector<MatrixCost> &costs;
@@ -632,6 +625,7 @@ LogicalResult npu::run(ModuleOp module, StringRef mode, llvm::raw_ostream &out) 
     return compile(module, out);
   if (mode == "--lower-graph") {
     PassManager pm(module.getContext());
+    pm.addPass(std::make_unique<NPUPass<npu::selectBatchMatmul>>());
     pm.addPass(std::make_unique<NPUPass<npu::lowerGraph>>());
     if (failed(pm.run(module)) || failed(verify(module)))
       return failure();

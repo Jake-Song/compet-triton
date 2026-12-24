@@ -52,6 +52,14 @@ class Tiles:
         self.fn.add_op("tt.return")
         return Module(self.fn), grid
 
+    def product(self):
+        """Keep the whole contraction visible to the shared MXU tile planner."""
+        a, b = [self.emit("tt.load", x, ty=TensorType(x.ty.shape, F32)) for x in self.inputs]
+        result = self.emit("tt.bmm", a, b, ty=TensorType(self.out.ty.shape, F32))
+        self.fn.add_op("tt.store", [self.out, result])
+        self.fn.add_op("tt.return")
+        return Module(self.fn)
+
     def transpose(self, order, capacity):
         # Two live tiles, each aligned to a 64-byte VMEM slot. Limit the
         # footprint while favoring contiguous reads of the innermost axis.

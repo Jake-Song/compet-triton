@@ -1,6 +1,7 @@
 // Lower tensor contractions in place, preserving the imported SSA graph and
 // function results. Other Linalg regions remain available to VPU selection.
 #include "NPU.h"
+#include "NPUPass.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -121,6 +122,82 @@ static bool directMap(AffineMap map, ArrayRef<int64_t> dims) {
     if (!matchesIndex(map.getResult(axis), axis, size))
       return false;
   return true;
+}
+
+// A one-input copy that only replicates leading axes can be read directly
+// by the MXU tile loader. Do not bypass a transpose or any scalar arithmetic.
+static Value batchSource(Value v) {
+  auto op = v.getDefiningOp<linalg::GenericOp>();
+  if (!op || op.getNumDpsInputs() != 1 || op.getNumDpsInits() != 1 ||
+      op.getNumReductionLoops() || !op.getIndexingMapsArray().back().isIdentity())
+    return v;
+  auto &body = op.getRegion().front();
+  Value src = op.getInputs().front();
+  auto in = shape(src), out = shape(v);
+  if (!body.without_terminator().empty() || body.getTerminator()->getOperand(0) != body.getArgument(0) ||
+      in.size() < 2 || in.size() > out.size() || in.take_back(2) != out.take_back(2))
+    return v;
+  auto map = op.getIndexingMapsArray().front();
+  for (auto [i, dim] : llvm::enumerate(in)) {
+    unsigned axis = out.size() - in.size() + i;
+    if (dim == out[axis] && matchesIndex(map.getResult(i), axis, dim))
+      continue;
+    if (dim != 1 || map.getResult(i) != getAffineConstantExpr(0, op.getContext()))
+      return v;
+  }
+  return src;
+}
+
+LogicalResult selectBatchMatmul(ModuleOp module) {
+  auto *ctx = module.getContext();
+  AffineExpr batch, m, n, k;
+  bindDims(ctx, batch, m, n, k);
+  const SmallVector<ReassociationIndices, 4> mergeBatch{{0, 1}, {2}, {3}};
+  for (auto fn : module.getOps<func::FuncOp>()) {
+    if (!llvm::hasSingleElement(fn.getBody()))
+      continue;
+    for (auto mm : llvm::make_early_inc_range(fn.front().getOps<linalg::BatchMatmulOp>())) {
+      auto maps = mm.getIndexingMapsArray();
+      auto init = mm.getOutputs().front().getDefiningOp<linalg::FillOp>();
+      if (!init || !zero(init.getInputs().front()) ||
+          maps[0] != AffineMap::get(4, 0, {batch, m, k}, ctx) ||
+          maps[1] != AffineMap::get(4, 0, {batch, k, n}, ctx) ||
+          maps[2] != AffineMap::get(4, 0, {batch, m, n}, ctx))
+        return mm.emitError("expected a zero-initialized standard batched product");
+      Value a = mm.getInputs()[0], b = mm.getInputs()[1], result = mm->getResult(0);
+      // Torch folds batch and heads into a single dimension for Linalg.
+      // Recover them only when both operands and the result agree.
+      auto lhs = a.getDefiningOp<tensor::CollapseShapeOp>();
+      auto rhs = b.getDefiningOp<tensor::CollapseShapeOp>();
+      if (lhs && rhs && result.hasOneUse()) {
+        auto expand = dyn_cast<tensor::ExpandShapeOp>(*result.getUsers().begin());
+        if (expand && lhs.getReassociationIndices() == mergeBatch &&
+            rhs.getReassociationIndices() == mergeBatch && expand.getReassociationIndices() == mergeBatch &&
+            shape(lhs.getSrc()).take_front(2) == shape(expand.getResult()).take_front(2) &&
+            shape(rhs.getSrc()).take_front(2) == shape(expand.getResult()).take_front(2)) {
+          a = lhs.getSrc();
+          b = rhs.getSrc();
+          result = expand.getResult();
+        }
+      }
+      Value x = batchSource(a), y = batchSource(b);
+      auto out = shape(result);
+      // An explicit expand may create a batch axis absent from both inputs.
+      // In that case keep the original broadcast stage.
+      for (size_t d = 3; d <= out.size(); ++d) {
+        int64_t dx = d > shape(x).size() ? 1 : shape(x)[shape(x).size() - d];
+        int64_t dy = d > shape(y).size() ? 1 : shape(y)[shape(y).size() - d];
+        if (std::max(dx, dy) != out[out.size() - d] || std::max(shape(x).size(), shape(y).size()) < d)
+          x = a;
+      }
+      auto product = OpBuilder(mm).create<BatchMatmulOp>(mm.getLoc(), result.getType(), x, y);
+      result.replaceAllUsesWith(product.getResult());
+      if (result.getDefiningOp() != mm.getOperation())
+        result.getDefiningOp()->erase();
+      mm.erase();
+    }
+  }
+  return success();
 }
 
 // A keepdim max may use an input-free generic for the -inf initializer.
@@ -287,6 +364,8 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     ValueRange operands = op.getOperands();
     if (auto mm = dyn_cast<MatmulOp>(op)) {
       node["activation"] = mm.getActivation();
+    } else if (isa<BatchMatmulOp>(op)) {
+      // Both operands are already explicit in the NPU operation.
     } else if (auto trans = dyn_cast<linalg::TransposeOp>(op)) {
       node["permutation"] = dimensions(trans.getPermutation());
       operands = op.getOperands().take_front(1);

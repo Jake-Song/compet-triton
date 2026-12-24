@@ -38,6 +38,7 @@ def import_torch(model, inputs, context: ir.Context):
         raise ValueError("Unsupported tensor metadata assertion in Torch-MLIR. "
                          "Move explicit dtype/device casts outside the compiled FP32 model.")
     trace = [PassSnapshot("torch.export", str(program.graph)), PassSnapshot("torch.mlir", str(module))]
-    pipeline = "builtin.module(torch-function-to-torch-backend-pipeline,torch-backend-to-linalg-on-tensors-backend-pipeline)"
+    pipeline = ("builtin.module(npu-prepare-torch,torch-function-to-torch-backend-pipeline,"
+                "torch-backend-to-linalg-on-tensors-backend-pipeline)")
     passmanager.PassManager.parse(pipeline).run(module.operation)
     return module, trace, program, tuple(bindings)

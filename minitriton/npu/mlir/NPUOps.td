@@ -31,6 +31,13 @@ def MatmulOp : NPU_Op<"matmul"> {
   let hasVerifier = 1;
 }
 
+// Whole tensors with trailing matrix dimensions and broadcast batch axes.
+def BatchMatmulOp : NPU_Op<"batch_matmul"> {
+  let arguments = (ins AnyRankedTensor:$a, AnyRankedTensor:$b);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}
+
 // Physical 3D allocation [slots, rows, columns]. C slots retire at store completion.
 def AllocOp : NPU_Op<"vmem_alloc"> {
   let arguments = (ins Offset:$offset, Positive:$phase);

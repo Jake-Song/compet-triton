@@ -1,6 +1,7 @@
 // Use MLIR's typed Python capsules. The Python owner retains the original module
 // for structural matches and subsequent autotuning trials.
 #include "NPU.h"
+#include "NPUPass.h"
 #include <nanobind/stl/map.h>
 #include "mlir/Bindings/Python/NanobindAdaptors.h"
 #include "mlir/CAPI/IR.h"
@@ -50,6 +51,12 @@ NB_MODULE(_site_initialize_0, m) {
   PassPipelineRegistration<>(
       "torch-backend-to-linalg-on-tensors-backend-pipeline", "Lower Torch to Linalg",
       torch::TorchConversion::createTorchBackendToLinalgOnTensorsBackendPipeline);
+  PassPipelineRegistration<>(
+      "npu-prepare-torch", "Legalize Torch operators for static MiniNPU inference",
+      [](OpPassManager &pm) { pm.addPass(std::make_unique<npu::NPUPass<npu::prepareTorch>>()); });
+  PassPipelineRegistration<>(
+      "npu-select-batch-matmul", "Preserve batched products before Linalg fusion",
+      [](OpPassManager &pm) { pm.addPass(std::make_unique<npu::NPUPass<npu::selectBatchMatmul>>()); });
   registerTransformsPasses();
   registerLinalgPasses();
   m.def("register_dialects", [](MlirDialectRegistry handle) {

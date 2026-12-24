@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 import minitriton as mt
 from mininpu import NPUSimulator, assemble
+from minitriton.npu.mlir import verify_npu_ir
 
 
 def tensors(*shapes):
@@ -132,3 +133,65 @@ def test_multiaxis_broadcast_and_keepdim(tmp_path, batch):
 def test_rank_limit():
     with pytest.raises(ValueError, match="rank 1 through 4"):
         mt.compile_torch(torch.nn.Identity(), torch.ones(1, 2, 1, 3, 4))
+
+
+def test_bmm_and_tiled_k(tmp_path):
+    class Batched(torch.nn.Module):
+        def forward(self, x, y):
+            return torch.bmm(x, y)
+
+    args = tensors((3, 5, 19), (3, 19, 7))
+    direct, dsl = check_backends(tmp_path, Batched(), args, tile=(4, 4, 8), dynamo=True)
+    assert "mt.bmm(" in dsl.dsl_source
+    for program in (direct, dsl):
+        assert "npu.batch_matmul" in program.npuir
+        stage, = program.kernel.stages
+        assert stage.kernel.dispatch_grid == (2, 2, 3)
+        assert "MXU.BATCH" in program.npuasm and "LOOP" in program.npuasm
+
+
+@pytest.mark.parametrize("left,right", [
+    ((3, 5), (2, 5, 7)),
+    ((1, 3, 5), (2, 5, 7)),
+    ((2, 3, 5), (1, 5, 7)),
+    ((2, 1, 3, 5), (1, 4, 5, 7)),
+    ((2, 3, 4, 5), (3, 5, 7)),
+    ((1, 1, 1, 1), (1, 1, 1, 1)),
+])
+def test_batched_matmul_broadcast_without_replication(tmp_path, left, right):
+    class Product(torch.nn.Module):
+        def forward(self, x, y):
+            return x @ y
+
+    for program in check_backends(tmp_path, Product(), tensors(left, right)):
+        stage, = program.kernel.stages
+        assert "MXU.BATCH" in stage.kernel.npuasm
+        # A single MXU kernel addresses both inputs directly.
+        assert "linalg.generic" not in program.npuir
+
+
+def test_batched_projection_and_multihead_attention(tmp_path):
+    class Attention(torch.nn.Module):
+        def forward(self, q, k, v, w, b):
+            p = ((q @ k.transpose(-2, -1)) * 0.25).softmax(-1)
+            context = (p @ v).transpose(1, 2).reshape(1, 5, 21)
+            return F.linear(context, w, b), p
+
+    args = tensors((1, 3, 5, 9), (1, 3, 7, 9), (1, 3, 7, 7), (11, 21), (11,))
+    for program in check_backends(tmp_path, Attention(), args, dynamo=True):
+        assert program.npuir.count('"npu.batch_matmul"') == 3
+        assert program.npuasm.count("MXU.BATCH") >= 3
+
+
+def test_batch_matmul_verifier():
+    source = """module {
+      func.func @main(%a: tensor<2x3x4xf32>, %b: tensor<2x4x5xf32>) -> tensor<2x3x5xf32> {
+        %c = "npu.batch_matmul"(%a, %b) : (tensor<2x3x4xf32>, tensor<2x4x5xf32>) -> tensor<2x3x5xf32>
+        return %c : tensor<2x3x5xf32>
+      }
+    }"""
+    verify_npu_ir(source)
+    with pytest.raises(ValueError, match="incompatible batch dimensions"):
+        verify_npu_ir(source.replace("2x4x5", "3x4x5"))
+    with pytest.raises(ValueError, match="expected static"):
+        verify_npu_ir(source.replace("2x4x5", "2x6x5"))
