@@ -165,12 +165,10 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, target, epilogue, module,
                    shrink=policy.tail_policy == "shrink", load_balance=policy.load_balance)
     if core.mxu.dataflow != "throughput":
         options["pe_dataflow"] = PE_DATAFLOWS.index(core.mxu.dataflow)
-    if sram is not None:
-        options.update(**sram.options(), bank_aware=target.policy.bank_aware and policy.bank_aware)
-    if hw.fabric is not None:
-        mapping = -1 if policy.core_mapping == "auto" else MAPPINGS.index(policy.core_mapping)
-        routing = -1 if policy.noc_routing == "auto" else ROUTINGS.index(policy.noc_routing)
-        options.update(**hw.fabric.v1_config(), core_mapping=mapping, noc_routing=routing)
+    options.update(**sram.options(), bank_aware=target.policy.bank_aware and policy.bank_aware)
+    mapping = -1 if policy.core_mapping == "auto" else MAPPINGS.index(policy.core_mapping)
+    routing = -1 if policy.noc_routing == "auto" else ROUTINGS.index(policy.noc_routing)
+    options.update(**hw.fabric.v1_config(), core_mapping=mapping, noc_routing=routing)
     options["weight_packing"] = -1 if policy.weight_packing == "auto" else int(bool(policy.weight_packing))
     options["multicast"] = -1 if policy.multicast == "auto" else int(bool(policy.multicast))
     if policy.prefetch_distance == "auto":
@@ -210,7 +208,7 @@ def lower_matrix(name, m, n, k, tile, stages, swizzle, target, epilogue, module,
     a_bytes, b_bytes = bm * bk * 4, bk * bn * 4
     sa = SwizzleEncoding(max_phase=a["phase"]) if swizzle else None
     sb = SwizzleEncoding(max_phase=b["phase"]) if (swizzle and not plan.get("weight_packing")) else None
-    banks = dict(num_banks=sram.banks, access_width=sram.lanes) if sram else {}
+    banks = dict(num_banks=sram.banks, access_width=sram.lanes)
     # Preserve the simulator's public shape/statistics API as a readout of MLIR.
     ir = MatMulIR(
         name, m, n, k, block_m=bm, block_n=bn, block_k=bk, tiled=True,

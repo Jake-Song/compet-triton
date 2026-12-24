@@ -8,7 +8,7 @@
 namespace npu {
 struct BankLayout {
   int64_t banks = 0, reads = 1, writes = 1, lanes = 16;
-  bool optimize = false, contend = false;
+  bool optimize = false, contend = false, conflicts = true;
 
   bool valid() const {
     return banks >= 0 && banks <= 256 && std::min({reads, writes, lanes}) > 0 &&
@@ -35,7 +35,8 @@ struct Swizzle {
 // All offsets are FP32 words. The physical stride survives shrinking the tail.
 inline BankCost matrixBanks(const BankLayout &hw, Swizzle sa, Swizzle sb, int64_t a, int64_t b, int64_t m,
                             int64_t n, int64_t k, int64_t bk, int64_t bn, int64_t hit, bool packB = false) {
-  // The default layout models independent 32-bank operand memories.
+  if (!hw.conflicts) return {};
+  // Legacy low-level callers without a layout use independent operand memories.
   BankGroup read, write;
   auto operand = [&](int64_t base, int64_t rows, int64_t cols, int64_t stride, Swizzle sw) {
     int64_t lanes = hw.banks ? hw.lanes : 16;

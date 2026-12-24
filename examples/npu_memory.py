@@ -38,8 +38,13 @@ def matrix_demo():
     b = rng.standard_normal((256, 256), dtype=np.float32)
     expected = a @ b
     print("\nHBM B/cycle    input policy    HBM read    cycles")
-    for bandwidth in (16, 64):
-        hw = mt.NPUMatMulHWConfig(dma_bytes_per_cycle=bandwidth, shared_sram_bytes=32768)
+    layout = mt.NPUSRAMConfig(read_ports=2, write_ports=2)
+    for bandwidth in (16, 128):
+        hw = mt.NPUHardwareSpec(
+            core=mt.NPUCoreConfig(vmem=mt.VMEMConfig(layout=layout)),
+            shared_sram=mt.SharedSRAMConfig(size_bytes=32768),
+            fabric=mt.NPUFabricConfig(hbm=mt.HBMConfig(bytes_per_cycle=bandwidth)),
+        )
         kernel = mt.compile_npu_matmul(32, 256, 256, hw=hw, memory_policy="auto")
         for cost in kernel.cost_candidates:
             selected = cost.memory_policy == kernel.grid.memory_policy

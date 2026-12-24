@@ -40,7 +40,7 @@ def test_simulation_controls_and_keyword_precedence():
 def test_dsl_reuses_matrix_and_vector_code_across_runs():
     x = np.ones(64, "f")
     out = np.empty_like(x)
-    options = mt.NPUSimulationOptions(trace=True, check_bits=True)
+    options = mt.NPUSimulationOptions(trace=True, check_bits=True, noc_contention=False, sram_port_contention=False)
     for kernel, args, kwargs, expected in (
         (_add, (x, x, out, x.size), dict(BLOCK_SIZE=64), 2),
         (_product, (x.reshape(8, 8), x.reshape(8, 8), out.reshape(8, 8)), {}, 8),
@@ -50,6 +50,7 @@ def test_dsl_reuses_matrix_and_vector_code_across_runs():
         out.fill(0)
         traced = kernel[1](*args, **kwargs, simulation=options)
         assert traced is compiled and traced.last_sim_stats.timeline
+        assert traced.last_sim_stats.contention == options.contention()
         np.testing.assert_array_equal(out, expected)
 
 
@@ -60,10 +61,12 @@ def test_graph_options_reach_all_stages_and_replay():
 
     x, w = torch.ones(8, 32), torch.ones(32, 16)
     program = mt.compile_torch(Projection(), x, w)
-    options = mt.NPUSimulationOptions(trace=True)
+    options = mt.NPUSimulationOptions(trace=True, hbm_contention=False, sram_bank_conflicts=False)
     torch.testing.assert_close(program(x, w, simulation=options), Projection()(x, w))
     stats = program.kernel.last_sim_stats
     assert len(stats.stages) == 2 and all(s.timeline for s in stats.stages)
+    assert all(s.contention == options.contention() for s in stats.stages)
+    assert stats.hbm_wait_cycles == stats.bank_read_stall_cycles == stats.bank_write_stall_cycles == 0
     sim = NPUSimulator().load_binary(program.binary).bind_inputs(x, w)
     assert sim.run(simulation=options) == stats
     assert sim.stats().timeline == stats.timeline
@@ -76,9 +79,11 @@ def test_attention_can_trace_and_check_instruction_budget_separately():
     out = np.empty_like(x)
     args = (x, x, x, out, 16, 16, 16)
     kernel = flash_attention_tiled.compile(*args, BM=16, BN=16, SCALE=0.25)
-    options = mt.NPUSimulationOptions(trace=True)
+    options = mt.NPUSimulationOptions(trace=True, sram_bank_conflicts=False, noc_contention=False)
     stats = kernel.launch(1, args, simulation=options)
-    assert stats.timeline
+    assert stats.timeline and stats.contention == options.contention()
+    assert stats.bank_read_stall_cycles == stats.bank_write_stall_cycles == 0
+    assert kernel.launch(1, args).bank_read_stall_cycles > 0
     np.testing.assert_array_equal(out, x)
     with pytest.raises(HazardError, match="budget"):
         kernel.launch(1, args, simulation=replace(options, max_steps=1))

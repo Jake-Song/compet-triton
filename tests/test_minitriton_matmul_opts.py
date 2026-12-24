@@ -29,6 +29,8 @@ def test_npu_matmul_progressive_optimization_speedup_and_accuracy() -> None:
         dma_startup_cycles=100,
         dma_bytes_per_cycle=64,
         bank_conflict_penalty=4,
+        sram=mt.NPUSRAMConfig(read_ports=2, write_ports=2),
+        fabric=mt.NPUFabricConfig(hbm_bytes_per_cycle=256),
     )
 
     configs = [

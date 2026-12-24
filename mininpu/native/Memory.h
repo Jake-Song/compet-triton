@@ -3,7 +3,7 @@
 
 namespace npu {
 inline Int contiguous(const BankLayout &hw, const Shape &offsets, Int count, bool write, Int width = 256) {
-  if (!hw.banks) return 0;
+  if (!hw.conflicts || !hw.banks) return 0;
   Int lanes = std::min(width, hw.lanes);
   auto rounds = [&](Int n) {
     BankGroup group;

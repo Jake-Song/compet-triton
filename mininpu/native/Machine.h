@@ -153,8 +153,10 @@ public:
     }
     auto &entry = usage[{id, unit}];
     auto released = entry.second;
-    entry.first += e.end - e.start;
-    entry.second = e.end;
+    // Shared transfers can overlap with arbitration off. Their events arrive
+    // in start order, so accumulate the union of busy intervals.
+    entry.first += std::max<Int>(0, e.end - std::max(e.start, released));
+    entry.second = std::max(released, e.end);
     if (!trace) return;
     auto meta = py::dict(metadata.at(e.tag).attr("copy")());
     string name = meta.attr("pop")("opcode").cast<string>();
@@ -170,7 +172,7 @@ public:
     std::map<Int, Int> edges;
     for (auto source : e.parents) edges[source] = ready.at(source);
     auto &last = previous[{id, unit}];
-    if (last && released > e.issue) edges[last] = std::max(edges[last], released);
+    if (last && released > e.issue && released <= e.start) edges[last] = std::max(edges[last], released);
     if (e.port.cycles) {
       edges[e.port.blocker] = std::max(edges[e.port.blocker], e.start);
       meta["port_stall_cycles"] = e.port.cycles;
@@ -207,6 +209,10 @@ public:
   }
 };
 
+inline bool simulationFlag(const py::dict &cfg, const char *name) {
+  return !cfg.contains("simulation") || num(cfg["simulation"].cast<py::dict>(), name, 1);
+}
+
 inline FabricSpec fabricSpec(const py::dict &cfg, Int count) {
   if (!cfg.contains("fabric") || cfg["fabric"].is_none()) return {};
   auto d = cfg["fabric"].cast<py::dict>();
@@ -214,13 +220,22 @@ inline FabricSpec fabricSpec(const py::dict &cfg, Int count) {
                num(d, "hbm_bytes_per_cycle"), num(d, "link_bytes_per_cycle"),
                num(d, "hop_cycles"),          0};
   if (!f.valid(count) || !f.hbm) throw std::invalid_argument("Invalid fabric configuration");
+  f.contendHBM = simulationFlag(cfg, "hbm_contention");
+  f.contendNoC = simulationFlag(cfg, "noc_contention");
   return f;
 }
 
 inline BankLayout bankLayout(const py::dict &d) {
   BankLayout layout{num(d, "banks"), num(d, "read_ports"), num(d, "write_ports"), num(d, "lanes")};
-  layout.contend = num(d, "port_contention");
   if (!layout.valid() || !layout.banks) throw std::invalid_argument("Invalid SRAM layout");
+  return layout;
+}
+
+inline BankLayout runtimeLayout(const py::dict &cfg) {
+  if (!cfg.contains("sram") || cfg["sram"].is_none()) return {};
+  auto layout = bankLayout(cfg["sram"].cast<py::dict>());
+  layout.contend = simulationFlag(cfg, "sram_port_contention");
+  layout.conflicts = simulationFlag(cfg, "sram_bank_conflicts");
   return layout;
 }
 
@@ -233,10 +248,7 @@ inline Hardware hardware(const py::dict &cfg) {
               num(cfg, "shared_bytes_per_cycle", 256),
               num(cfg, "interconnect_startup_cycles", 20),
               num(cfg, "interconnect_bytes_per_cycle", 128),
-              {}};
-  if (cfg.contains("sram") && !cfg["sram"].is_none()) {
-    hw.layout = bankLayout(cfg["sram"].cast<py::dict>());
-  }
+              runtimeLayout(cfg)};
   auto flow = strval(cfg, "pe_dataflow", "throughput");
   if (flow == "output_stationary")
     hw.dataflow = PEDataflow::OutputStationary;

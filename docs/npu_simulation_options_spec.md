@@ -1,14 +1,18 @@
 # MiniNPU v1 시뮬레이션 옵션 명세
 
-2026-12-24 · [하드웨어 명세](NPU_HARDWARE_SPEC.md) · [컴파일러 정책 명세](NPU_COMPILER_POLICY_SPEC.md) · [구현 현황](NPU_IMPLEMENTATION_STATUS.md)
+2026-12-24 · [하드웨어 명세](npu_hardware_spec.md) · [컴파일러 정책 명세](npu_compiler_policy_spec.md) · [구현 현황](npu_implementation_status.md)
 
-[`NPUSimulationOptions`](../mininpu/options.py)는 한 번의 실행에서 수집할 기록, 수치 검증 방식과 명령 수 한도를 정한다.
+[`NPUSimulationOptions`](../mininpu/options.py)는 한 번의 실행에서 계산할 경합, 수집할 기록, 수치 검증 방식과 명령 수 한도를 정한다.
 같은 바이너리를 반복 실행하면서 옵션만 바꿀 수 있다. 실행 옵션은 하드웨어 헤더와 JIT 컴파일 캐시 키에 들어가지 않는다.
 
 ## 1. 옵션과 기본값
 
 | 필드 | 자료형과 기본값 | 동작 |
 |---|---|---|
+| `hbm_contention` | `bool = True` | 공유 HBM 포트에서 앞선 읽기·쓰기가 끝나기를 기다린다. |
+| `noc_contention` | `bool = True` | 각 홉에서 같은 방향의 링크를 사용 중인 전송이 끝나기를 기다린다. |
+| `sram_bank_conflicts` | `bool = True` | 한 명령의 동시 접근이 뱅크별 포트 수를 초과하면 추가 처리 시간을 부과한다. |
+| `sram_port_contention` | `bool = True` | 같은 코어의 다른 명령이 해당 VMEM 뱅크의 읽기 또는 쓰기 포트를 점유하면 기다린다. |
 | `trace` | `bool = False` | 명령 실행 이력과 자원별 타임라인을 저장한다. |
 | `check_bits` | `bool = False` | 정수 기반 참조 실행기와 중간 결과 및 최종 출력의 비트를 대조한다. |
 | `max_steps` | `int = 10_000_000` | 한 엔트리에서 실행할 수 있는 명령 수를 제한한다. 1 이상 2⁶³−1 이하의 정수다. |
@@ -16,6 +20,29 @@
 
 옵션 객체는 불변이며 필드는 키워드로 지정한다. `simulation=options`와 개별 키워드를 함께 주면 `None`이 아닌 개별 값이 우선한다.
 예를 들어 `simulation=options, trace=False`는 한 번만 기록을 끈다. 기존 콜백을 제거하려면 `dataclasses.replace(options, on_pe_update=None)`으로 새 객체를 만든다.
+
+### 경합 항목별 비교
+
+각 항목은 켜짐과 꺼짐 중 하나를 선택한다. HBM이나 NoC 경합을 끄면 해당 자원의 요청들이 겹쳐 진행될 수 있다.
+예를 들어 64 B/사이클인 HBM에 4,096 B 읽기 두 건이 동시에 도착하면 각각 64사이클이 걸린다. 경합을 켜면 두 번째 읽기는 64사이클을 더 기다리고, 끄면 두 건이 함께 끝난다.
+NoC의 홉 수, 홉 지연과 전송 시간도 유지된다. DMA 채널·큐 한도와 데이터 의존성은 계속 적용된다.
+
+`stats.contention`은 실행에 적용된 네 값을 보여 준다. `hbm_wait_cycles`, `link_wait_cycles`, `port_stall_cycles`는 요청별 대기의 합이다.
+같은 시간에 여러 요청이 대기할 수 있어 이 값들의 합은 총 실행 시간과 다르다. 뱅크 읽기 지연은 GEMM에서 `bank_conflict_stall_cycles`, 벡터에서 `bank_read_stall_cycles`에 기록한다. 쓰기 지연은 `bank_write_stall_cycles`다.
+
+[16개 조합 검증](../tests/test_npu_contention.py) 중 4코어 FP32 GEMM(64×64×64) 결과다. 타일은 32×32×16, 입력은 3슬롯, DMA는 2채널, VMEM은 8뱅크다. HBM은 128 B/사이클, 링크는 32 B/사이클로 고정했다.
+
+| 켠 항목 | HBM 대기 | 링크 대기 | 뱅크 읽기 지연 | 포트 대기 | 총 사이클 |
+|---|---:|---:|---:|---:|---:|
+| 없음 | 0 | 0 | 0 | 0 | 1,296 |
+| HBM 포트 | 2,394 | 0 | 0 | 0 | 1,616 |
+| NoC 링크 | 0 | 3,030 | 0 | 0 | 1,786 |
+| 명령 내부 뱅크 충돌 | 0 | 0 | 960 | 0 | 1,440 |
+| 유닛 간 SRAM 포트 | 0 | 0 | 0 | 1,116 | 1,424 |
+| 네 항목 모두 | 2,150 | 1,948 | 960 | 880 | 2,010 |
+
+한 항목을 끄면 다른 자원에 요청이 도착하는 시각도 달라진다. 병목을 비교할 때는 같은 바이너리에서 한 번에 한 항목만 바꾼다.
+[컴파일러](npu_compiler_policy_spec.md)는 기본 옵션으로 비용을 추정하고 튜닝한다.
 
 ## 2. 실행 경로
 
@@ -25,7 +52,11 @@
 | [표준 GEMM](../minitriton/npu/matmul_npu.py) `kernel.run(a, b, out, ...)` | `simulation=options` | `trace`, `check_bits`, `on_pe_update` |
 | [PyTorch 모델](../minitriton/npu/frontends.py) `program(x, w, ...)` | `simulation=options` | `trace`, `check_bits` |
 | [DSL](../minitriton/compiler.py) `kernel[grid](...)` 및 컴파일 후 `kernel.launch(...)` | `simulation=options` | `trace`, `check_bits` |
-| [독립 실행 CLI](../mininpu/__main__.py) `python -m mininpu run` | 개별 플래그 사용 | `--trace 파일명`, `--check-bits` |
+| [독립 실행 CLI](../mininpu/__main__.py) `python -m mininpu run` | 개별 플래그 사용 | `--trace 파일명`, `--check-bits`, 아래 경합 플래그 |
+
+CLI에서는 `--no-hbm-contention`, `--no-noc-contention`, `--no-sram-bank-conflicts`, `--no-sram-port-contention`을 조합한다.
+`--trace` JSON의 `contention`에 선택한 설정이 남는다. 웹 프로파일러의 **경합 시뮬레이션**에서도 네 항목을 따로 조절한다.
+모델의 모든 엔트리에 같은 실행 옵션이 적용된다.
 
 `grid`는 실행할 프로그램의 개수와 차원을 정하는 호출 인자다. 독립 실행기의 기본값은 1이며 바이너리에 고정된 그리드가 우선한다.
 연속 벡터 커널은 1차원, 명시적 타일 커널은 최대 3차원까지 지원한다. 모델은 엔트리마다 기록된 그리드를 사용한다.
@@ -61,6 +92,35 @@
 사이클이나 호스트 경과 시간을 제한하는 옵션은 없다.
 
 ## 5. 동일한 바이너리로 실행 조건 비교
+
+```python
+from dataclasses import replace
+import numpy as np
+import minitriton as mt
+
+chip = mt.NPUHardwareSpec(
+    num_cores=4,
+    core=mt.NPUCoreConfig(
+        dma=mt.DMAConfig(channels=2),
+        vmem=mt.VMEMConfig(layout=mt.NPUSRAMConfig(banks=8)),
+    ),
+    fabric=mt.NPUFabricConfig(
+        hbm=mt.HBMConfig(bytes_per_cycle=128),
+        noc=mt.NoCConfig(link_bytes_per_cycle=32),
+    ),
+)
+kernel = mt.compile_npu_matmul(64, 64, 64, hw=chip, block_m=32, block_n=32,
+                               block_k=16, num_stages=3, swizzle=False, split_k=1)
+x = np.ones((64, 64), dtype=np.float32)
+out = np.empty_like(x)
+options = mt.NPUSimulationOptions()
+for run in (options, replace(options, noc_contention=False)):
+    stats = kernel.run(x, x, out, simulation=run)
+    np.testing.assert_array_equal(out, x @ x)
+    print(stats.total_cycles, stats.hbm_wait_cycles, stats.link_wait_cycles)
+```
+
+추적과 비트 검증만 추가하면 실행 사이클이 유지된다.
 
 ```python
 import numpy as np

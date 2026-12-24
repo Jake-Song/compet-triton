@@ -34,7 +34,7 @@ class NoCConfig:
 
 @dataclass(frozen=True, init=False)
 class NPUFabricConfig:
-    """The v1 engine enables the shared memory port and directed mesh together."""
+    """Physical HBM port and directed mesh. Arbitration is selected per run."""
 
     hbm: HBMConfig
     noc: NoCConfig
@@ -82,12 +82,12 @@ class NPUFabricConfig:
 class FabricEngine(EventEngine):
     """Resolve submitted completion tickets in chronological order at finish()."""
 
-    def __init__(self, hw, *, trace=False, routing="xy"):
+    def __init__(self, hw, *, trace=None, simulation=None, routing="xy"):
         chip = getattr(hw, "hardware", hw)
         self.config = chip.fabric
         super().__init__(chip.num_cores, trace=trace, dma_channels=chip.core.dma.channels,
                          dma_queue_depth=chip.core.dma.queue_depth, fabric=chip.fabric.v1_config(), routing=routing,
-                         sram=chip.core.vmem.layout)
+                         sram=chip.core.vmem.layout, simulation=simulation)
 
     def finish(self):
         self._clock.finish()

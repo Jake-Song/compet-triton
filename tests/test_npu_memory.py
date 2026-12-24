@@ -14,7 +14,7 @@ from minitriton.npu.mlir import verify_npu_ir
 
 
 def run_branches(capacity=8192, *, width=128, reuse=True, spill=True):
-    cfg = mt.NPUTargetConfig(tile_elems=width, vmem_size_bytes=capacity, allow_spill=spill)
+    cfg = mt.NPUTargetConfig(tile_elems=width, vmem_size_bytes=capacity, allow_spill=spill, bank_aware=False)
     params = [ParamSpec(key, PointerType(F32), None) for key in ("x", "out")]
     params.append(ParamSpec("n", I32, None))
     kernel = mt.compile_npu_kernel(branches.fn, params, {"BLOCK_SIZE": 4 * width},
@@ -86,7 +86,9 @@ def test_overflow_serial_fallback_then_private_spill_with_tail():
     assert result.spill_bytes_written == result.spill_bytes_read == nbytes
     assert result.dma_bytes_written == result.dma_bytes_read == 2 * nbytes
     assert result.spill_cycles == 2 * 8 * (kernel.target.dma_startup_cycles + 8)
-    assert result.vliw_cycles == serial.last_sim_stats.vliw_cycles + result.spill_cycles
+    # In addition to local DMA, each spill and reload crosses the HBM port.
+    hbm_cycles_per_tile = 512 // kernel.target.hardware.fabric.hbm.bytes_per_cycle
+    assert result.vliw_cycles == serial.last_sim_stats.vliw_cycles + result.spill_cycles + 2 * 8 * hbm_cycles_per_tile
     assert serial.last_sim_stats.vliw_cycles > pipeline.vliw_cycles
     for snapshot in kernel.npu_pass_trace:
         assert verify_npu_ir(snapshot.ir_text).strip() == snapshot.ir_text.strip()
@@ -167,7 +169,9 @@ def test_overlapping_hbm_lifetimes_keep_one_backing_copy_per_value():
 
 @pytest.mark.parametrize("shape,promote", [((32, 256, 256), "shared_a"), ((256, 32, 256), "shared_b")])
 def test_promotion_respects_reuse_capacity_and_transfer_cost(shape, promote):
-    hw = mt.NPUMatMulHWConfig(shared_sram_bytes=32768, dma_bytes_per_cycle=16)
+    hw = mt.NPUMatMulHWConfig(shared_sram_bytes=32768, dma_bytes_per_cycle=16,
+                              sram=mt.NPUSRAMConfig(read_ports=2, write_ports=2),
+                              fabric=mt.NPUFabricConfig(hbm_bytes_per_cycle=256))
     slow = mt.compile_npu_matmul(*shape, hw=hw, memory_policy="auto")
     fast = mt.compile_npu_matmul(*shape, hw=replace(hw, dma_bytes_per_cycle=64), memory_policy="auto")
     assert {c.memory_policy for c in slow.cost_candidates} == {"direct", promote}

@@ -151,12 +151,14 @@ class ResourceTimeline:
 class EventEngine(ResourceTimeline):
     """Submit commands directly to the same clock used by compiled kernels."""
 
-    def __init__(self, num_cores=1, *, trace=False, dma_channels=1, dma_queue_depth=0,
-                 fabric=None, routing="xy", sram: NPUSRAMConfig | None = None):
+    def __init__(self, num_cores=1, *, trace=None, simulation=None, dma_channels=1, dma_queue_depth=0,
+                 fabric=None, routing="xy", sram: NPUSRAMConfig = NPUSRAMConfig()):
         if type(num_cores) is not int or num_cores < 1:
             raise ValueError("num_cores must be a positive integer")
-        if type(trace) is not bool:
-            raise ValueError("trace must be boolean")
+        from .options import NPUSimulationOptions
+
+        options = NPUSimulationOptions.resolve(simulation, trace=trace)
+        trace = options.trace
         validate_dma(dma_channels, dma_queue_depth)
         from ._native import EventClock
 
@@ -164,11 +166,11 @@ class EventEngine(ResourceTimeline):
         self._slots = [None] * num_cores
         self._trace = trace
         config = {"fabric": fabric} if fabric else {}
-        if sram is not None:
-            if not isinstance(sram, NPUSRAMConfig):
-                raise TypeError("Expected NPUSRAMConfig for sram")
-            config["sram"] = asdict(sram)
-        self._contention = bool(sram and sram.port_contention)
+        if not isinstance(sram, NPUSRAMConfig):
+            raise TypeError("Expected NPUSRAMConfig for sram")
+        config["sram"] = asdict(sram)
+        config["simulation"] = options.contention()
+        self._contention = options.sram_port_contention
         self._clock = EventClock(num_cores, dma_channels, dma_queue_depth, config,
                                  ("xy", "yx", "adaptive").index(routing), trace)
 

@@ -11,7 +11,7 @@ from minitriton.profiler import ProfilerHandler, simulate
 
 MATRIX = dict(kind="matrix", m=64, n=128, k=64, dim=16, cores=2, tile="32x32x16",
               flow="output_stationary", channels=2, bandwidth=64, stages=2,
-              tune=False, fabric=False, xor=True)
+              tune=False, xor=True)
 VECTOR = dict(kind="vector", size=1003, chunk=128, channels=2, bandwidth=64)
 
 
@@ -47,7 +47,7 @@ def test_local_profiler():
     assert not data["matrix"] and data["blocks"] == 2
     assert data["profile"]["hbm_bytes_read"] == 2 * 1003 * 4
     assert data["profile"]["hbm_bytes_written"] == 1003 * 4
-    assert {"DMA_LD", "DMA_LD.1", "DMA_ST", "VPU"} == {e["resource"] for e in data["events"]}
+    assert {"HBM", "DMA_LD", "DMA_LD.1", "DMA_ST", "VPU"} == {e["resource"] for e in data["events"]}
 
 
 @pytest.mark.parametrize("config", [
@@ -63,9 +63,15 @@ def test_reject_invalid_simulation(config):
 def test_profiler_comparable_matrix_runs():
     two = simulate(MATRIX)
     four = simulate(dict(MATRIX, cores=4))
-    assert two["profile"]["total_cycles"] == four["profile"]["total_cycles"] * 2
+    assert (two["profile"]["total_cycles"], four["profile"]["total_cycles"]) == (5632, 3528)
     assert two["profile"]["hbm_bytes_read"] == four["profile"]["hbm_bytes_read"]
+    # The old web switch disabled both queues. Explicit run flags take precedence.
+    legacy = simulate(dict(MATRIX, fabric=False))
+    assert legacy["hbmWait"] == legacy["linkWait"] == 0
+    assert legacy["fabric"] == two["fabric"]
+    assert legacy["profile"]["total_cycles"] == 5504
     for data in (two, four):
+        assert len(data["contention"]) == 4 and all(data["contention"].values())
         assert data["profile"]["pe"]["executed_macs"] == 64 * 128 * 64
         assert len(data["profile"]["cores"]) == data["config"]["cores"]
         assert sum(r["operations"] for r in data["profile"]["resources"]) == len(data["events"])
@@ -84,8 +90,8 @@ def test_mesh_bandwidth_controls_are_independent():
     fast = simulate(dict(config, hbm=128))
     assert slow["dmaBandwidth"] == fast["dmaBandwidth"] == 64
     assert slow["fabric"]["link_bytes_per_cycle"] == fast["fabric"]["link_bytes_per_cycle"] == 128
-    assert slow["profile"]["total_cycles"] == 2868
-    assert fast["profile"]["total_cycles"] == 1844
+    assert slow["profile"]["total_cycles"] == 2932
+    assert fast["profile"]["total_cycles"] == 1964
     assert fast["hbmWait"] < slow["hbmWait"]
     assert fast["linkWait"] > slow["linkWait"]
     assert request("/api/run", dict(config, home=8))[0] == 400
@@ -115,3 +121,17 @@ def test_vector_and_matrix_share_device_controls():
     assert len(vector["profile"]["cores"]) == 2
     assert any(e["resource"] == "HBM" for e in vector["events"])
     assert request("/api/run", dict(VECTOR, **options, startup=7))[0] == 200
+
+
+@pytest.mark.parametrize("workload", [MATRIX, VECTOR])
+def test_web_contention_controls_and_hardware_are_separate(workload):
+    settings = dict(workload, cores=4, banks=8, hbm=128, link=32, fabric=False)
+    flags = dict(hbm_contention=False, noc_contention=True, sram_bank_conflicts=False, sram_port_contention=True)
+    data = simulate(dict(settings, **flags))
+    assert data["contention"] == flags
+    assert data["hbmWait"] == data["profile"]["bank_read_stall_cycles"] == 0
+    assert data["linkWait"] > 0
+    assert data["fabric"]["hbm_bytes_per_cycle"] == 128
+    assert data["sram"]["banks"] == 8 and "port_contention" not in data["sram"]
+    for field in flags:
+        assert request("/api/run", dict(settings, **{field: 1}))[0] == 400

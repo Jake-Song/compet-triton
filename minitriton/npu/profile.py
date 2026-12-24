@@ -158,7 +158,9 @@ def timeline_data(source) -> dict:
     report = profile_npu(stats)
     matrix = isinstance(stats, NPUMatMulStats)
     data = dict(profile=asdict(report), matrix=matrix, events=[asdict(e) for e in stats.timeline],
-                vmem=stats.vmem_used_bytes, capacity=stats.vmem_capacity_bytes)
+                vmem=stats.vmem_used_bytes, capacity=stats.vmem_capacity_bytes,
+                contention=stats.contention, hbmWait=stats.hbm_wait_cycles, linkWait=stats.link_wait_cycles,
+                noc=stats.noc_bytes)
     if isinstance(stats, GraphStats):
         data.update(kind="graph", stageCount=len(stats.stages))
     elif isinstance(stats, TileProgramStats):
@@ -171,14 +173,12 @@ def timeline_data(source) -> dict:
         dma, layout = hw.core.dma, hw.core.vmem.layout
         data.update(dmaChannels=dma.channels, dmaBandwidth=dma.bytes_per_cycle,
                     dmaStartup=dma.startup_cycles, queueDepth=dma.queue_depth,
-                    sram=asdict(layout) if layout else None)
-        if hw.fabric:
-            data.update(fabric=hw.fabric.v1_config(), order=kernel.grid.core_order if matrix else list(range(hw.num_cores)))
+                    sram=asdict(layout), fabric=hw.fabric.v1_config(),
+                    order=kernel.grid.core_order if matrix else list(range(hw.num_cores)))
     if matrix:
         data.update(stages=stats.num_stages, outputs=stats.output_stages, split=stats.split_k,
                     mapping=stats.core_mapping, reuse=stats.input_reuse, policy=stats.memory_policy,
-                    reused=stats.vmem_reused_bytes, noc=stats.noc_bytes, hbmWait=stats.hbm_wait_cycles,
-                    linkWait=stats.link_wait_cycles, dmaWait=stats.dma_wait_stall_cycles,
+                    reused=stats.vmem_reused_bytes, dmaWait=stats.dma_wait_stall_cycles,
                     outputWait=stats.output_wait_cycles, mxu=stats.mxu_utilization,
                     aLoads=stats.a_loads, bLoads=stats.b_loads, shared=stats.shared_bytes_read,
                     padding=stats.bank_padding_bytes, useful=stats.useful_mac_ratio, xor=stats.swizzled)

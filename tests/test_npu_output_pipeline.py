@@ -42,19 +42,21 @@ def check(kernel):
 
 def test_three_tiles_overlap_and_wait_for_slot_release():
     def compile(stages, cap=65536):
-        hw = mt.NPUMatMulHWConfig(vpu_width=4, dma_bytes_per_cycle=128, vmem_size_bytes=cap)
+        hw = mt.NPUMatMulHWConfig(vpu_width=4, dma_bytes_per_cycle=128, vmem_size_bytes=cap,
+                                  sram=mt.NPUSRAMConfig(read_ports=2, write_ports=2),
+                                  fabric=mt.NPUFabricConfig(hbm_bytes_per_cycle=256))
         return mt.compile_npu_matmul(32, 256, 16, hw=hw, num_stages=1, output_stages=stages,
                                      epilogue=mt.MatMulEpilogue(activation="relu"))
 
     one, two = check(compile(1)), check(compile(2))
     kernel = compile(None)
     three = check(kernel)
-    assert (one.total_cycles, two.total_cycles, three.total_cycles) == (4416, 2464, 2344)
-    assert (one.output_wait_cycles, two.output_wait_cycles, three.output_wait_cycles) == (0, 764, 428)
+    assert (one.total_cycles, two.total_cycles, three.total_cycles) == (4544, 2528, 2360)
+    assert (one.output_wait_cycles, two.output_wait_cycles, three.output_wait_cycles) == (0, 812, 420)
     assert three.output_stages == 3
     assert (one.vmem_used_bytes, two.vmem_used_bytes, three.vmem_used_bytes) == (8192, 12288, 16384)
     assert one.hbm_bytes_read == two.hbm_bytes_read == three.hbm_bytes_read
-    assert {(e.resource, e.output_slot) for e in three.timeline if e.start_cycle <= 428 < e.end_cycle} == {
+    assert {(e.resource, e.output_slot) for e in three.timeline if e.start_cycle <= 452 < e.end_cycle} == {
         ("DMA_ST", 0), ("VPU", 1), ("MXU", 2)
     }
     assert "DMA.ST.2D.ASYNC" in kernel.npuasm

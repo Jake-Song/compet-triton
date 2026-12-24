@@ -1,6 +1,6 @@
 # MiniNPU v1 컴파일러 정책 명세
 
-2026-12-24 · [하드웨어 명세](NPU_HARDWARE_SPEC.md) · [시뮬레이션 옵션 명세](NPU_SIMULATION_OPTIONS_SPEC.md) · [구현 현황](NPU_IMPLEMENTATION_STATUS.md)
+2026-12-24 · [하드웨어 명세](npu_hardware_spec.md) · [시뮬레이션 옵션 명세](npu_simulation_options_spec.md) · [구현 현황](npu_implementation_status.md)
 
 컴파일러는 칩의 자원 한도와 입력 형상을 기준으로 타일 크기, 데이터 배치, 전송 순서와 코어 배정을 결정한다.
 정책을 바꾸면 다시 컴파일해야 한다. v1 바이너리에는 선택한 스케줄과 메모리 배치가 반영된다. 탐색에 사용한 힌트는 바이너리에 저장하지 않는다. 탐색 후보와 튜닝 결과는 컴파일 결과 객체에서 확인한다.
@@ -17,7 +17,7 @@
 
 `target = mt.NPUTargetConfig(hardware=chip, policy=mt.NPUCompilerPolicy(...))`로 하드웨어와 공통 정책을 결합한다.
 칩만 넘기면 공통 정책에 기본값을 사용한다.
-[Transformer FFN 예제](NPU_HARDWARE_SPEC.md#ffn-example)에서 벡터 타일 크기가 메모리 점유량과 전송 횟수에 미치는 영향을 확인할 수 있다.
+[Transformer FFN 예제](npu_hardware_spec.md#ffn-example)에서 벡터 타일 크기가 메모리 점유량과 전송 횟수에 미치는 영향을 확인할 수 있다.
 
 | 진입점 | 공통 정책 전달 | GEMM 정책 전달 |
 |---|---|---|
@@ -36,7 +36,7 @@ JIT는 하드웨어와 공통 정책을 검증한 뒤 캐시를 조회한다. �
 |---|---|---|
 | `tile_elems` | `256` | 양의 32비트 정수. 원소별 벡터 연산을 나눌 크기 |
 | `allow_spill` | `False` | VMEM이 부족하면 직렬 배치를 시도하고 필요할 때 HBM으로 임시값을 내보내거나 입력을 다시 읽는다. |
-| `bank_aware` | `True` | 명시적인 `core.vmem.layout`이 있을 때 뱅크 충돌을 고려해 버퍼를 배치한다. |
+| `bank_aware` | `True` | `core.vmem.layout`에 따른 뱅크 충돌을 고려해 버퍼를 배치한다. |
 | `reorder_vpu` | `False` | 의존성을 지키면서 VMEM 할당 전에 VPU 연산 순서를 조정한다. |
 | `reuse_intermediate_buffers` | `True` | 별도 컴파일 인자다. 수명이 겹치지 않는 중간값의 버퍼를 재사용한다. |
 
@@ -77,14 +77,17 @@ GEMM은 공통 정책과 GEMM 정책의 `bank_aware`가 모두 참이어야 뱅�
 |---|---|---|
 | `split_k` | `None` | 일반 실행은 1이다. 탐색 시 1부터 `min(num_cores, ceil(K/BK))`까지 비교한다. 양의 정수로 고정할 수 있다. |
 | `load_balance` | `True` | 경계 타일, Split-K, 멀티캐스트에서 코어별 예상 종료 시간을 고려한다. 입력 상주 시 패널을 같은 코어에 배정하는 방식도 비교한다. |
-| `core_mapping` | `"linear"` | `"compact"`, `"snake"`, `"auto"`는 `fabric`이 필요하다. |
-| `noc_routing` | `"xy"` | `"yx"`, `"adaptive"`, `"auto"`는 `fabric`이 필요하다. |
+| `core_mapping` | `"linear"` | `"compact"`, `"snake"`, `"auto"`로 메시 위의 코어 배치를 바꾼다. |
+| `noc_routing` | `"xy"` | `"yx"`, `"adaptive"`, `"auto"`로 메시 경로를 선택한다. |
 | `multicast` | `False` | `True` 또는 `"auto"`. 활성 후보는 2코어 이상, `split_k=1`이어야 한다. A와 B를 모두 공유 SRAM에 두는 방식과 함께 쓸 수 없다. |
 
 예를 들어 4코어에서 K=48, BK=16이면 K 타일은 3개다. `split_k=4`는 허용되지 않는다.
 Split-K를 바꾸면 부분합의 덧셈 순서가 바뀔 수 있으므로 각 정책의 출력을 동일한 수치 기준으로 검증한다.
 
 ## 5. 탐색과 선택
+
+정적 비용 모델과 자동 튜닝은 네 가지 경합을 모두 계산한다. `bank_aware`는 컴파일 시 주소 배치에만 관여한다.
+실행 시 [경합 옵션](npu_simulation_options_spec.md)을 바꿔도 타일, 배치, 정적 예상 사이클과 튜닝 결과는 유지된다. 예상값과 실행값을 대조할 때는 경합 옵션을 기본값으로 둔다.
 
 | 필드 | 기본값 | 효과 |
 |---|---|---|

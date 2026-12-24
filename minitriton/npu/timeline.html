@@ -71,7 +71,14 @@
       <label><input type="checkbox" name="xor" checked>XOR 스위즐</label>
       <label><input type="checkbox" name="tune">입력 재사용 자동 튜닝</label>
     </fieldset>
-    <label><input type="checkbox" name="fabric">공유 HBM · XY 메시</label>
+    <details open>
+      <summary>경합 시뮬레이션</summary>
+      <label class="check"><input type="checkbox" name="hbm_contention" checked>HBM 포트 경합</label>
+      <label class="check"><input type="checkbox" name="noc_contention" checked>NoC 링크 경합</label>
+      <label class="check"><input type="checkbox" name="sram_bank_conflicts" checked>명령 내부 SRAM 뱅크 충돌</label>
+      <label class="check"><input type="checkbox" name="sram_port_contention" checked>유닛 간 SRAM 포트 경합</label>
+      <small>경합을 꺼도 전송 대역폭과 홉 지연은 유지됩니다.</small>
+    </details>
     <details id="memorySettings">
       <summary>메모리 · 전송 설정</summary>
       <div class="fields">
@@ -87,10 +94,9 @@
         <label>읽기 포트<select name="reads"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
         <label>쓰기 포트<select name="writes"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
       </div>
-      <label class="check"><input type="checkbox" name="contention">유닛 간 SRAM 포트 경합</label>
-      <small>각 유닛이 접근한 뱅크의 포트를 명령 구간 단위로 예약합니다.</small>
     </details>
-    <fieldset id="mesh" hidden disabled>
+    <details id="mesh">
+      <summary>HBM · NoC 설정</summary>
       <div class="fields">
         <label>HBM B/cycle<select name="hbm"><option>16</option><option>32</option><option selected>64</option><option>128</option><option>256</option><option>512</option></select></label>
         <label>링크 B/cycle<select name="link"><option>16</option><option>32</option><option>64</option><option selected>128</option><option>256</option><option>512</option></select></label>
@@ -100,7 +106,7 @@
         <label>메시 열<select name="cols"><option>1</option><option selected>2</option><option>4</option><option>8</option></select></label>
       </div>
       <label>메모리 노드 (코어 번호)<input type="number" name="home" min="0" value="0" required></label>
-    </fieldset>
+    </details>
     <button class="primary" type="submit" id="run" data-icon="play">시뮬레이션 실행</button>
   </form>
   <section class="recent">

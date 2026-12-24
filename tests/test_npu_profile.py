@@ -54,16 +54,18 @@ def check_counters(stats):
 
 
 def test_overlap_counts_time_once_and_excludes_control_waits():
-    hw = mt.NPUMatMulHWConfig(vpu_width=4, dma_bytes_per_cycle=128)
+    hw = mt.NPUMatMulHWConfig(vpu_width=4, dma_bytes_per_cycle=128,
+                              sram=mt.NPUSRAMConfig(read_ports=2, write_ports=2),
+                              fabric=mt.NPUFabricConfig(hbm_bytes_per_cycle=256))
     mm = mt.compile_npu_matmul(32, 256, 16, hw=hw, num_stages=1, output_stages=3,
                                epilogue=mt.MatMulEpilogue(activation="relu"))
     a, b = np.ones((32, 16), "f"), np.ones((16, 256), "f")
     stats = mm.run(a, b, np.empty((32, 256), "f"), trace=True)
     profile = check_counters(stats)
-    assert profile.total_cycles == 2344
+    assert profile.total_cycles == 2360
     core, = profile.cores
     assert core.active_cycles == 2276
-    assert core.mxu_vpu_store_overlap_cycles == 264
+    assert core.mxu_vpu_store_overlap_cycles == 192
     assert core.mxu_vpu_overlap_cycles == 448
     assert core.dma_compute_overlap_cycles == 1148
 
@@ -71,7 +73,7 @@ def test_overlap_counts_time_once_and_excludes_control_waits():
 def test_vector_timeline_accepts_kernel_and_stats(tmp_path):
     x = np.arange(1003, dtype=np.float32)
     out = np.empty_like(x)
-    hw = mt.NPUTargetConfig(tile_elems=128, sram=mt.NPUSRAMConfig())
+    hw = mt.NPUTargetConfig(tile_elems=128, sram=mt.NPUSRAMConfig(read_ports=2, write_ports=2))
     kernel = branches.compile(x, out, len(x), BLOCK_SIZE=512, target="npu", npu_config=hw)
     path = tmp_path / "reports" / "vector.html"
     with pytest.raises(ValueError, match="trace=True"):
@@ -91,7 +93,7 @@ def test_vector_timeline_accepts_kernel_and_stats(tmp_path):
     data = read_report(path)
     assert not data["matrix"] and "tuning" not in data
     assert len(data["events"]) == len(stats.timeline)
-    assert data["profile"]["cores"][0]["dma_compute_overlap_cycles"] == 104
+    assert data["profile"]["cores"][0]["dma_compute_overlap_cycles"] == 30
     # Event labels must never terminate the embedded JSON script.
     label = "</script><script>throw 1</script>"
     altered = replace(stats, timeline=(replace(stats.timeline[0], opcode=label), *stats.timeline[1:]))
@@ -107,7 +109,7 @@ def test_top_k_reorders_predictions_and_exports_only_evaluated_trials(tmp_path):
     static = mt.compile_npu_matmul(*shape, cost_model=True, **fixed)
     assert static.tuning_summary is None
     assert [(c.core_mapping, c.total_cycles) for c in static.cost_candidates] == [
-        ("compact", 4272), ("linear", 4656), ("snake", 4660)
+        ("compact", 4404), ("linear", 4840), ("snake", 4960)
     ]
     # A preference inside the slack window deliberately moves linear ahead
     # of compact. Exercise tuning's reordering independently of model error.
@@ -120,8 +122,8 @@ def test_top_k_reorders_predictions_and_exports_only_evaluated_trials(tmp_path):
     assert tuned.last_stats is None
     summary = tuned.tuning_summary
     assert (summary.evaluated_count, summary.candidate_count, summary.winner_predicted_rank) == (2, 3, 2)
-    assert (summary.baseline_cycles, summary.winner_cycles) == (4656, 4272)
-    assert summary.speedup == 4656 / 4272
+    assert (summary.baseline_cycles, summary.winner_cycles) == (4840, 4404)
+    assert summary.speedup == 4840 / 4404
     assert tuned.estimated_cost == full.estimated_cost == static.cost_candidates[0]
     assert tuned.grid.core_mapping == "compact"
     assert [t.predicted_rank for t in tuned.autotune_results] == [2, 1]
@@ -158,7 +160,7 @@ def test_trial_limit_larger_than_search_space_and_idle_cores():
     hw = mt.NPUMatMulHWConfig(num_cores=3)
     mm = mt.compile_npu_matmul(32, 32, 16, hw=hw, block_m=32, block_n=32, block_k=16,
                                swizzle=True, num_stages=1, split_k=1, autotune=True, autotune_top_k=20)
-    assert mm.tuning_summary == mt.MatMulTuningSummary(1, 1, 1, 328, 328, 0.0)
+    assert mm.tuning_summary == mt.MatMulTuningSummary(1, 1, 1, 424, 424, 0.0)
     a = np.ones((32, 16), "f")
     stats = mm.run(a, a.T, np.empty((32, 32), "f"), trace=True)
-    assert [c.active_cycles for c in check_counters(stats).cores] == [292, 0, 0]
+    assert [c.active_cycles for c in check_counters(stats).cores] == [296, 0, 0]

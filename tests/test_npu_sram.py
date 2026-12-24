@@ -50,11 +50,11 @@ def test_padding_reduces_conflicts_within_vmem_budget(bk):
     assert optimized.bank_padding_bytes == 64
     assert plain.bank_write_stall_cycles > 0
     if bk == 32:
-        assert (plain.total_cycles, optimized.total_cycles) == (824, 804)
+        assert (plain.total_cycles, optimized.total_cycles) == (1404, 1380)
         assert optimized.bank_conflict_stall_cycles == 0
         assert run(True, ports=2)[1].bank_padding_bytes == 0
     else:
-        assert optimized.total_cycles == plain.total_cycles == 904
+        assert (plain.total_cycles, optimized.total_cycles) == (1364, 1348)
     assert run(True, cap=plain.vmem_used_bytes)[1].bank_padding_bytes == 0
     with pytest.raises(ValueError, match="bank padding"):
         verify_npu_ir(kernel.npuir.replace("npu.bank_padding = 64", "npu.bank_padding = 0"))
@@ -75,7 +75,7 @@ def test_vector_stride_preserves_alignment_and_tail_mask():
         assert stats.dma_bytes_written == x.nbytes
         assert sum(e.bank_stall_cycles for e in stats.timeline) == stats.bank_read_stall_cycles
         results.append((kernel.total_vmem_bytes, stats.bank_read_stall_cycles, stats.vliw_cycles))
-    assert results == [(3072, 64, 110), (3392, 0, 46), (3072, 64, 110)]
+    assert results == [(3072, 64, 223), (3392, 0, 207), (3072, 64, 223)]
 
 
 def test_matrix_bank_probe_matches_isa_read_and_write_stalls():

@@ -31,8 +31,12 @@ class VPUConfig:
 @dataclass(frozen=True)
 class VMEMConfig:
     size_bytes: int = 64 * 1024
-    layout: NPUSRAMConfig | None = None
+    layout: NPUSRAMConfig = NPUSRAMConfig()
     bank_conflict_penalty: int = 4
+
+    def __post_init__(self):
+        if not isinstance(self.layout, NPUSRAMConfig):
+            raise TypeError("VMEM layout requires NPUSRAMConfig. Set contention in NPUSimulationOptions.")
 
 
 @dataclass(frozen=True)
@@ -80,21 +84,17 @@ class NPUHardwareSpec:
     core: NPUCoreConfig = NPUCoreConfig()
     shared_sram: SharedSRAMConfig = SharedSRAMConfig()
     interconnect: InterconnectConfig = InterconnectConfig()
-    fabric: NPUFabricConfig | None = None
+    fabric: NPUFabricConfig = NPUFabricConfig()
 
     def __post_init__(self):
         for unit, expected in ((self.core, NPUCoreConfig), (self.shared_sram, SharedSRAMConfig),
-                               (self.interconnect, InterconnectConfig)):
+                               (self.interconnect, InterconnectConfig), (self.fabric, NPUFabricConfig)):
             if not isinstance(unit, expected):
                 raise TypeError(f"Expected {expected.__name__}")
 
     def validate(self):
         core = self.core
         validate_dma(core.dma.channels, core.dma.queue_depth)
-        if core.vmem.layout is not None and not isinstance(core.vmem.layout, NPUSRAMConfig):
-            raise TypeError("Expected NPUSRAMConfig for sram")
-        if self.fabric is not None and not isinstance(self.fabric, NPUFabricConfig):
-            raise TypeError("Expected NPUFabricConfig for fabric")
         for key in ("mxu_dim", "vpu_width", "num_cores", "vmem_size_bytes", "dma_bytes_per_cycle",
                     "shared_bytes_per_cycle", "interconnect_bytes_per_cycle"):
             value = self.v1_value(key)
@@ -105,7 +105,7 @@ class NPUHardwareSpec:
             value = self.v1_value(key)
             if type(value) is not int or not 0 <= value <= 2**31 - 1:
                 raise ValueError(f"{key} must be a nonnegative 32-bit integer")
-        if self.fabric and self.fabric.hbm.memory_node >= self.num_cores:
+        if self.fabric.hbm.memory_node >= self.num_cores:
             raise ValueError("memory_node must be an active core ID")
 
     def v1_value(self, key):
@@ -115,10 +115,8 @@ class NPUHardwareSpec:
         """Include defaults so replay overrides can reset a non-default binary."""
         self.validate()
         result = {key: read(self) for key, read in _V1_GETTERS.items()}
-        if self.core.vmem.layout is not None:
-            result["sram"] = asdict(self.core.vmem.layout)
-        if self.fabric is not None:
-            result["fabric"] = self.fabric.v1_config()
+        result["sram"] = asdict(self.core.vmem.layout)
+        result["fabric"] = self.fabric.v1_config()
         return result
 
     def with_v1_fields(self, changes):

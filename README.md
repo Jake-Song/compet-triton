@@ -4,7 +4,7 @@ MiniTriton은 PyTorch 모델과 자체 Python DSL 커널을 NPU용 MLIR로 변�
 PyTorch가 모델 그래프를 담당하고 MiniTriton DSL은 개별 커널을 표현합니다. 두 경로는 행렬곱과 벡터의 네이티브 최적화 패스를 공유합니다.
 모든 MiniTriton 커널은 컴파일러 없이도 실행할 수 있는 공통 ISA 바이너리로 변환됩니다.
 
-[하드웨어 명세](docs/NPU_HARDWARE_SPEC.md) · [컴파일러 정책 명세](docs/NPU_COMPILER_POLICY_SPEC.md) · [시뮬레이션 옵션 명세](docs/NPU_SIMULATION_OPTIONS_SPEC.md) · [계층 분류](docs/NPU_OPTIMIZATION_LAYERS.md) · [구현 현황](docs/NPU_IMPLEMENTATION_STATUS.md) · [구현 로드맵](docs/NPU_IMPLEMENTATION_ROADMAP.md)
+[하드웨어 명세](docs/npu_hardware_spec.md) · [컴파일러 정책 명세](docs/npu_compiler_policy_spec.md) · [시뮬레이션 옵션 명세](docs/npu_simulation_options_spec.md) · [계층 분류](docs/npu_optimization_layers.md) · [구현 현황](docs/npu_implementation_status.md) · [구현 로드맵](docs/npu_implementation_roadmap.md)
 
 ---
 
@@ -35,11 +35,11 @@ make -C minitriton/npu/mlir
 
 ## PyTorch 모델과 MiniTriton 커널
 
-Transformer 추론을 목표로 행렬곱·벡터·명시적 타일이 [하나의 장치 설정](docs/NPU_HARDWARE_SPEC.md)을 사용합니다.
+Transformer 추론을 목표로 행렬곱·벡터·명시적 타일이 [하나의 장치 설정](docs/npu_hardware_spec.md)을 사용합니다.
 [NPUHardwareSpec](mininpu/hardware.py)에 코어별 MXU·VPU·VMEM·DMA와 칩 공용 SRAM·HBM·NoC를 정의합니다.
 같은 `chip = mt.NPUHardwareSpec()`을 PyTorch와 행렬곱에는 `hw=chip`, DSL에는 `npu_config=chip`으로 전달하세요.
 [컴파일 정책](minitriton/npu/target.py)은 `mt.NPUTargetConfig(hardware=chip, policy=mt.NPUCompilerPolicy(tile_elems=128))`로 지정합니다.
-[실행 옵션](mininpu/options.py)은 `simulation=mt.NPUSimulationOptions(trace=True)`로 실행할 때 전달합니다. 같은 바이너리로 추적과 비트 검증을 켜거나 끌 수 있습니다.
+[실행 옵션](mininpu/options.py)은 `simulation=mt.NPUSimulationOptions(trace=True)`로 실행할 때 전달합니다. 같은 바이너리에서 HBM 포트, NoC 링크, 명령 내부 SRAM 뱅크 충돌과 유닛 간 SRAM 포트 경합을 각각 켜거나 끌 수 있습니다. 기본값은 모두 켜짐입니다.
 기존 `mt.NPUMatMulHWConfig`와 개별 키워드 인자도 사용할 수 있습니다.
 
 | 작성 대상 | 진입점 | 컴파일 경로 |
@@ -80,7 +80,7 @@ print(program.npuir)   # 한 함수에 연결된 두 npu.matmul
 ### 단일 커널의 스케줄 확인
 
 [두 프런트엔드 예제](examples/npu_frontends.py)는 같은 벡터 덧셈의 출력과 메모리 계획을 비교합니다.
-[지원 범위](docs/NPU_IMPLEMENTATION_STATUS.md#l2)와 [패스별 검증 테스트](tests/test_minitriton_frontends.py)도 참고하세요.
+[지원 범위](docs/npu_implementation_status.md#l2)와 [패스별 검증 테스트](tests/test_minitriton_frontends.py)도 참고하세요.
 
 ```python
 import torch
@@ -116,7 +116,7 @@ print(kernel.npuasm)
 print(kernel.last_sim_stats)
 ```
 
-실행할 때 `check_bits=True`를 추가하면 중간 결과와 최종 출력을 [비트 단위로 검증](docs/NPU_IMPLEMENTATION_STATUS.md#validation)합니다.
+실행할 때 `check_bits=True`를 추가하면 중간 결과와 최종 출력을 [비트 단위로 검증](docs/npu_implementation_status.md#validation)합니다.
 
 ### L3 타일링과 병렬화
 
@@ -135,13 +135,13 @@ hw = mt.NPUMatMulHWConfig(num_cores=4)
 kernel = mt.compile_npu_matmul(32, 32, 512, hw=hw, block_m=32, block_n=32, block_k=16,
                                tail_policy="shrink", autotune=True)
 trial = kernel.autotune_results[0]
-print(trial.candidate.split_k, trial.candidate.num_stages, trial.stats.total_cycles)  # 4 3 956
+print(trial.candidate.split_k, trial.candidate.num_stages, trial.stats.total_cycles)  # 3 2 2630
 ```
 
 기본값은 한 코어와 경계 패딩입니다. 두 탐색 모드는 [C++ 시뮬레이터](mininpu/native/MatrixEngine.h)의 시간 계산을 공유합니다.
 `cost_model=True`는 입력 데이터 없이 후보별 완료 시간을 비교합니다.
 `autotune=True`는 모든 후보의 ISA 명령을 실행하고 FP32 출력을 NumPy와 비교합니다.
-[타일링 옵션](docs/NPU_IMPLEMENTATION_STATUS.md#l3)과 [검증 결과](docs/NPU_IMPLEMENTATION_STATUS.md#l3-results)를 참고하세요.
+[타일링 옵션](docs/npu_implementation_status.md#l3)과 [검증 결과](docs/npu_implementation_status.md#l3-results)를 참고하세요.
 
 ### L4 메모리 계층과 버퍼 수명
 
@@ -157,7 +157,7 @@ make -C minitriton/npu/mlir
 
 벡터는 `NPUTargetConfig(allow_spill=True)`로 용량 초과 시 재배치와 스필을 허용합니다.
 행렬곱은 `shared_sram_bytes`로 용량을 설정하고 `memory_policy="auto"`로 입력 배치를 탐색합니다.
-[메모리 설정](docs/NPU_IMPLEMENTATION_STATUS.md#l4)과 [시뮬레이터 결과](docs/NPU_IMPLEMENTATION_STATUS.md#l4-results)를 참고하세요.
+[메모리 설정](docs/npu_implementation_status.md#l4)과 [시뮬레이터 결과](docs/npu_implementation_status.md#l4-results)를 참고하세요.
 
 ### 웹 프로파일러
 
@@ -169,9 +169,8 @@ make -C minitriton/npu/mlir
 ```
 
 첫 화면에서 FP32 행렬곱과 ReLU가 실행됩니다. **코어 수**를 2에서 4로 바꾸고 **시뮬레이션 실행 → 실행 비교**를 누르면
-같은 입력에 대한 가상 사이클, 전송량과 지연 변화를 확인할 수 있습니다. 기본 설정에서는 4,096에서 2,048사이클로 줄고
-HBM 전송량은 160 KiB로 유지됩니다. 이때 코어마다 독립적으로 DMA를 처리합니다. **공유 HBM · XY 메시**를 켜면
-HBM 포트와 링크 경합을 포함한 결과를 비교할 수 있습니다.
+같은 입력에 대한 가상 사이클, 전송량과 지연 변화를 확인할 수 있습니다. 기본 설정에서는 5,632에서 3,528사이클로 줄고
+HBM 전송량은 160 KiB로 유지됩니다. **경합 시뮬레이션**에서 항목을 하나씩 꺼서 어느 자원에서 대기가 발생하는지 비교할 수 있습니다.
 
 - **타임라인**에서 막대를 선택해 발행·시작·종료·결과 준비 시각, PC와 VMEM 접근 범위를 확인하세요.
   아래 명령 표에서 행을 선택하면 해당 명령이 강조됩니다. **성능 카운터**에는 코어별 중첩 시간과 자원별 대기가 표시됩니다.
@@ -188,17 +187,20 @@ HBM 포트와 링크 경합을 포함한 결과를 비교할 수 있습니다.
 #### 임계 경로와 메모리 병목 확인
 
 1. **임계 경로 강조**를 누르면 마지막 완료 시각을 결정한 경로 하나가 강조됩니다. 타임라인 아래 **임계 경로**에서 자원별 기여 시간과 순서를 보고 구간을 선택해 해당 명령으로 이동하세요.
-2. **공유 HBM · XY 메시**를 켜고 4코어로 실행하세요. 기본 행렬곱에서 C1의 첫 CTRL 대기 막대를 누르면 앞선 HBM 읽기 두 건(각 64사이클), 자신의 HBM 읽기(64), 링크(34), DMA(64)가 290사이클의 대기를 어떻게 구성했는지 볼 수 있습니다. 선행 이벤트 버튼으로 원인을 따라갈 수 있습니다.
+2. 기본 설정에서 4코어로 실행하세요. 기본 행렬곱에서 C1의 첫 CTRL 대기 막대를 누르면 앞선 HBM 읽기 두 건(각 64사이클), 자신의 HBM 읽기(64), 링크(34), DMA(64)가 290사이클의 대기를 어떻게 구성했는지 볼 수 있습니다. 선행 이벤트 버튼으로 원인을 따라갈 수 있습니다.
 3. **DMA B/cycle**은 64로 두고 **HBM B/cycle**만 바꿔 비교하세요. 링크 대역폭, 홉 지연, 메시 열 수, 메모리 노드도 독립적으로 설정할 수 있습니다.
-4. **메모리 · 전송 설정**에서 DMA 시작 지연과 큐 깊이, 출력 슬롯, SRAM 뱅크와 포트 수를 조절합니다. **유닛 간 SRAM 포트 경합**은 기본적으로 꺼져 있습니다. 켜면 코어별로 같은 뱅크의 같은 방향 포트를 동시에 요구한 명령이 남은 포트를 기다립니다.
+4. **메모리 · 전송 설정**에서 DMA 시작 지연과 큐 깊이, 출력 슬롯, SRAM 뱅크와 포트 수를 조절합니다.
+5. **경합 시뮬레이션**에서 **유닛 간 SRAM 포트 경합**만 끄면 2코어 기본 예제가 5,632에서 4,928사이클로 줄어듭니다. 뱅크 구성과 명령 내부 충돌 계산은 유지됩니다.
 
-Python에서는 `hw`의 `sram=mt.NPUSRAMConfig(port_contention=True)`로 포트 경합을 켭니다.
-실행 시간에는 `trace=False`일 때도 반영됩니다. 다음 예제는 추적한 행렬곱에서 전체 경로와 특정 대기의 원인을 확인합니다.
+Python에서는 [NPUSimulationOptions](docs/npu_simulation_options_spec.md)로 선택합니다. `trace=False`에서도 경합은 계산됩니다.
+아래 코드는 컴파일된 행렬곱과 입력을 그대로 사용해 유닛 간 포트 경합의 영향을 비교합니다.
 
 ```python
 from mininpu.events import critical_path
 
-stats = kernel.run(a, b, out, trace=True)
+stats = kernel.run(a, b, out, simulation=mt.NPUSimulationOptions(trace=True))
+ideal_ports = kernel.run(a, b, out, simulation=mt.NPUSimulationOptions(sram_port_contention=False))
+print(stats.total_cycles, ideal_ports.total_cycles)
 profile = mt.profile_npu(stats)
 print(profile.port_stall_cycles, profile.critical_path)
 wait = next(e for e in stats.timeline if e.stall_reason == "dma_input")
@@ -206,12 +208,12 @@ print(critical_path(stats.timeline, wait.event_id))  # 실행 시작부터 해�
 ```
 
 이전 버전의 파일도 열 수 있습니다. 임계 경로와 선행 이벤트를 보려면 새 버전에서 다시 추적하세요.
-[포트 모델의 범위와 검증 결과](docs/NPU_IMPLEMENTATION_STATUS.md#port-timing)를 참고하세요.
+[포트 모델의 범위와 검증 결과](docs/npu_implementation_status.md#port-timing)를 참고하세요.
 
 ### L5~L8 레이아웃, 데이터 이동, 스케줄과 코어 배치
 
 [프로파일링 예제](examples/npu_profile.py)는 SRAM 뱅크와 포트, 입력 DMA 채널과 큐, VMEM 입력 재사용,
-출력 파이프라인, 공유 HBM과 XY 메시를 켜고 MLIR이 고른 후보를 CPU 시뮬레이터에서 검증합니다.
+출력 파이프라인, 공유 HBM과 XY 메시를 구성하고 MLIR이 고른 후보를 CPU 시뮬레이터에서 검증합니다.
 
 ```bash
 make -C minitriton/npu/mlir
@@ -225,7 +227,7 @@ make -C minitriton/npu/mlir
 
 직접 실행한 커널은 `trace=True`로 기록한 뒤 `mt.profile_npu(stats)`로 집계하고
 `mt.write_npu_timeline(kernel, "build/npu/run.html")`로 저장할 수 있습니다.
-[P1~P6에서 달라진 점](docs/NPU_IMPLEMENTATION_STATUS.md#phases)과 [정책별 비교](docs/NPU_IMPLEMENTATION_STATUS.md#policy-results)를 참고하세요.
+[P1~P6에서 달라진 점](docs/npu_implementation_status.md#phases)과 [정책별 비교](docs/npu_implementation_status.md#policy-results)를 참고하세요.
 
 ### MXU의 PE 배열 실행
 
@@ -240,7 +242,7 @@ make -C minitriton/npu/mlir
 [예제](examples/npu_pe_array.py)는 2×2 배열의 누산 과정을 출력하고
 `build/npu/pe_output_stationary.html`과 `build/npu/pe_weight_stationary.html`을 생성합니다.
 보고서의 **PE 배열** 탭에서 MXU 명령과 사이클을 고르고 PE를 누르면 해당 연산의 A·B·C 좌표가 표시됩니다.
-[PE 배열 검증 결과](docs/NPU_IMPLEMENTATION_STATUS.md#pe-results)에서 데이터플로별 사이클을 비교할 수 있습니다.
+[PE 배열 검증 결과](docs/npu_implementation_status.md#pe-results)에서 데이터플로별 사이클을 비교할 수 있습니다.
 
 ## 코드 위치
 

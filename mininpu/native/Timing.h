@@ -21,6 +21,7 @@ namespace npu {
 struct FabricSpec {
   int64_t cols, home, hbm, link, hop, mapping;
   int64_t routing = 0; // -1: auto, 0: xy, 1: yx, 2: adaptive
+  bool contendHBM = true, contendNoC = true;
 
   bool valid(int64_t cores) const {
     return cols > 0 && home >= 0 && home < cores && hbm >= 0 && link > 0 && hop >= 0 && mapping >= -1 &&
@@ -336,13 +337,15 @@ private:
   }
 
   void memory(Id id, int64_t bytes) {
-    int64_t start = std::max(now, hbmFree), cycles = spec.service(bytes);
+    // An ideal port still services each transfer at its configured bandwidth.
+    int64_t start = spec.contendHBM ? std::max(now, hbmFree) : now;
+    int64_t end = start + spec.service(bytes);
     hbmWait += start - now;
-    hbmService += cycles;
-    hbmFree = start + cycles;
+    hbmService += end - start;
+    if (spec.contendHBM) hbmFree = end;
     emit({tasks[id].tag, tasks[id].unit == Store ? HBMWrite : HBMRead, tasks[id].core, now, start,
-          hbmFree, hbmFree, bytes}, tasks[id].sources);
-    events.emplace(hbmFree, sequence++, id);
+          end, end, bytes}, tasks[id].sources);
+    events.emplace(end, sequence++, id);
   }
 
   void resume(Id id) {
@@ -412,15 +415,16 @@ private:
         }
         int64_t next = spec.nextHop(t.src, t.dst, t.yFirst);
         auto &link = links[{t.src, next}];
-        int64_t start = std::max(now, link.free), cycles = spec.packet(t.bytes);
+        int64_t start = spec.contendNoC ? std::max(now, link.free) : now;
+        int64_t end = start + spec.packet(t.bytes);
         linkWait += start - now;
-        link.free = start + cycles;
-        link.busy += cycles;
+        if (spec.contendNoC) link.free = end;
+        link.busy += end - start;
         busiestLink = std::max(busiestLink, link.busy);
         nocBytes += t.bytes;
-        emit({t.tag, LinkHop, t.core, now, start, link.free, link.free, t.bytes, 0, t.src, next}, t.sources);
+        emit({t.tag, LinkHop, t.core, now, start, end, end, t.bytes, 0, t.src, next}, t.sources);
         t.src = next;
-        events.emplace(link.free, sequence++, id);
+        events.emplace(end, sequence++, id);
         return;
       }
       case Local: {

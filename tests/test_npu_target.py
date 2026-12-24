@@ -79,12 +79,14 @@ def test_mixed_graph_keeps_device_across_entries():
     assert any(e.resource == "HBM" for e in stats.timeline)
 
 
-def test_legacy_vector_timing_is_still_selectable():
+def test_vector_timing_includes_hbm_service_with_legacy_keywords():
     hw = replace(mt.NPUTargetConfig(), dma_startup_cycles=20, vpu_op_latency=4, bank_conflict_penalty=1,
                  vmem_size_bytes=32768)
     x = np.ones(128, "f")
     kernel = _add[1](x, x, x.copy(), len(x), BLOCK_SIZE=128, npu_config=hw)
-    assert kernel.last_sim_stats.vliw_cycles == 3 * (20 + 8) + 4 + 1
+    # The second HBM read overlaps the first local DMA. The write follows the store.
+    assert kernel.last_sim_stats.hbm_wait_cycles == 8
+    assert kernel.last_sim_stats.vliw_cycles == 3 * (20 + 8) + 2 * 8 + 4 + 1
 
 
 def test_component_spec_and_flat_v1_build_identical_binaries():

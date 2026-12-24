@@ -11,7 +11,7 @@ class EventClock {
 
 public:
   EventClock(Int cores, Int channels, Int depth, py::dict cfg, Int routing, bool trace)
-      : layout(cfg.contains("sram") ? bankLayout(cfg["sram"].cast<py::dict>()) : BankLayout{}),
+      : layout(runtimeLayout(cfg)),
         clock(fabricSpec(cfg, cores), routing, cores, channels, depth, 0, layout), timeline(trace),
         mesh(cfg.contains("fabric")) {
     clock.tracing = trace;

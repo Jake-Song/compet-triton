@@ -13,11 +13,8 @@ class NPUSRAMConfig:
     read_ports: int = 1
     write_ports: int = 1
     lanes: int = 16
-    port_contention: bool = False
 
     def __post_init__(self):
-        if type(self.port_contention) is not bool:
-            raise ValueError("port_contention must be boolean")
         if any(
             type(v) is not int or not 1 <= v <= 256
             for v in (self.banks, self.read_ports, self.write_ports, self.lanes)
@@ -27,7 +24,6 @@ class NPUSRAMConfig:
     def options(self):
         return dict(
             banks=self.banks, read_ports=self.read_ports, write_ports=self.write_ports, bank_lanes=self.lanes,
-            port_contention=self.port_contention,
         )
 
     def bank(self, byte_address: int) -> int:

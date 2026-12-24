@@ -1,6 +1,6 @@
 # MiniNPU v1 하드웨어 명세
 
-2026-12-24 · [컴파일러 정책 명세](NPU_COMPILER_POLICY_SPEC.md) · [시뮬레이션 옵션 명세](NPU_SIMULATION_OPTIONS_SPEC.md) · [구현 현황](NPU_IMPLEMENTATION_STATUS.md) · [최적화 계층](NPU_OPTIMIZATION_LAYERS.md) · [로드맵](NPU_IMPLEMENTATION_ROADMAP.md)
+2026-12-24 · [컴파일러 정책 명세](npu_compiler_policy_spec.md) · [시뮬레이션 옵션 명세](npu_simulation_options_spec.md) · [구현 현황](npu_implementation_status.md) · [최적화 계층](npu_optimization_layers.md) · [로드맵](npu_implementation_roadmap.md)
 
 [NPUHardwareSpec](../mininpu/hardware.py) 하나가 칩 전체를 정의한다. 코어는 동일한 구성을 복제하며, 코어 수를 늘려도 칩 공용 자원의 용량과 대역폭은 그대로다.
 Transformer 추론을 목표로 한다. 아래 기본값은 현재 시뮬레이터의 가상 사이클 기준이다. 물리 클록, 전력, 면적은 미정이다.
@@ -17,7 +17,7 @@ NPUHardwareSpec
 │   └── dma                         입력 채널, 대기열, 출력 전송
 ├── shared_sram                     코어 공용 패널 저장 공간
 ├── interconnect                    코어 간 전송 비용
-└── fabric                          공유 메모리 경로를 켠 경우
+└── fabric                          공유 메모리와 네트워크
     ├── hbm                         공유 메모리 포트
     └── noc                         방향별 메시 링크
 ```
@@ -28,11 +28,11 @@ NPUHardwareSpec
 | 코어 | `core.mxu` | 16×16, 처리량 모드 | [MXUConfig](../mininpu/hardware.py) |
 | 코어 | `core.vpu` | 128레인, 추가 지연 0사이클 | [VPUConfig](../mininpu/hardware.py) |
 | 코어 | `core.vmem` | 64 KiB, 뱅크 충돌당 4사이클 | [VMEMConfig](../mininpu/hardware.py) |
-| 코어 | `core.vmem.layout` | `None`, 명시적 뱅크 배치 생략 | [NPUSRAMConfig](../mininpu/sram.py) |
+| 코어 | `core.vmem.layout` | 32뱅크, 읽기·쓰기 각 1포트, 16레인 | [NPUSRAMConfig](../mininpu/sram.py) |
 | 코어 | `core.dma` | 입력 1채널, 64 B/사이클, 시작 지연 100사이클 | [DMAConfig](../mininpu/hardware.py) |
 | 칩 공용 | `shared_sram` | 용량 0 B, 활성화 시 256 B/사이클 | [SharedSRAMConfig](../mininpu/hardware.py) |
 | 코어 간 | `interconnect` | 128 B/사이클, 시작 지연 20사이클 | [InterconnectConfig](../mininpu/hardware.py) |
-| 칩 공용 | `fabric` | `None`, 공유 포트와 링크 경합 생략 | [NPUFabricConfig](../mininpu/fabric.py) |
+| 칩 공용 | `fabric` | HBM 64 B/사이클, NoC 128 B/사이클, 2열 메시 | [NPUFabricConfig](../mininpu/fabric.py) |
 
 예를 들어 4코어에 기본 VMEM을 사용하면 로컬 메모리는 총 256 KiB다. 한 코어가 쓰는 타일과 중간값은 해당 코어의 64 KiB 안에 들어가야 한다.
 
@@ -69,17 +69,16 @@ GEMM 후처리와 Split-K 합산도 같은 폭과 추가 지연을 사용한다.
 머신은 바이트 오프셋의 4바이트 정렬과 범위를 검사한다. 벡터와 명시적 타일 할당기는 64바이트 경계를 사용한다.
 `core.vmem.bank_conflict_penalty`는 명령 내부에서 추가 서비스 라운드마다 부과하는 지연이다.
 
-`core.vmem.layout=NPUSRAMConfig()`를 지정하면 다음 값이 적용된다.
+모든 코어에 `core.vmem.layout`이 있다. 기본값은 `NPUSRAMConfig()`다.
 
 | 필드 | 기본값 | 의미 |
 |---|---:|---|
 | `banks` | 32 | 뱅크 번호는 `(바이트 주소 // 4) % banks` |
 | `read_ports`, `write_ports` | 각각 1 | 뱅크별 읽기·쓰기 포트 수 |
 | `lanes` | 16 | 동시 접근을 계산하는 그룹 폭 |
-| `port_contention` | `False` | 켜면 코어 안에서 같은 뱅크와 방향의 포트를 두고 유닛 간 중재 |
 
-정수 필드는 1~256이다. **기본 `layout=None`은 기존의 단순화된 비용 계산을 유지한다.** 이때 GEMM은 A/B 각각 독립된 32뱅크 읽기를 가정하고 벡터는 연속 접근의 뱅크 지연을 생략한다.
-동일한 뱅크와 포트 구성을 비교하려면 레이아웃을 명시한다. [뱅크 계산](../mininpu/native/BankLayout.h) · [포트 예약](../mininpu/native/Ports.h)
+정수 필드는 1~256이다. GEMM과 벡터는 같은 배치를 사용한다. GEMM은 A와 B를 함께 읽는 표본으로, 벡터는 연속 접근 그룹으로 [뱅크 충돌](../mininpu/native/BankLayout.h)을 계산한다.
+서로 다른 명령의 [포트 예약](../mininpu/native/Ports.h)은 별도로 계산한다. 두 계산은 [실행 옵션](npu_simulation_options_spec.md)에서 독립적으로 선택한다.
 
 [명시적 타일의 자료형](../mininpu/native/Lanes.h)에 따라 HBM 전송량과 VMEM 점유량이 다르다.
 
@@ -115,19 +114,19 @@ GEMM의 A/B 비동기 입력에 HBM 직접 전송이 포함되면 시작 지연�
 ### 3.2 코어 간 연결
 
 `interconnect.startup_cycles`와 `interconnect.bytes_per_cycle`은 코어 간 부분합 전송 등의 기본 비용을 정한다.
-공유 메시를 끈 상태에서도 코어 간 전송 비용은 발생한다. 메시를 켜면 경유하는 링크의 점유와 대기도 계산할 수 있다.
+코어 간 전송은 메시를 경유한다. 링크 경합을 끄더라도 각 홉의 전송 시간은 유지된다.
 
 ### 3.3 HBM 포트와 NoC
 
-현재 [이벤트 엔진](../mininpu/native/Timing.h)은 `fabric=NPUFabricConfig()`로 공유 HBM과 메시를 함께 켠다. 둘의 대역폭은 독립적이다.
-`fabric=None`이면 코어별 DMA 시간과 HBM 전송량은 유지하고 공유 포트·링크 경합을 생략한다.
+`fabric.hbm`과 `fabric.noc`는 항상 정의한다. [이벤트 엔진](../mininpu/native/Timing.h)은 각 전송의 소요 시간을 계산한다.
+`hbm_contention`과 `noc_contention`은 각각 공유 포트와 방향별 링크에서 선행 요청으로 발생하는 대기를 제어한다.
 
 ```text
 HBM → 공유 포트 → 메시 링크 → 입력 DMA → 코어 VMEM → MXU / VPU
 HBM ← 공유 포트 ← 메시 링크 ← 출력 DMA ← 코어 VMEM ← 결과
 ```
 
-| 구성요소 | 설정 | 활성화 시 기본값 |
+| 구성요소 | 설정 | 기본값 |
 |---|---|---|
 | [HBMConfig](../mininpu/fabric.py) | `fabric.hbm.memory_node` | 코어 0. 활성 코어 번호여야 한다. |
 | HBM | `fabric.hbm.bytes_per_cycle` | 64 B/사이클 |
@@ -135,7 +134,7 @@ HBM ← 공유 포트 ← 메시 링크 ← 출력 DMA ← 코어 VMEM ← 결�
 | NoC | `fabric.noc.link_bytes_per_cycle` | 방향별 128 B/사이클 |
 | NoC | `fabric.noc.hop_cycles` | 홉당 2사이클 |
 
-HBM은 하나의 포트가 읽기·쓰기를 도착순으로 처리한다. 점유 시간은 `ceil(바이트 / HBM 대역폭)`이다.
+기본 설정에서 HBM은 하나의 포트가 읽기·쓰기를 도착순으로 처리한다. 점유 시간은 `ceil(바이트 / HBM 대역폭)`이다.
 메시는 방향별 링크를 중재한다. 한 홉은 `hop_cycles + ceil(바이트 / 링크 대역폭)`이며 전송이 끝나면 다음 홉을 요청한다.
 XY, YX, 적응형 라우팅은 GEMM 스케줄에서 선택한다.
 
@@ -165,7 +164,7 @@ chip = mt.NPUHardwareSpec(
     core=mt.NPUCoreConfig(
         mxu=mt.MXUConfig(dim=16, dataflow="output_stationary"),
         vpu=mt.VPUConfig(width=128),
-        vmem=mt.VMEMConfig(layout=mt.NPUSRAMConfig(port_contention=True)),
+        vmem=mt.VMEMConfig(layout=mt.NPUSRAMConfig()),
         dma=mt.DMAConfig(channels=2, queue_depth=3),
     ),
     fabric=mt.NPUFabricConfig(
@@ -214,20 +213,20 @@ PyTorch와 표준 GEMM은 `hw=chip`, DSL은 `npu_config=chip`, 독립 실행기�
 
 컴파일 정책을 지정하는 `NPUCompilerPolicy`의 기본값은 `tile_elems=256`, `allow_spill=False`, `reorder_vpu=False`, `bank_aware=True`다. GEMM 타일, 파이프라인, Split-K, 라우팅 등은 [MatMulPolicy](../minitriton/npu/matmul_npu.py)가 담당한다. 정책은 하드웨어 헤더에 들어가지 않는다.
 
-실행 시 `simulation=mt.NPUSimulationOptions(...)`로 명령 수 한도, 추적, 비트 검증과 PE 콜백을 지정한다. 웹 프로파일러의 초기 예제는 2코어, 입력 DMA 2채널, 큐 깊이 3, 명시적 뱅크 배치를 사용한다.
+실행 시 `simulation=mt.NPUSimulationOptions(...)`로 자원별 경합 계산, 명령 수 한도, 추적, 비트 검증과 PE 콜백을 지정한다. 웹 프로파일러의 초기 예제는 2코어, 입력 DMA 2채널, 큐 깊이 3, 명시적 뱅크 배치를 사용한다.
 
 `compile_npu_matmul`에서 탐색을 끈 경우의 기본값인 입력 2슬롯, 출력 1슬롯, 타일 32×32×16은 컴파일러가 선택한다.
-입력 상주·bias·추가 패딩이 없는 예제의 VMEM 사용량은 `4 × (2 × (32×16 + 16×32) + 32×32) = 12,288 B`다.
+입력 상주·bias·추가 패딩이 없는 예제의 VMEM 사용량은 `4 × (2 × (32×16 + 16×32) + 32×32) = 12,288 B`다. 기본 뱅크 배치에서는 64 B의 패딩을 더해 12,352 B를 사용한다.
 출력은 1~16슬롯이며 Split-K 분할 수는 코어 수와 K 타일 수를 넘을 수 없다.
 
 ### 기존 설정과 호환성
 
 기존 `NPUTargetConfig`와 `NPUMatMulHWConfig`의 키워드 및 위치 인자를 지원한다. 새 코드에서는 구성요소 이름을 사용한다.
 예를 들어 `NPUTargetConfig(dma_channels=2)`와 `NPUTargetConfig(hardware=NPUHardwareSpec(core=NPUCoreConfig(dma=DMAConfig(channels=2))))`는 같은 설정이다.
-기존 벡터 전용 시간값은 `NPUTargetConfig(vmem_size_bytes=32768, dma_startup_cycles=20, bank_conflict_penalty=1, vpu_op_latency=4)`로 재현한다.
+`fabric=None`과 `VMEMConfig(layout=None)`은 허용하지 않는다. `NPUSRAMConfig(port_contention=...)`은 `NPUSimulationOptions(sram_port_contention=...)`으로 옮긴다.
 
-`dataclasses.asdict(target)`은 이제 `hardware`와 `policy`로 나뉜 중첩 구조를 반환한다. v1 실행기에 필요한 평면 값은 `chip.v1_config()`로 얻는다.
-[바이너리 인코더](../minitriton/npu/codegen.py)는 기존 v1 기본값 생략 규칙을 유지한다. 기존 바이너리를 그대로 실행하면 헤더에 기록된 설정을 사용한다.
+`dataclasses.asdict(target)`은 `hardware`와 `policy`로 나뉜 중첩 구조를 반환한다. v1 실행기에 필요한 평면 값은 `chip.v1_config()`로 얻는다.
+[바이너리 인코더](../minitriton/npu/codegen.py)는 새 커널에 `sram`과 `fabric`을 기록한다. 이전 v1 바이너리에서 생략된 구성요소는 기본값으로 채우며 기존 포트 경합 플래그는 무시한다. 이전과 실행 사이클이 달라질 수 있다.
 
 ## 6. Transformer 적용 및 검증
 
@@ -247,14 +246,14 @@ Q는 17×32, K와 V는 49×32, BM과 BN은 16이다. 정적 63개 명령을 두 
 
 | VMEM 사용 | HBM 읽기 | HBM 쓰기 | 가상 사이클 | 출력 검증 |
 |---:|---:|---:|---:|---|
-| 14,592 B | 27,264 B | 2,176 B | 4,846 | NumPy와 비교, atol·rtol 각 1e-4 |
+| 14,592 B | 27,264 B | 2,176 B | 8,986 | NumPy와 비교, atol·rtol 각 1e-4 |
 
 Q는 한 번, K와 V는 두 프로그램에서 각각 한 번씩 읽는다. 따라서 읽기는 `4 × (17×32 + 2×2×49×32)`바이트다.
 전체 점수 행렬은 HBM에 쓰지 않는다. 이 예제의 마스크는 마지막 타일 경계만 처리한다.
 
 ### 시간 모델의 적용 범위
 
-정적 GEMM 비용과 ISA 실행은 [같은 시간 모델](../mininpu/native/Hardware.h)을 사용한다.
+정적 GEMM 비용과 기본 옵션의 ISA 실행은 [같은 시간 모델](../mininpu/native/Hardware.h)을 사용한다.
 두 값의 일치는 구현의 일관성을 확인한다. SRAM은 [대표 접근 표본](../mininpu/native/BankLayout.h)과 [명령 구간 예약](../mininpu/native/Ports.h)을 사용하며, 사이클별 데이터 공급에 따라 PE를 정지시키지 않는다.
 예를 들어 4×4 출력 고정 배열, M=N=4, K=256, 한 타일, XOR 끔, 4뱅크, 읽기 1·쓰기 8포트, 포트 경합 켬에서 MXU 점유 시간은 322사이클이다.
 포트당 4 B/사이클이고 모든 입력을 MXU 실행 중 VMEM에서 읽는다고 가정하면 최소 512사이클이 필요하다. 이 구성에서는 현재 모델이 공급 제약을 과소평가한다.

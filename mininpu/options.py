@@ -5,21 +5,30 @@ from dataclasses import dataclass, replace
 
 from .events import PEUpdate
 
+CONTENTION_FIELDS = ("hbm_contention", "noc_contention", "sram_bank_conflicts", "sram_port_contention")
+
 
 @dataclass(frozen=True, kw_only=True)
 class NPUSimulationOptions:
-    """Observation, verification and instruction budget for one launch."""
+    """Per-launch contention models, observation, verification and instruction budget."""
 
     trace: bool = False
     check_bits: bool = False
     max_steps: int = 10_000_000
     on_pe_update: Callable[[PEUpdate], None] | None = None
+    hbm_contention: bool = True
+    noc_contention: bool = True
+    sram_bank_conflicts: bool = True
+    sram_port_contention: bool = True
+
+    def contention(self) -> dict[str, bool]:
+        """Only these flags cross the native timing boundary."""
+        return {name: getattr(self, name) for name in CONTENTION_FIELDS}
 
     def __post_init__(self):
-        if type(self.trace) is not bool:
-            raise ValueError("trace must be boolean")
-        if type(self.check_bits) is not bool:
-            raise ValueError("check_bits must be boolean")
+        for name in ("trace", "check_bits", *CONTENTION_FIELDS):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean")
         if type(self.max_steps) is not int or not 1 <= self.max_steps <= 2**63 - 1:
             raise ValueError("max_steps must be a positive 64-bit integer")
         if self.on_pe_update is not None and not callable(self.on_pe_update):

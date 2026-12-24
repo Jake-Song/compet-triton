@@ -4,7 +4,7 @@ PyTorch 모델이나 Triton 커널을 작성하는 시점부터 NPU에서 실행
 
 L0~L11은 이 문서에서 사용하는 분류다. 실제 컴파일러에서는 한 패스가 여러 계층의 결정을 내리거나, 메모리 용량과 실행 비용을 확인한 뒤 앞 단계의 결정을 바꾸기도 한다.
 
-[구현 현황](NPU_IMPLEMENTATION_STATUS.md) · [구현 로드맵](NPU_IMPLEMENTATION_ROADMAP.md)
+[구현 현황](npu_implementation_status.md) · [구현 로드맵](npu_implementation_roadmap.md)
 
 ## 한눈에 보는 최적화 계층
 

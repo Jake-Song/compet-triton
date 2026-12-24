@@ -47,7 +47,9 @@ def test_queue_holds_pending_results_after_the_port_is_free():
 
 @pytest.mark.parametrize("m,n,keep", [(32, 256, "a"), (256, 32, "b")])
 def test_reuse_full_k_and_pressure_tradeoff(m, n, keep):
-    hw = mt.NPUMatMulHWConfig(dma_bytes_per_cycle=16)
+    hw = mt.NPUMatMulHWConfig(
+        dma_bytes_per_cycle=16, sram=mt.NPUSRAMConfig(read_ports=2, write_ports=2),
+        fabric=mt.NPUFabricConfig(hbm_bytes_per_cycle=256))
     def compile(hw, mode="auto"):
         return mt.compile_npu_matmul(m, n, 128, input_reuse=mode, hw=hw, num_stages=3)
 
@@ -58,11 +60,11 @@ def test_reuse_full_k_and_pressure_tradeoff(m, n, keep):
     assert s.input_reuse == keep and s.vmem_used_bytes == 26624
     assert (s.a_loads, s.b_loads) == ((8, 64) if keep == "a" else (64, 8))
     assert direct.hbm_bytes_read - s.hbm_bytes_read == s.vmem_reused_bytes == 114688
-    assert (direct.total_cycles, s.total_cycles) == (19744, 12576)
+    assert (direct.total_cycles, s.total_cycles) == (20000, 12776)
     dual = replace(hw, dma_channels=2)
-    assert run(compile(dual)).total_cycles == 8480
+    assert run(compile(dual)).total_cycles == 10272
     shallow = run(compile(replace(dual, dma_queue_depth=1)))
-    assert shallow.total_cycles == s.total_cycles and shallow.dma_queue_stall_cycles == 5504
+    assert shallow.total_cycles == 13280 and shallow.dma_queue_stall_cycles == 6008
     small = replace(hw, vmem_size_bytes=16384)
     assert run(compile(small)).input_reuse == "none"
     with pytest.raises(MemoryError, match="VMEM"):
@@ -102,6 +104,6 @@ def test_vector_two_inputs_use_distinct_channels_when_queue_allows_it():
         k = add.compile(x, x, out, len(x), BLOCK_SIZE=128, target="npu", npu_config=hw)
         s = k.launch(1, [x, x, out, len(x)], trace=True)
         np.testing.assert_array_equal(out, x + x)
-        assert s.unpipelined_cycles == 86
+        assert s.unpipelined_cycles == 86 + 3 * 7  # HBM service for 3 transfers
         results.append((s.vliw_cycles, s.dma_queue_stall_cycles))
-    assert results == [(86, 27), (59, 0)]
+    assert results == [(107, 34), (80, 0)]

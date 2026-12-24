@@ -52,11 +52,11 @@ class MatrixOptions:
                     values.setdefault("input_reuse", "auto")
                 if hints.memory_policy is not None:
                     values.setdefault("memory_policy", "auto")
-                if hints.core_mapping is not None and getattr(kwargs.get("npu_config"), "fabric", None):
+                if hints.core_mapping is not None:
                     values.setdefault("core_mapping", "auto")
                 if hints.output_stages is not None:
                     values.setdefault("output_stages", None)
-                if hints.noc_routing is not None and getattr(kwargs.get("npu_config"), "fabric", None):
+                if hints.noc_routing is not None:
                     values.setdefault("noc_routing", "auto")
             policy = MatMulPolicy(**values)
         return cls(option("tile"), option("num_stages"), option("swizzle"), policy)

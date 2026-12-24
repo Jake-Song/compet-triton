@@ -8,6 +8,7 @@ from threading import Lock
 import numpy as np
 
 import minitriton as mt
+from mininpu.options import CONTENTION_FIELDS
 from minitriton.npu.profile import timeline_data, timeline_html
 
 
@@ -21,7 +22,7 @@ def _add(x, y, out, n, BLOCK_SIZE: mt.constexpr):
 
 # Keep browser jobs bounded even when requests bypass the form.
 _COMMON = dict(channels=(1, 2, 4), bandwidth=(16, 32, 64, 128, 256))
-_DEVICE = dict(cores=(1, 2, 4, 8), fabric=(False, True))
+_DEVICE = dict(cores=(1, 2, 4, 8))
 _MATRIX = _DEVICE | dict(m=range(1, 257), n=range(1, 257), k=range(1, 257),
                tile=("16x16x16", "32x32x16", "32x32x32", "64x32x16"),
                stages=(1, 2, 3), dim=(4, 8, 16),
@@ -40,9 +41,8 @@ def simulate(config: dict) -> dict:
         raise ValueError("행렬곱 또는 벡터 연산을 선택하세요.")
     matrix = config["kind"] == "matrix"
     fields = _COMMON | (_MATRIX if matrix else _VECTOR)
-    optional = _MEMORY | (dict(outputs=(1, 2, 3)) if matrix else _DEVICE)
-    if config.get("fabric"):
-        optional.update(_MESH)
+    optional = _MEMORY | _MESH | dict(fabric=(False, True)) | (dict(outputs=(1, 2, 3)) if matrix else _DEVICE)
+    optional.update({name: (False, True) for name in CONTENTION_FIELDS})
     fields.update({k: v for k, v in optional.items() if k in config})
     if config.keys() != fields.keys() | {"kind"}:
         raise ValueError("실행 설정 항목을 확인하세요.")
@@ -52,19 +52,25 @@ def simulate(config: dict) -> dict:
 
     rng = np.random.default_rng(37)
     cores = config.get("cores", 1)
-    fabric = None
-    if config.get("fabric"):
-        if config.get("home", 0) >= cores:
-            raise ValueError("메모리 노드 번호는 코어 수보다 작아야 합니다.")
-        fabric = mt.NPUFabricConfig(
-            hbm=mt.HBMConfig(memory_node=config.get("home", 0), bytes_per_cycle=config.get("hbm", 64)),
-            noc=mt.NoCConfig(mesh_cols=config.get("cols", 2), link_bytes_per_cycle=config.get("link", 128),
-                             hop_cycles=config.get("hop", 2)),
-        )
+    if config.get("home", 0) >= cores:
+        raise ValueError("메모리 노드 번호는 코어 수보다 작아야 합니다.")
+    fabric = mt.NPUFabricConfig(
+        hbm=mt.HBMConfig(memory_node=config.get("home", 0), bytes_per_cycle=config.get("hbm", 64)),
+        noc=mt.NoCConfig(mesh_cols=config.get("cols", 2), link_bytes_per_cycle=config.get("link", 128),
+                         hop_cycles=config.get("hop", 2)),
+    )
+    # Older reports had one switch for the fabric and one for SRAM ports.
+    simulation = mt.NPUSimulationOptions(
+        trace=True,
+        hbm_contention=config.get("hbm_contention", config.get("fabric", True)),
+        noc_contention=config.get("noc_contention", config.get("fabric", True)),
+        sram_bank_conflicts=config.get("sram_bank_conflicts", True),
+        sram_port_contention=config.get("sram_port_contention", config.get("contention", True)),
+    )
     dma = mt.DMAConfig(channels=config["channels"], bytes_per_cycle=config["bandwidth"],
                        queue_depth=config.get("queue", 3), startup_cycles=config.get("startup", mt.DMAConfig.startup_cycles))
     layout = mt.NPUSRAMConfig(banks=config.get("banks", 32), read_ports=config.get("reads", 1),
-                              write_ports=config.get("writes", 1), port_contention=config.get("contention", False))
+                              write_ports=config.get("writes", 1))
     mxu = mt.MXUConfig(dim=config["dim"], dataflow=config["flow"]) if matrix else mt.MXUConfig()
     core = mt.NPUCoreConfig(dma=dma, vmem=mt.VMEMConfig(layout=layout), mxu=mxu)
     hw = mt.NPUHardwareSpec(num_cores=cores, core=core, fabric=fabric)
@@ -81,7 +87,7 @@ def simulate(config: dict) -> dict:
         )
         a, b = (rng.standard_normal(shape, dtype=np.float32) for shape in ((m, k), (k, n)))
         out = np.full((m, n), np.nan, dtype=np.float32)
-        kernel.run(a, b, out, trace=True)
+        kernel.run(a, b, out, simulation=simulation)
         np.testing.assert_allclose(out, np.maximum(a @ b, 0), rtol=1e-4, atol=1e-4)
     else:
         n = config["size"]
@@ -89,7 +95,7 @@ def simulate(config: dict) -> dict:
         out = np.full_like(x, np.nan)
         kernel = _add.compile(x, y, out, n, BLOCK_SIZE=512, target="npu", npu_config=hw,
                               tile_elems=config["chunk"])
-        kernel.launch((n + 511) // 512, [x, y, out, n], trace=True)
+        kernel.launch((n + 511) // 512, [x, y, out, n], simulation=simulation)
         np.testing.assert_array_equal(out, x + y)
     return dict(timeline_data(kernel), config=config)
 

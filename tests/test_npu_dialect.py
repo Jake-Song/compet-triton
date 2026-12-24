@@ -22,14 +22,14 @@ def test_matmul_snapshots_and_ring_wraparound():
     assert '"npu.matmul"' not in kernel.npuir
     loads = [s for s in kernel.schedule if s.opcode == "npu.dma_load_2d"]
     assert [s.slot for s in loads] == [0, 1, 2, 0, 1, 2]
-    assert kernel.total_vmem_bytes == 16384
+    assert kernel.total_vmem_bytes == 16384 + 64
 
 
 @pytest.mark.parametrize("before,after,error", [
     ("!npu.token", "index", "type|token"),
     ("npu.mxu_matmul", "npu.unregistered_op", "unregistered|unknown|custom op"),
     ("slot = 0", "slot = 1", "slot mismatch"),
-    ("offset = 6144", "offset = 0", "overlapping VMEM"),
+    ("offset = 6208", "offset = 0", "overlapping VMEM"),
     ("phase = 16", "phase = 3", "XOR phase"),
     ("npu.capacity = 65536", "npu.capacity = 12288", "exceeds VMEM"),
 ])
@@ -75,7 +75,7 @@ def test_vector_native_schedule_and_immediate():
         assert verify_npu_ir(snap.ir_text).strip() == snap.ir_text.strip()
     assert kernel.npuir.count('"npu.vpu_fma"') == 4
     assert kernel.npuir.count('"npu.vpu_max"') == 4
-    assert kernel.total_vmem_bytes == 4 * 2 * 256 * 4
+    assert kernel.total_vmem_bytes == 4 * 2 * 256 * 4 + 7 * 64
     with pytest.raises(ValueError, match="pipeline step"):
         verify_npu_ir(kernel.npuir.replace("step = 0", "step = 1", 1))
     with pytest.raises(ValueError, match="misaligned"):
@@ -90,7 +90,7 @@ def test_vector_reuse_is_decided_in_mlir():
     params.append(ParamSpec("n", I32, None))
     inputs = np.random.default_rng(123).standard_normal((3, 1003), dtype=np.float32)
     x, y, b = inputs
-    for reuse, expected_bytes in [(True, 8192), (False, 10240)]:
+    for reuse, expected_bytes in [(True, 8192 + 7 * 64), (False, 10240)]:
         kernel = mt.compile_npu_kernel(
             affine.fn, params, {"BLOCK_SIZE": 1024}, reuse_intermediate_buffers=reuse,
         )

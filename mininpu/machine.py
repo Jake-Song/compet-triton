@@ -54,7 +54,8 @@ class NPUSimulator:
             return data.astype(np.float16, copy=False)
         return data
 
-    def _run_entries(self, trace, max_steps, on_pe_update, check_bits, reference_only=False):
+    def _run_entries(self, options, reference_only=False):
+        trace, on_pe_update = options.trace, options.on_pe_update
         # Linked entry points have local PCs. Launch fences make intermediate
         # HBM bindings ready for the next entry, even across different grids.
         arrays = {}
@@ -84,11 +85,10 @@ class NPUSimulator:
                     on_pe_update(update._replace(pc=update.pc + offset))
 
             if reference_only:
-                out = child.reference(grid=entry["grid"], max_steps=max_steps)[output]
+                out = child.reference(grid=entry["grid"], max_steps=options.max_steps)[output]
                 record = None
             else:
-                record = child.run(grid=entry["grid"], trace=trace, max_steps=max_steps,
-                                   on_pe_update=callback, check_bits=check_bits)
+                record = child.run(grid=entry["grid"], simulation=options, on_pe_update=callback)
             if trace:
                 self.history.extend((core, pc + start, op, operands) for core, pc, op, operands in child.history)
                 record = replace(
@@ -118,10 +118,13 @@ class NPUSimulator:
         if config.get("pe_mac", "mul_add") not in ("mul_add", "fma"):
             raise ValueError("pe_mac must be 'mul_add' or 'fma'")
         validate_dma(config.get("dma_channels", 1), config.get("dma_queue_depth", 0))
-        if config.get("sram"):
-            NPUSRAMConfig(**config["sram"])
-        if config.get("fabric"):
-            NPUFabricConfig(**config["fabric"])
+        # Older v1 images could omit entire components or embed a port switch.
+        # Normalize a private copy, leaving the decoded image unchanged.
+        layout = {} if config.get("sram") is None else dict(config["sram"])
+        layout.pop("port_contention", None)
+        config["sram"] = asdict(NPUSRAMConfig(**layout))
+        fabric = {} if config.get("fabric") is None else config["fabric"]
+        config["fabric"] = NPUFabricConfig(**fabric).v1_config()
         self.mem = {}
         types = {"i1": np.bool_, "i32": np.int32, "i64": np.int64,
                  "f16": np.float16, "bf16": "bfloat16", "f32": np.float32}
@@ -188,7 +191,7 @@ class NPUSimulator:
         ref = NPUSimulator(self.config)
         ref.program, ref.h, ref.bindings = self.program, self.h, self.bindings
         if "entries" in self.h:
-            return ref._run_entries(False, max_steps, None, False, reference_only=True)
+            return ref._run_entries(NPUSimulationOptions(max_steps=max_steps), reference_only=True)
         config = ref._prepare(grid)
         return Replay(ref, config, max_steps, self._pc_offset).finish()
 
@@ -200,13 +203,14 @@ class NPUSimulator:
         trace, check_bits = options.trace, options.check_bits
         max_steps, on_pe_update = options.max_steps, options.on_pe_update
         if "entries" in self.h:
-            self._stats = self._run_entries(trace, max_steps, on_pe_update, check_bits)
+            self._stats = self._run_entries(options)
             return self._stats
         try:
             from . import _native
         except ImportError as exc:
             raise RuntimeError("Build the C++ simulator with make -C mininpu") from exc
         config = self._prepare(grid)
+        config["simulation"] = options.contention()
         detailed = config.get("pe_dataflow", "throughput") != "throughput"
         if check_bits:
             from ._replay import Replay
@@ -269,6 +273,10 @@ class NPUSimulator:
             bank_write_stall_cycles=s.bank_write,
             dma_queue_stall_cycles=s.queue,
             port_stall_cycles=s.port_stalls,
+            hbm_wait_cycles=s.hbm_wait,
+            link_wait_cycles=s.link_wait,
+            noc_bytes=s.link_bytes,
+            contention=config["simulation"],
             resource_stats=resources,
             timeline=decode_events(s.events),
         )
@@ -327,8 +335,5 @@ class NPUSimulator:
             a_loads=s.a_loads,
             b_loads=s.b_loads,
             output_wait_cycles=s.output_wait,
-            hbm_wait_cycles=s.hbm_wait,
-            link_wait_cycles=s.link_wait,
-            noc_bytes=s.link_bytes,
             multicast_saved_bytes=s.multicast_saved,
         )

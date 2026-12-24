@@ -60,9 +60,8 @@ def lower_vector_ir(body, target, block_size, name, params, length, reuse, origi
         raise ValueError("reuse_intermediate_buffers must be boolean")
     options = dict(block=block_size, width=policy.tile_elems, capacity=core.vmem.size_bytes,
                    reuse=reuse, allow_spill=policy.allow_spill, reorder_vpu=policy.reorder_vpu)
-    if core.vmem.layout is not None:
-        options.update(**core.vmem.layout.options(), bank_aware=policy.bank_aware,
-                       bank_conflict_penalty=core.vmem.bank_conflict_penalty, vpu_width=core.vpu.width)
+    options.update(**core.vmem.layout.options(), bank_aware=policy.bank_aware,
+                   bank_conflict_penalty=core.vmem.bank_conflict_penalty, vpu_width=core.vpu.width)
     plan, trace = compile_module(
         body, options,
         (origin, "npu.sram_tiling", "npu.static_sram_alloc", "npu.dma_double_buffer_vliw"), pattern=pattern,

@@ -214,10 +214,13 @@ def test_cli_roundtrip_and_replay(tmp_path):
     cli("disasm", "a.npubin", "a.npuasm")
     cli("asm", "a.npuasm", "b.npubin")
     assert (tmp_path / "b.npubin").read_bytes() == kernel.binary
-    cli("run", "b.npubin", "in.npz", "out.npz", "--trace", "events.json")
+    cli("run", "b.npubin", "in.npz", "out.npz", "--trace", "events.json",
+        "--no-hbm-contention", "--no-sram-bank-conflicts")
     with np.load(tmp_path / "out.npz") as outputs:
         assert outputs["Out"].item() == 6
     events = json.loads((tmp_path / "events.json").read_text())
+    assert events["contention"] == dict(hbm_contention=False, noc_contention=True,
+                                        sram_bank_conflicts=False, sram_port_contention=True)
     assert len([i for i in events["issued"] if i[2] == "MXU.MATMUL"]) == 4
     assert any(e["accesses"] and e["instruction"] == "MXU.MATMUL" for e in events["events"])
 
@@ -234,10 +237,10 @@ def test_multicore_tickets_and_slot_hazards():
     np.testing.assert_equal(sim.read_output(), 256)
     # HBM service alone misses the dependency chain through reduction and store.
     assert k.estimated_cost.hbm_service_cycles == 1088
-    assert stats.total_cycles == k.estimated_cost.total_cycles == 1764
+    assert stats.total_cycles == k.estimated_cost.total_cycles == 1836
     assert stats.hbm_bytes_read == k.estimated_cost.hbm_bytes_read == 65536
     assert stats.noc_bytes == k.estimated_cost.noc_bytes == 81920
-    assert stats.hbm_wait_cycles == k.estimated_cost.hbm_wait_cycles == 4080
+    assert stats.hbm_wait_cycles == k.estimated_cost.hbm_wait_cycles == 3520
     assert stats.reduction_bytes == 3 * 32 * 32 * 4
     assert {e.core for e in stats.timeline if e.instruction == "MXU.MMA" and e.resource == "MXU"} == set(range(4))
     corrupted = change(binary, "REDUCE.ADD.F32", op="NOP")

@@ -48,7 +48,7 @@ def test_release_and_result_are_distinct_edges():
 @pytest.mark.parametrize("trace", [True, False])
 @pytest.mark.parametrize("ports,expected", [(1, 10), (2, 0)])
 def test_core_private_port_arbitration(ports, expected, trace):
-    engine = EventEngine(2, trace=trace, sram=mt.NPUSRAMConfig(banks=4, read_ports=ports, port_contention=True))
+    engine = EventEngine(2, trace=trace, sram=mt.NPUSRAMConfig(banks=4, read_ports=ports))
     # Addresses 0 and 16 alias bank zero, address 4 belongs to bank one.
     def submit(core, unit, cycles, mode, addr):
         return engine.issue(core, unit, unit, cycles, asynchronous=True, accesses=((mode, addr, addr+4),))
@@ -66,7 +66,7 @@ def test_core_private_port_arbitration(ports, expected, trace):
 
 
 def test_future_reservation_accepts_earlier_gap_and_queues_overlapping_beat():
-    engine = EventEngine(trace=True, sram=mt.NPUSRAMConfig(port_contention=True))
+    engine = EventEngine(trace=True, sram=mt.NPUSRAMConfig())
     args = dict(asynchronous=True, accesses=(("W", 0, 4),))
     assert engine.issue(0, "VPU", "later", 10, after=5, **args) == 15
     assert engine.issue(0, "DMA_LD", "early", 5, **args) == 5
@@ -91,12 +91,12 @@ def test_mesh_wait_breakdown_and_graph_fences():
     check_chain(GraphStats((stats, stats)))
 
 
-@pytest.mark.parametrize("mesh", [False, True])
+@pytest.mark.parametrize("cols", [1, 2])
 @pytest.mark.parametrize("split", [1, 2])
-def test_contention_cost_and_execution_match(mesh, split):
+def test_contention_cost_and_execution_match(cols, split):
     hw = mt.NPUMatMulHWConfig(num_cores=2, dma_channels=2, dma_queue_depth=1,
-                              fabric=mt.NPUFabricConfig() if mesh else None,
-                              sram=mt.NPUSRAMConfig(port_contention=True))
+                              fabric=mt.NPUFabricConfig(mesh_cols=cols),
+                              sram=mt.NPUSRAMConfig())
     kernel = mt.compile_npu_matmul(65, 75, 83, hw=hw, cost_model=True, tail_policy="shrink",
                                    num_stages=3, output_stages=2, split_k=split, swizzle=True,
                                    block_m=32, block_n=32, block_k=16,
@@ -112,10 +112,10 @@ def test_contention_cost_and_execution_match(mesh, split):
 
 
 def test_distinct_local_tickets_for_simultaneous_loads():
-    hw = mt.NPUMatMulHWConfig(dma_channels=2)
+    hw = mt.NPUMatMulHWConfig(dma_channels=2, sram=mt.NPUSRAMConfig(write_ports=2))
     kernel = mt.compile_npu_matmul(32, 32, 32, hw=hw)
     a = np.ones((32, 32), "f")
-    stats = kernel.run(a, a, np.empty_like(a), trace=True)
+    stats = kernel.run(a, a, np.empty_like(a), simulation=mt.NPUSimulationOptions(trace=True, hbm_contention=False))
     loads = [e for e in stats.timeline if e.resource.startswith("DMA_LD")]
     assert len(loads) == 2 and loads[0].ready_cycle == loads[1].ready_cycle
     for e in stats.timeline:
@@ -123,4 +123,4 @@ def test_distinct_local_tickets_for_simultaneous_loads():
             assert loads[e.k_tile].event_id in e.dependency_ids
     check_chain(stats)
     with pytest.raises(ValueError, match="port_contention"):
-        replace(mt.NPUSRAMConfig(), port_contention=1)
+        replace(mt.NPUSimulationOptions(), sram_port_contention=1)

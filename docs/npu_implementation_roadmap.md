@@ -1,10 +1,10 @@
 # MiniTriton NPU 구현 로드맵
 
-2026-12-24 · [하드웨어 명세](NPU_HARDWARE_SPEC.md) · [컴파일러 정책 명세](NPU_COMPILER_POLICY_SPEC.md) · [시뮬레이션 옵션 명세](NPU_SIMULATION_OPTIONS_SPEC.md) · [계층 분류](NPU_OPTIMIZATION_LAYERS.md) · [구현 현황](NPU_IMPLEMENTATION_STATUS.md)
+2026-12-24 · [하드웨어 명세](npu_hardware_spec.md) · [컴파일러 정책 명세](npu_compiler_policy_spec.md) · [시뮬레이션 옵션 명세](npu_simulation_options_spec.md) · [계층 분류](npu_optimization_layers.md) · [구현 현황](npu_implementation_status.md)
 
 DSL P0~P6에서 R1의 주소식·마스크 문제를 해결했다. 다음 우선순위는 공유 SRAM 용량 때문에 늘어나는 HBM 읽기와 짧은 행을 따로 실행할 때 반복되는 DMA 비용을 줄이는 것이다.
 
-아래 R1~R7은 `0758bee`에서 확인한 제약을 바탕으로 정한 순서다. [NPU 최적화 P1~P6](NPU_IMPLEMENTATION_STATUS.md#phases)는 기존 시뮬레이터와 스케줄러의 개발 이력이다.
+아래 R1~R7은 `0758bee`에서 확인한 제약을 바탕으로 정한 순서다. [NPU 최적화 P1~P6](npu_implementation_status.md#phases)는 기존 시뮬레이터와 스케줄러의 개발 이력이다.
 
 ## 우선순위와 의존성
 
@@ -23,13 +23,13 @@ DSL P0~P6에서 R1의 주소식·마스크 문제를 해결했다. 다음 우선
 
 - [x] [주소식 검사](../minitriton/conversion/addressing.py)에서 프로그램 번호, 레인 번호, 상수항과 각 접근의 마스크를 확인한다. 연속 FP32 블록과 행별 브로드캐스트, 블록 축약의 스칼라 저장은 기존 경로를 유지한다.
 - [x] [타일 변환](../minitriton/conversion/tensor.py)에서 간격·시작점·인덱스·마스크·대체값을 명령별로 보존한다. 정수가 아닌 주소와 불리언이 아닌 마스크를 거부하고, 실행 시 활성 레인의 범위를 검사한다.
-- [x] [회귀 테스트](../tests/test_dsl_memory.py)에서 블록 크기 8, 길이 1·8·9·13의 출력과 유효 바이트를 검증한다. [간격 2 사례](NPU_IMPLEMENTATION_STATUS.md#stride)의 결과는 바이너리 재실행에서도 `[0, 2, 4, 6, 8, 10, 12, 14]`다.
+- [x] [회귀 테스트](../tests/test_dsl_memory.py)에서 블록 크기 8, 길이 1·8·9·13의 출력과 유효 바이트를 검증한다. [간격 2 사례](npu_implementation_status.md#stride)의 결과는 바이너리 재실행에서도 `[0, 2, 4, 6, 8, 10, 12, 14]`다.
 
 <a id="r2"></a>
 ## R2. 공유 SRAM보다 큰 K축 패널 재사용
 
-[기준 실험](NPU_IMPLEMENTATION_STATUS.md#panel-limit)은 `(M,N,K)=(32,256,512)`, 타일 `32×32×16`, 입력 2슬롯, XOR,
-단일 코어, 공유 SRAM 32 KiB, VMEM 64 KiB, HBM 16 B/사이클이다. A 패널이 64 KiB여서 현재는 직접 전송으로 1,048,576 B를 읽고 68,896사이클이 걸린다.
+[기준 실험](npu_implementation_status.md#panel-limit)은 `(M,N,K)=(32,256,512)`, 타일 `32×32×16`, 입력 2슬롯, XOR,
+단일 코어, 공유 SRAM 32 KiB, VMEM 64 KiB, 뱅크당 읽기·쓰기 각 2포트, HBM 16 B/사이클이다. A 패널이 64 KiB여서 현재는 직접 전송으로 1,048,576 B를 읽고 69,920사이클이 걸린다.
 
 - [ ] [후보 생성](../minitriton/npu/mlir/MatmulCost.h)에서 전체 K축 공유와 직접 전송을 유지하고, BK의 배수인 패널 길이와 동시에 누산할 출력 타일 수를 함께 탐색한다. 첫 구현은 단일 코어, `split_k=1`, A 공유부터 시작한다.
 - [ ] [MLIR 생성](../minitriton/npu/mlir/NPU.cpp)과 [검증기](../minitriton/npu/mlir/NPUOps.cpp)에 K 구간의 시작·끝과 누산기 수명을 표현한다. 모든 출력이 현재 패널을 소비한 뒤에만 교체한다. 초기화는 첫 구간, bias·ReLU·저장은 마지막 구간에서 한 번만 실행한다.
@@ -39,27 +39,27 @@ DSL P0~P6에서 R1의 주소식·마스크 문제를 해결했다. 다음 우선
 후처리와 추가 패딩이 없는 예제의 VMEM 요구량은 40 KiB다. 8개 출력을 모두 유지하면 A를 한 번씩만 읽을 수 있다.
 이때 예상 HBM 읽기는 `4 × (32×512 + 512×256) = 589,824 B`다. 이는 제안한 스케줄의 계산값이다.
 
-**완료 조건**은 K=256·257·512와 대역폭 16·64 B/사이클을 조합한 6개 조건에서 직접 전송과 합법적인 공유 후보의 결과를 대조하는 것이다.
+**완료 조건**은 K=256·257·512와 대역폭 16·128 B/사이클을 조합한 6개 조건에서 직접 전송과 합법적인 공유 후보의 결과를 대조하는 것이다.
 K=512의 위 구성에서는 589,824 B를 확인하고, VMEM을 32 KiB로 줄이면 동시 출력 수를 줄이거나 기존 경로를 선택해야 한다.
 자동 선택은 패널 적재와 대기를 포함해 기존 후보보다 느린 구성을 피한다. [메모리](../tests/test_npu_memory.py)와 [출력 슬롯](../tests/test_npu_output_pipeline.py) 테스트를 확장한다.
 
 <a id="r3"></a>
 ## R3. 짧은 행의 벡터 연산을 묶어 실행
 
-[분기 모델](NPU_IMPLEMENTATION_STATUS.md#graph-results)의 두 GEMM은 합쳐서 4,752사이클이다.
-두 35×21 결과를 더하고 스케일·bias·SiLU를 적용하는 벡터 단계는 14,560사이클이다. 이 단계에서 행마다 반복하는 DMA와 VPU 명령을 먼저 줄인다.
+[분기 모델](npu_implementation_status.md#graph-results)의 두 GEMM은 합쳐서 5,064사이클이다.
+두 35×21 결과를 더하고 스케일·bias·SiLU를 적용하는 벡터 단계는 14,700사이클이다. 이 단계에서 행마다 반복하는 DMA와 VPU 명령을 먼저 줄인다.
 
 - [ ] [그래프 분석](../minitriton/npu/mlir/Graph.cpp)에서 행 사이에 의존성이 없는 원소별 연산과 행 경계를 보존해야 하는 축약을 구분한다.
 - [ ] [벡터 변환](../minitriton/conversion/linalg_graph.py)에서 한 타일로 처리할 행 수를 고른다. 한 번 읽은 열 bias를 타일 안의 여러 행에 적용하고, 마지막 불완전한 타일은 유효 행만 저장한다. 기존 한 행 경로도 후보로 둔다.
 - [ ] [벡터 메모리 계획](../minitriton/npu/mlir/VectorMemory.cpp)과 [실행기](../mininpu/native/Memory.h)에서 입력별 브로드캐스트, VMEM 한도, 유효 전송량과 DMA 시작 횟수를 검증한다.
 
 **완료 조건**은 [분기·합류 모델](../tests/test_torch_graph.py)의 전체 출력이 PyTorch와 일치하고, 같은 하드웨어에서 DMA 발행 수와 모델 총 사이클이 모두 감소하는 것이다.
-기준은 벡터 단계의 DMA 140회와 모델 전체 19,312사이클이다. 17×35 행 축약과 중첩 출력 모델도 검사해 행 간 값이 섞이거나 원본 출력이 사라지는 경우를 막는다.
+기준은 벡터 단계의 DMA 140회와 모델 전체 19,764사이클이다. 17×35 행 축약과 중첩 출력 모델도 검사해 행 간 값이 섞이거나 원본 출력이 사라지는 경우를 막는다.
 
 <a id="r4"></a>
 ## R4. 전치 제거와 패킹 결과 재사용
 
-[`x @ w.T + b * 2`](NPU_IMPLEMENTATION_STATUS.md#graph-results)는 현재 B 패킹을 켜도 전치 단계에서 2,048 B를 읽고 같은 양을 쓴다.
+[`x @ w.T + b * 2`](npu_implementation_status.md#graph-results)는 현재 B 패킹을 켜도 전치 단계에서 2,048 B를 읽고 같은 양을 쓴다.
 
 - [ ] [모델 패스](../minitriton/npu/mlir/Graph.cpp)에서 전치의 유일한 소비자가 GEMM인지 확인한다. 원본 가중치의 축 순서를 입력 디스크립터에 담아 [패킹 또는 DMA](../mininpu/native/Memory.h)에서 처리한다. 전치 결과도 반환하는 모델은 별도로 보존한다.
 - [ ] [런타임](../mininpu/machine.py)에 명시적으로 고정된 가중치의 패킹 결과를 보관한다. 가중치 변경, 모양·자료형·축 순서·BK·BN 변경 시 무효화한다. 변경 여부를 확인할 수 없는 입력은 매번 새로 패킹한다.
@@ -72,7 +72,7 @@ K=512의 위 구성에서는 589,824 B를 확인하고, VMEM을 32 KiB로 줄이
 <a id="r5"></a>
 ## R5. DMA 요청과 동기화 자원 최적화
 
-현재 [디스크립터 중복 제거](NPU_IMPLEMENTATION_STATUS.md#l8)는 전송 설정을 재사용한다. 실제 요청 수를 줄이려면
+현재 [디스크립터 중복 제거](npu_implementation_status.md#l8)는 전송 설정을 재사용한다. 실제 요청 수를 줄이려면
 전송 범위와 완료 시점을 함께 바꿔야 한다.
 
 - [ ] 현재 인덱스별 접근으로 실행하는 식 중 일정한 양의 간격을 가진 패턴을 찾아 [DMA 연산](../minitriton/npu/mlir/NPUOps.td)과 [ISA 디스크립터](../mininpu/isa.py)에 시작점·길이·간격·반복 수로 표현한다. [실행기](../mininpu/native/Memory.h)는 각 행의 유효 영역과 마지막 주소를 검사한다.
@@ -86,7 +86,7 @@ K=512의 위 구성에서는 589,824 B를 확인하고, VMEM을 32 KiB로 줄이
 <a id="r6"></a>
 ## R6. 긴 GEMM의 정적 명령 수 줄이기
 
-[현재 표준 GEMM](NPU_IMPLEMENTATION_STATUS.md#l10)은 K=2,048에서 388개 명령을 생성하고 바이너리는 79,416 B를 차지한다.
+[현재 표준 GEMM](npu_implementation_status.md#l10)은 K=2,048에서 388개 명령을 생성하고 바이너리는 79,561 B를 차지한다.
 명시적 타일 경로에서 사용하는 `LOOP`과 `ENDLOOP`를 표준 GEMM에도 적용할 수 있는지 검증한다.
 
 - [ ] [파이프라인](../minitriton/npu/mlir/NPU.cpp)을 초기 프리페치, 반복 구간, 남은 입력 소비로 나눈다. 먼저 단일 코어·직접 전송·고정 슬롯을 지원하고, 불규칙한 경계는 펼친 경로로 처리한다.
@@ -100,7 +100,7 @@ K=2,048에서 정적 명령 수와 전체 바이너리 바이트가 모두 감�
 <a id="r7"></a>
 ## R7. 모델 단계 사이의 중간 결과 재사용
 
-[2층 MLP](NPU_IMPLEMENTATION_STATUS.md#graph-results)의 첫 GEMM은 32×32 FP32 중간 결과 4,096 B를 HBM에 쓴다.
+[2층 MLP](npu_implementation_status.md#graph-results)의 첫 GEMM은 32×32 FP32 중간 결과 4,096 B를 HBM에 쓴다.
 두 단계가 같은 바이너리에 들어 있어도 두 번째 GEMM은 이 값을 다시 읽는다.
 
 - [ ] [모델 연결기](../minitriton/conversion/linalg_graph.py)에서 SSA 값별 마지막 사용과 외부 출력을 표시한다. [런타임](../mininpu/machine.py)은 수명이 겹치지 않는 임시 배열에 한해 저장 공간을 재사용한다.
@@ -112,7 +112,7 @@ K=2,048에서 정적 명령 수와 전체 바이너리 바이트가 모두 감�
 
 ## 후속 하드웨어 모델
 
-[출력 고정과 가중치 고정 PE 배열](NPU_IMPLEMENTATION_STATUS.md#pe-results)은 구현했다.
+[출력 고정과 가중치 고정 PE 배열](npu_implementation_status.md#pe-results)은 구현했다.
 현재는 사용자가 지정한 방식 안에서 MLIR이 타일을 고른다. 다음 단계에서는 두 방식의 후보를 같은 입력에서 비교한다.
 
 | 확장 | 컴파일러가 선택할 내용 | 시뮬레이터에서 먼저 확인할 내용 |
@@ -123,8 +123,8 @@ K=2,048에서 정적 명령 수와 전체 바이너리 바이트가 모두 감�
 
 ## 공통 검증 기준
 
-1. [기준 커밋의 테스트와 예제](NPU_IMPLEMENTATION_STATUS.md#validation)를 유지한다. 기능별로 성공 사례, 경계값, 잘못된 입력을 추가한다.
+1. [기준 커밋의 테스트와 예제](npu_implementation_status.md#validation)를 유지한다. 기능별로 성공 사례, 경계값, 잘못된 입력을 추가한다.
 2. FP32 행렬곱과 모델은 기존 테스트의 `atol=rtol=1e-4`를 기준으로 NumPy·PyTorch와 대조한다. 단순 복사, 주소, 바이트, 토큰은 정확히 일치해야 한다.
 3. 같은 입력·타일·하드웨어에서 정책 한 가지를 바꿔 원인을 확인한 뒤 자동 선택을 평가한다. 후보 수와 실제 실행 수, 탐색 시간을 함께 기록한다.
 4. 행렬곱은 [정적 비용](../minitriton/npu/mlir/MatmulCost.h)과 [ISA 실행](../mininpu/native/MatrixEngine.h)의 사이클·전송량을 대조한다. 두 경로가 같은 시간 모델을 사용하므로 작은 예제의 주소·바이트·대기 순서는 별도 계산으로도 검증한다.
-5. 완료한 작업은 [구현 현황](NPU_IMPLEMENTATION_STATUS.md)에 적용 조건, 한계와 재현 결과를 남긴다. 호스트 경과 시간과 가상 NPU 사이클은 분리해 보고한다.
+5. 완료한 작업은 [구현 현황](npu_implementation_status.md)에 적용 조건, 한계와 재현 결과를 남긴다. 호스트 경과 시간과 가상 NPU 사이클은 분리해 보고한다.

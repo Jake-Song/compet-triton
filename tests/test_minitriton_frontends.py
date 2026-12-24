@@ -30,7 +30,7 @@ def test_projection_linalg_and_npu_execution(shape):
     for args in (data, (-data[0], data[1], data[2] + 1)):
         torch.testing.assert_close(graph(*args, trace=True), model(*args), atol=1e-4, rtol=1e-4)
     assert graph.kernel.last_stats.epilogue_cycles > 0
-    assert graph.kernel.last_stats.timeline[-1].resource == "DMA_ST"
+    assert graph.kernel.last_stats.timeline[-1].opcode == "npu.hbm_write"
     assert graph.kernel.ir.num_stages == min(3, (shape[2] + 15) // 16)
 
 
@@ -52,7 +52,7 @@ def test_exported_program_and_vmem_policy():
     hw = mt.NPUMatMulHWConfig(vmem_size_bytes=10 * 1024)
     program = mt.compile_torch(exported, a, b, hw=hw)
     assert program.kernel.ir.num_stages == 1
-    assert program.kernel.total_vmem_bytes == 8192
+    assert program.kernel.total_vmem_bytes == 8192 + 64
     assert "VPU" not in program.kernel.npuasm
     torch.testing.assert_close(program(a, b), a @ b, atol=1e-4, rtol=1e-4)
     with pytest.raises(MemoryError, match="VMEM"):
@@ -69,7 +69,7 @@ def test_matrix_bias_reuses_dead_slots_and_applies_once():
     a, b, _ = inputs()
     bias = torch.full((a.shape[0], b.shape[1]), -3.0)
     program = mt.compile_torch(Add(), a, b, bias, num_stages=1)
-    assert program.kernel.total_vmem_bytes == 8192
+    assert program.kernel.total_vmem_bytes == 8192 + 64
     torch.testing.assert_close(program(a, b, bias), a @ b + bias, atol=1e-4, rtol=1e-4)
 
 
@@ -140,7 +140,7 @@ def test_vector_paths(affine):
     assert any(s.pass_name == "linalg.to_npu" for s in graph.pass_trace)
     torch.testing.assert_close(graph(*data, trace=True), model(*data), atol=1e-6, rtol=1e-6)
     stats = graph.kernel.last_sim_stats
-    assert stats.timeline[-1].resource == "DMA_ST"
+    assert stats.timeline[-1].opcode == "npu.hbm_write"
     assert stats.dma_bytes_read == len(data) * n * 4
     assert stats.dma_bytes_written == n * 4
     if affine:
@@ -176,7 +176,7 @@ def test_cost_model_respects_frontend_tiles():
     graph = mt.compile_torch(model, *data, cost_model=True)
     best = graph.kernel.estimated_cost
     assert (best.tile, best.num_stages, best.swizzle) == ((32, 64, 16), 2, True)
-    assert best.total_cycles == 3696
+    assert best.total_cycles == 5880
     pinned = mt.compile_torch(model, *data, tile=(32, 32, 16), cost_model=True)
     assert {c.tile for c in pinned.kernel.cost_candidates} == {(32, 32, 16)}
     for program in (graph, pinned):

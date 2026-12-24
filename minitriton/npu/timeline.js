@@ -66,7 +66,6 @@ function error(message){
 }
 function workload(){
   const matrix=form.elements.kind.value==="matrix";
-  el("mesh").disabled=el("mesh").hidden=!form.elements.fabric.checked;
   form.elements.outputs.disabled=el("outputs").hidden=!matrix;
   const home=form.elements.home;
   home.max=Number(form.elements.cores.value)-1;
@@ -106,6 +105,9 @@ function selectRun(run){
     form.reset();
     form.elements.startup.value=run.data.dmaStartup??form.elements.startup.defaultValue;
     form.elements.cores.value=String(run.data.profile.cores.length);
+    for(const [key,value] of Object.entries(run.data.contention??{})){
+      if(form.elements[key]?.type==="checkbox")form.elements[key].checked=value===true;
+    }
     for(const input of form.elements){
       if(!input.name||!Object.hasOwn(run.data.config,input.name))continue;
       const value=run.data.config[input.name];
@@ -150,17 +152,20 @@ async function simulate(){
 
 // A CLI --trace file has no simulator counters. Only derive observable lane
 // statistics, keeping them separate from complete profile reports.
-function traceData(events,critical_path){
+function traceData(events,critical_path,contention){
   const units=new Map(), cores=new Set();
   let total=0;
-  for(const e of events){
+  const available=new Map();
+  for(const e of [...events].sort((a,b)=>a.start_cycle-b.start_cycle)){
     if(e.core!=null)cores.add(e.core);
     total=Math.max(total,e.end_cycle,e.ready_cycle);
     if(!units.has(key(e)))units.set(key(e),{core:e.core,resource:e.resource,operations:0,
       busy_cycles:0,queue_cycles:0,bank_stall_cycles:0,port_stall_cycles:0,transferred_bytes:0});
     const r=units.get(key(e));
     r.operations++;
-    r.busy_cycles+=e.end_cycle-e.start_cycle;
+    const released=available.get(r)??0;
+    r.busy_cycles+=Math.max(0,e.end_cycle-Math.max(e.start_cycle,released));
+    available.set(r,Math.max(released,e.end_cycle));
     r.queue_cycles+=e.start_cycle-e.issue_cycle;
     r.bank_stall_cycles+=e.bank_stall_cycles;
     r.port_stall_cycles+=e.port_stall_cycles||0;
@@ -168,7 +173,7 @@ function traceData(events,critical_path){
   }
   const resources=Array.from(units.values());
   for(const r of resources)r.idle_cycles=total-r.busy_cycles;
-  return {events,raw:true,profile:{total_cycles:total,resources,critical_path,cores:Array.from(cores,core=>({core}))}};
+  return {events,raw:true,contention,profile:{total_cycles:total,resources,critical_path,cores:Array.from(cores,core=>({core}))}};
 }
 el("open").onclick=()=>el("file").click();
 el("file").onchange=async event=>{
@@ -184,7 +189,7 @@ el("file").onchange=async event=>{
       typeof e.resource==="string"&&typeof e.opcode==="string"&&
       [e.start_cycle,e.end_cycle,e.issue_cycle,e.ready_cycle,e.nbytes,e.bank_stall_cycles].every(Number.isSafeInteger)&&
       e.start_cycle>=0&&e.start_cycle<=e.end_cycle))throw Error();
-    const report=data.profile&&!data.raw?data:traceData(data.events,data.critical_path||data.profile?.critical_path);
+    const report=data.profile&&!data.raw?data:traceData(data.events,data.critical_path||data.profile?.critical_path,data.contention);
     if(!Number.isSafeInteger(report.profile.total_cycles)||report.profile.total_cycles<=0)throw Error();
     record(report,file.name);
   }catch{error("파일을 열 수 없습니다. MiniTriton 보고서 또는 MiniNPU 이벤트 JSON을 선택하세요.")}
@@ -276,8 +281,13 @@ function renderCounters(d,lanes){
     el("coreCounters").hidden=true;
   }
   if(d.dmaChannels)hw.push("입력 DMA "+d.dmaChannels+"채널","큐 깊이 "+(d.queueDepth||"무제한"));
-  if(d.sram)hw.push("SRAM "+d.sram.banks+"뱅크","뱅크당 읽기 "+d.sram.read_ports+" / 쓰기 "+d.sram.write_ports+"포트",
-    "유닛 간 포트 경합 "+(d.sram.port_contention?"켜짐":"꺼짐"));
+  if(d.sram)hw.push("SRAM "+d.sram.banks+"뱅크","뱅크당 읽기 "+d.sram.read_ports+" / 쓰기 "+d.sram.write_ports+"포트");
+  if(d.contention){
+    for(const [key,label] of Object.entries({hbm_contention:"HBM 경합",noc_contention:"NoC 경합",
+      sram_bank_conflicts:"뱅크 충돌",sram_port_contention:"포트 경합"})){
+      hw.push(label+(d.contention[key]?" 켜짐":" 꺼짐"));
+    }
+  }else if(d.sram)hw.push("유닛 간 포트 경합 "+(d.sram.port_contention?"켜짐":"꺼짐"));
   if(d.fabric)hw.push("메시 "+d.fabric.mesh_cols+"열","메모리 노드 C"+d.fabric.memory_node,
     "HBM "+fmt(d.fabric.hbm_bytes_per_cycle)+" B/사이클","링크 "+fmt(d.fabric.link_bytes_per_cycle)+" B/사이클",
     "홉 "+d.fabric.hop_cycles+" cy","물리 코어 순서 "+d.order.join(" → "));
@@ -294,6 +304,7 @@ function renderCounters(d,lanes){
     metrics("VMEM과 입력 큐 (사이클)",[
       ["뱅크 읽기 지연",p.bank_read_stall_cycles],["뱅크 쓰기 지연",p.bank_write_stall_cycles],
       ["유닛 간 포트 대기",p.port_stall_cycles??"—"],["DMA 큐 포화",p.dma_queue_stall_cycles]]);
+    if(!d.matrix&&d.hbmWait!=null)metrics("전송 대기 (사이클)",[["HBM 포트",d.hbmWait],["NoC 링크",d.linkWait]]);
     if(d.matrix){
       metrics("행렬곱 스케줄",[["Split-K",d.split],["입력 / 출력 슬롯",d.stages+" / "+d.outputs],
         ["배치 / 스위즐",d.mapping+" / "+(d.xor?"XOR":"선형")],["상주 / 입력 경로",d.reuse+" / "+d.policy]]);

@@ -191,7 +191,7 @@ def test_producer_consumer_kernel_fusion_npu_with_vmem_reuse() -> None:
     b = torch.randn(n, dtype=torch.float32)
     expected = torch.relu(x * w + b)
 
-    cfg = NPUTargetConfig(tile_elems=256, vmem_size_bytes=32 * 1024)
+    cfg = NPUTargetConfig(tile_elems=256, vmem_size_bytes=32 * 1024, bank_aware=False)
     npu_no_reuse = compile_npu_ttir_module(fused_ttir, npu_config=cfg, reuse_intermediate_buffers=False)
     npu_reused = compile_npu_ttir_module(fused_ttir, npu_config=cfg, reuse_intermediate_buffers=True)
 

@@ -60,7 +60,7 @@ def test_xy_links_are_directed_and_mapping_moves_work_toward_hbm():
     assert mm.grid.core_order == (3, 1, 2, 0)
     assert mm.grid.assignments == ((0, 0, 3),)
     assert compact.noc_bytes == 0 and linear.noc_bytes == 40960
-    assert compact.total_cycles == 676 < linear.total_cycles == 880
+    assert compact.total_cycles == 820 < linear.total_cycles == 1020
     with pytest.raises(ValueError, match="physical core mapping"):
         verify_npu_ir(mm.npuir.replace("npu.core_mapping = 1", "npu.core_mapping = 0"))
 
@@ -138,8 +138,8 @@ def test_invalid_fabric_options():
         mt.NPUFabricConfig(mesh_cols=0)
     with pytest.raises(ValueError, match="memory_node"):
         mt.compile_npu_matmul(32, 32, 32, hw=mt.NPUMatMulHWConfig(fabric=mt.NPUFabricConfig(memory_node=1)))
-    with pytest.raises(ValueError, match="fabric"):
-        mt.compile_npu_matmul(32, 32, 32, core_mapping="auto")
+    # The default chip now has a real mesh and accepts placement search.
+    assert mt.compile_npu_matmul(32, 32, 32, core_mapping="auto").grid.core_order == (0,)
 
 
 def test_greedy_placement_accounts_for_first_transfer_distance():
@@ -156,9 +156,9 @@ def test_greedy_placement_accounts_for_first_transfer_distance():
         epilogue=mt.MatMulEpilogue("matrix"), prefetch_distance=0,
     )
     assert kernel.grid.balanced
-    assert [core for _, _, core in kernel.grid.assignments] == [0, 1, 2, 2, 2, 2, 1, 2, 2, 2]
+    assert [core for _, _, core in kernel.grid.assignments] == [0, 1, 2, 2, 2, 2, 2, 1, 2, 2]
     a, b = np.ones((72, 33), "f"), np.ones((33, 64), "f")
     out = np.empty((72, 64), "f")
     stats = kernel.run(a, b, out, bias=np.ones_like(out))
     np.testing.assert_array_equal(out, 34)
-    assert stats.total_cycles == kernel.estimated_cost.total_cycles == 5367
+    assert stats.total_cycles == kernel.estimated_cost.total_cycles == 5319

@@ -56,23 +56,28 @@ def test_invalid_events_cannot_change_clocks_or_reserve_units():
 
 
 def test_matmul_prefetch_tickets_and_slot_reuse():
-    kernel = mt.compile_npu_matmul(32, 32, 64, num_stages=3)
+    hw = mt.NPUTargetConfig(
+        sram=mt.NPUSRAMConfig(read_ports=2, write_ports=2),
+        fabric=mt.NPUFabricConfig(hbm_bytes_per_cycle=256))
+    kernel = mt.compile_npu_matmul(32, 32, 64, num_stages=3, hw=hw)
     a = np.ones((32, 64), dtype=np.float32)
     out = np.empty((32, 32), dtype=np.float32)
     stats = kernel.run(a, a.T, out, trace=True)
     np.testing.assert_array_equal(out, 64)
-    assert stats.total_cycles == 520
+    assert stats.total_cycles == 536
     check_timeline(stats, stats.total_cycles)
     loads = [e for e in stats.timeline if e.resource == "DMA_LD"]
     waits = [e for e in stats.timeline if e.resource == "CTRL"]
     mxu = [e for e in stats.timeline if e.resource == "MXU"]
     # The startup latency is a floor on readiness, not an exclusive bus reservation.
     assert [(e.issue_cycle, e.start_cycle, e.end_cycle, e.ready_cycle) for e in loads] == [
-        (0, 0, 64, 100), (0, 64, 128, 128), (0, 128, 192, 192), (164, 192, 256, 264),
+        (16, 16, 80, 100), (32, 80, 144, 144), (48, 144, 208, 208), (180, 208, 272, 272),
     ]
     assert [e.duration for e in waits] == [100, 0, 0, 0]
     assert loads[1].start_cycle < mxu[0].start_cycle < loads[1].end_cycle
-    assert loads[3].issue_cycle == mxu[0].end_cycle
+    reads = [e for e in stats.timeline if e.opcode == "npu.hbm_read"]
+    assert reads[3].issue_cycle == mxu[0].end_cycle
+    assert reads[3].end_cycle == loads[3].issue_cycle
     for t, (load, wait, compute) in enumerate(zip(loads, waits, mxu, strict=True)):
         assert load.k_tile == wait.k_tile == compute.k_tile == t
         assert load.slot == wait.slot == compute.slot == t % 3
@@ -106,21 +111,26 @@ def test_shared_panels_split_k_and_epilogue_are_ordered():
                if e.resource in ("SHARED_DMA", "DMA_LD")) == stats.hbm_bytes_read
     previous = 0
     for row, stage in enumerate(stages):
-        assert stage.core is None and stage.start_cycle == previous
-        group = [e for e in events if e.core is not None and e.tile[0] == row]
-        assert min(e.start_cycle for e in group) == stage.end_cycle
+        group = [e for e in events if e.tile[0] == row]
+        panel = group[0]
+        assert panel.opcode == "npu.hbm_read" and panel.start_cycle == previous
+        assert stage.core is None and stage.start_cycle == panel.end_cycle
+        assert min(e.start_cycle for e in group if e.core is not None) == stage.end_cycle
         previous = max(e.end_cycle for e in group)
         for col in range(2):
             tile = [e for e in group if e.tile == (row, col)]
             partials = [e for e in tile if e.resource == "MXU"]
             assert len({e.core for e in partials}) == 2
-            tail = [e for e in tile if e.k_tile is None]
+            tail = [e for e in tile if e.k_tile is None and e.core is not None]
             assert [e.resource for e in tail] == ["INTERCONNECT", "VPU", "DMA_LD", "VPU", "VPU", "DMA_ST"]
-            assert tail[0].start_cycle == max(e.end_cycle for e in partials)
-            assert all(x.end_cycle == y.start_cycle for x, y in zip(tail, tail[1:]))
+            # Include the reduction route, bias read and final write to HBM.
+            chain = [e for e in tile if e.k_tile is None and e.start_cycle >= max(p.end_cycle for p in partials)]
+            assert chain[0].issue_cycle == max(e.end_cycle for e in partials)
+            assert chain[-1].opcode == "npu.hbm_write"
+            assert all(x.end_cycle == y.issue_cycle for x, y in zip(chain, chain[1:]))
 
 
-@pytest.mark.parametrize("capacity,cycles", [(8192, 1295), (2560, 1295), (1536, 1766), (1024, 3492)])
+@pytest.mark.parametrize("capacity,cycles", [(8192, 1484), (2560, 1926), (1536, 2404), (1024, 4256)])
 def test_vector_bundle_barriers_and_spill_timing(capacity, cycles):
     x = np.arange(1003, dtype=np.float32)
     out = np.empty_like(x)
@@ -142,10 +152,11 @@ def test_vector_bundle_barriers_and_spill_timing(capacity, cycles):
         bundles[e.block, e.bundle].append(e)
     previous = 0
     for group in bundles.values():
-        assert {e.issue_cycle for e in group} == {previous}
+        assert min(e.issue_cycle for e in group) == previous
+        assert all(e.issue_cycle >= previous for e in group)
         previous = max(e.end_cycle for e in group)
     if kernel.double_buffered:
-        assert {e.resource for e in bundles[0, 2] if e.start_cycle == 216} == {"DMA_LD", "VPU", "DMA_ST"}
+        assert {e.resource for e in bundles[0, 2]} == {"HBM", "DMA_LD", "VPU", "DMA_ST"}
     assert kernel.launch(2, [x, out, len(x)]) == stats
     assert kernel.last_sim_stats.timeline == ()
 

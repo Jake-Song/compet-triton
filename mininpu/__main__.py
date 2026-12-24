@@ -9,6 +9,7 @@ import numpy as np
 
 from . import NPUSimulator, assemble, disassemble
 from .events import critical_path
+from .options import CONTENTION_FIELDS, NPUSimulationOptions
 
 
 def main():
@@ -21,6 +22,9 @@ def main():
             cmd.add_argument("inputs", type=Path, help="NPZ with argument names or model input indices")
             cmd.add_argument("--grid", nargs="+", type=int, default=[1])
             cmd.add_argument("--trace", type=Path)
+            for field in CONTENTION_FIELDS:
+                cmd.add_argument("--" + field.replace("_", "-"), action=argparse.BooleanOptionalAction,
+                                 default=True, help="Include this source of contention (default: enabled)")
             cmd.add_argument("--check-bits", action="store_true", help="Verify results with the integer reference")
         cmd.add_argument("output", type=Path)
     opts = parser.parse_args()
@@ -37,12 +41,14 @@ def main():
                     value = inputs[str(key)]
                     values[key] = value if value.ndim else value.item()
         sim.bind_inputs(values)
-        stats = sim.run(grid=opts.grid, trace=opts.trace is not None, check_bits=opts.check_bits)
+        options = NPUSimulationOptions(trace=opts.trace is not None, check_bits=opts.check_bits,
+                                       **{field: getattr(opts, field) for field in CONTENTION_FIELDS})
+        stats = sim.run(grid=opts.grid, simulation=options)
         with opts.output.open("wb") as f:
             np.savez(f, **{str(key): sim.read_output(key) for key in sim.h["outputs"]})
         if opts.trace:
             opts.trace.write_text(
-                json.dumps(dict(issued=sim.history, events=[asdict(e) for e in stats.timeline],
+                json.dumps(dict(contention=stats.contention, issued=sim.history, events=[asdict(e) for e in stats.timeline],
                                 critical_path=[asdict(step) for step in critical_path(stats.timeline)]))
             )
         if opts.check_bits:

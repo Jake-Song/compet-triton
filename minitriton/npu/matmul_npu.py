@@ -342,10 +342,6 @@ def _compile_matmul(name, m, n, k, tile, num_stages, swizzle, cfg, epilogue, mod
     if not isinstance(cfg, NPUTargetConfig):
         raise TypeError("Expected NPUTargetConfig")
     cfg.validate()
-    if cfg.hardware.fabric is None and policy.core_mapping != "linear":
-        raise ValueError("Physical core_mapping requires a fabric")
-    if cfg.hardware.fabric is None and policy.noc_routing != "xy":
-        raise ValueError("Physical noc_routing requires a fabric")
     dims = (m, n, k, *(d for d in tile or () if d is not None))
     if swizzle is not None and type(swizzle) is not bool:
         raise ValueError("swizzle must be boolean")

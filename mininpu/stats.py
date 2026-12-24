@@ -3,8 +3,16 @@ from dataclasses import dataclass, field, replace
 from .events import NPUEvent, NPUResourceStats
 
 
+@dataclass(frozen=True, kw_only=True)
+class _MemoryStats:
+    hbm_wait_cycles: int = 0
+    link_wait_cycles: int = 0
+    noc_bytes: int = 0
+    contention: dict[str, bool] = field(default_factory=dict, hash=False)
+
+
 @dataclass(frozen=True)
-class NPUSimStats:
+class NPUSimStats(_MemoryStats):
     blocks_executed: int
     vliw_cycles: int
     unpipelined_cycles: int
@@ -32,7 +40,7 @@ class NPUSimStats:
 
 
 @dataclass(frozen=True, kw_only=True)
-class _PEStats:
+class _PEStats(_MemoryStats):
     pe_dataflow: str = "throughput"
     mxu_dim: int = 16
     pe_wavefront_cycles: int = 0
@@ -90,9 +98,6 @@ class NPUMatMulStats(_PEStats):
     output_stages: int = 1
     output_wait_cycles: int = 0
     core_mapping: str = "linear"
-    hbm_wait_cycles: int = 0
-    link_wait_cycles: int = 0
-    noc_bytes: int = 0
     noc_routing: str = "xy"
     weight_packing: bool = False
     multicast: bool = False
@@ -141,6 +146,22 @@ class TileProgramStats(_PEStats):
 @dataclass(frozen=True)
 class GraphStats:
     stages: tuple
+
+    @property
+    def contention(self):
+        return self.stages[0].contention if self.stages else {}
+
+    @property
+    def hbm_wait_cycles(self) -> int:
+        return sum(s.hbm_wait_cycles for s in self.stages)
+
+    @property
+    def link_wait_cycles(self) -> int:
+        return sum(s.link_wait_cycles for s in self.stages)
+
+    @property
+    def noc_bytes(self) -> int:
+        return sum(s.noc_bytes for s in self.stages)
 
     @property
     def total_cycles(self) -> int:
