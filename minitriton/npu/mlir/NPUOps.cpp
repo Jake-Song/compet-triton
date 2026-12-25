@@ -115,6 +115,21 @@ LogicalResult TensorReduceOp::verify() {
   return success();
 }
 
+LogicalResult OrderOp::verify() {
+  auto in = shape(getInput()), out = shape(getResult());
+  auto axis = getAxis();
+  if (!graphTensor(getInput()) || !graphTensor(getResult()) ||
+      axis >= in.size() || in.size() != out.size() ||
+      (getIndices() ? !element(getResult()).isInteger(64) : element(getResult()) != element(getInput())))
+    return emitOpError("expected matching ranks and value or int64 index type");
+  for (unsigned i = 0; i < in.size(); ++i)
+    if ((getTopk() && i == axis) ? out[i] > in[i] : out[i] != in[i])
+      return emitOpError("ordering output may only shrink the selected topk axis");
+  if (!getTopk() && !getSorted())
+    return emitOpError("sort requires ordered results");
+  return success();
+}
+
 static bool ring(Value v) {
   auto ty = cast<MemRefType>(v.getType());
   return ty.getRank() == 3 && llvm::all_of(ty.getShape(), [](int64_t d) { return d > 0; });

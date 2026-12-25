@@ -83,6 +83,8 @@ class Tiles:
             return self.embedding()
         if node["op"] == "npu.tensor_reduce":
             return self.reduce(node)
+        if node["op"] == "npu.order":
+            return self.order(node)
         if node["op"] == "linalg.generic":
             return self.vector(node, limit)
         raise ValueError(f"Unsupported MLIR stage {node['op']}")
@@ -100,11 +102,12 @@ class Tiles:
             value = self.emit("tt.reshape", value, ty=flat)
         return value, coords, (prod(outer),)
 
-    def store_line(self, coords, value, grid):
+    def store_line(self, coords, value, grid, axis=None):
         if not coords:
             coords = [self.index(0)]
         value = self.cast(value, self.out.ty.elem_type.elem_type)
-        tile = TensorType((1,) * len(self.out.ty.shape), value.ty.elem_type)
+        shape = tuple(value.ty.numel if i == axis else 1 for i in range(len(self.out.ty.shape)))
+        tile = TensorType(shape, value.ty.elem_type)
         if value.ty != tile:
             value = self.emit("tt.reshape", value, ty=tile)
         return self.store(coords, value, grid)
@@ -292,3 +295,13 @@ class Tiles:
         if rank > 1:
             result = self.emit("tt.reshape", result, ty=TensorType((1,) * (rank - 1) + result.ty.shape, dtype))
         return self.store(coords, result, grid)
+
+    def order(self, node):
+        axis = node["axis"]
+        value, coords, grid = self.lines((axis,))
+        width = self.out.ty.shape[axis]
+        dtype = I32 if node["indices"] else value.ty.elem_type
+        op = "tt.argsort" if node["indices"] else "tt.topk" if node["topk"] else "tt.sort"
+        ordered = self.emit(op, value, ty=TensorType((width,), dtype), axis=0,
+                            descending=node["descending"], sorted=node["sorted"])
+        return self.store_line(coords, ordered, grid, axis)

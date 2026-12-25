@@ -104,13 +104,21 @@ def _tile_body(module, node):
         elif code in ("tt.reshape", "tt.broadcast"):
             fn = "reshape" if code == "tt.reshape" else "broadcast_to"
             expr = f"mt.{fn}({args[0]}, {op.result.ty.shape})"
+        elif code in ("tt.sort", "tt.argsort", "tt.topk"):
+            descending = op.attrs["descending"]
+            if node["topk"]:
+                expr = (f"mt.topk({args[0]}, {op.result.ty.numel}, largest={descending}, "
+                        f"sorted={op.attrs['sorted']}, return_indices={node['indices']})")
+            else:
+                expr = f"mt.{code[3:]}({args[0]}, descending={descending})"
         elif code.startswith("tt.reduce_"):
             correction = f", correction={op.attrs['correction']}" if "correction" in op.attrs else ""
             expr = f"mt.{code.removeprefix('tt.reduce_')}({args[0]}, axis=-1, keepdims=True{correction})"
         else:
             expr = _expression(code, args)
         name = op.result.name[1:]
-        body.append(f"{name} = {expr}")
+        target = f"_, {name}" if code == "tt.argsort" and node["topk"] else name
+        body.append(f"{target} = {expr}")
         names[op.result.name] = name
     return params[:-1], body
 

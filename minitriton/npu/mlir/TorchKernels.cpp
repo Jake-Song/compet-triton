@@ -103,6 +103,37 @@ static LogicalResult reduce(Operation *op, StringRef name, StringRef kind) {
   return success();
 }
 
+static LogicalResult order(Operation *op, StringRef name) {
+  Value x = op->getOperand(0);
+  auto type = builtinType(x);
+  bool topk = name == "topk", stable = name.ends_with(".stable");
+  unsigned dim = topk || stable ? 2 : 1;
+  int64_t axis, k = 0;
+  bool descending, sorted = true;
+  if (!type || !matchPattern(op->getOperand(dim), m_TorchConstantInt(&axis)) ||
+      !axisOf(axis, type.getRank()) ||
+      !matchPattern(op->getOperand(dim + 1), m_TorchConstantBool(&descending)))
+    return op->emitError("expected a static sort axis and direction");
+  if (topk && (!matchPattern(op->getOperand(1), m_TorchConstantInt(&k)) ||
+               k < 1 || k > type.getDimSize(axis) ||
+               !matchPattern(op->getOperand(4), m_TorchConstantBool(&sorted))))
+    return op->emitError("expected a positive topk count within the selected axis");
+  OpBuilder b(op);
+  Value input = builtin(b, x);
+  for (auto [i, result] : llvm::enumerate(op->getResults())) {
+    if (result.use_empty())
+      continue;
+    auto out = builtinType(result);
+    if (!out || out.getRank() != type.getRank() || (topk && out.getDimSize(axis) != k))
+      return op->emitError("unexpected sort result shape");
+    bool indices = i == 1 || name.starts_with("argsort");
+    auto value = b.create<OrderOp>(op->getLoc(), out, input, axis, topk, descending, sorted, indices);
+    replace(b, result, value);
+  }
+  op->erase();
+  return success();
+}
+
 static LogicalResult selectKernel(Operation *op) {
   StringRef name = op->getName().getStringRef();
   // Operators newer than this Torch-MLIR snapshot use torch.operator with
@@ -111,6 +142,9 @@ static LogicalResult selectKernel(Operation *op) {
     name = external.getName();
   if (!name.consume_front("torch.aten."))
     return success();
+  if (name == "topk" || name == "sort" || name == "argsort" ||
+      name == "sort.stable" || name == "argsort.stable")
+    return order(op, name);
   auto kind = llvm::StringSwitch<StringRef>(name)
       .Cases("sum", "sum.dim_IntList", "sum")
       .Cases("prod", "prod.dim_int", "prod")

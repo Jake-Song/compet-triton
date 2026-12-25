@@ -140,6 +140,10 @@ print(backend.paths[-1])
 단일 축 또는 전체 입력에 적용할 수 있습니다. `max(dim)`과 `min(dim)`은 값과 int64 인덱스를 반환합니다.
 `any`·`all`·`logsumexp`·`var`·`std`도 지원합니다. 분산과 표준편차의 `correction`은 축약 원소 수보다 작은 0 이상의 정수여야 합니다.
 
+[`topk`·`sort`·`argsort`](tests/frontend/test_torch_order.py)는 지정한 축의 값과 int64 인덱스를 처리합니다.
+동점이면 원래 순서를 유지하고, `topk(sorted=False)`는 선택한 원소를 원본 인덱스 순으로 반환합니다.
+따라서 동점 인덱스나 정렬을 생략한 경우의 순서는 PyTorch CPU 실행과 다를 수 있습니다. `k`는 1 이상이어야 합니다.
+
 ### 정수 토큰에서 BF16 로짓까지
 
 `.venv/bin/python -m examples.torch_transformer`를 실행하면 [디코더 예제](examples/torch_transformer.py)가

@@ -466,6 +466,12 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     ValueRange operands = op.getOperands();
     if (auto mm = dyn_cast<MatmulOp>(op)) {
       node["activation"] = mm.getActivation();
+    } else if (auto order = dyn_cast<OrderOp>(op)) {
+      node["axis"] = int64_t(order.getAxis());
+      node["topk"] = order.getTopk();
+      node["descending"] = order.getDescending();
+      node["sorted"] = order.getSorted();
+      node["indices"] = order.getIndices();
     } else if (auto reduction = dyn_cast<TensorReduceOp>(op)) {
       node["kind"] = reduction.getKind();
       node["axes"] = dimensions(reduction.getAxes());

@@ -62,6 +62,15 @@ def TensorReduceOp : NPU_Op<"tensor_reduce"> {
   let hasVerifier = 1;
 }
 
+// Values and indices share the same stable ordering. Each live result
+// has its own typed entry, so an unused return value costs no HBM traffic.
+def OrderOp : NPU_Op<"order"> {
+  let arguments = (ins AnyRankedTensor:$input, Offset:$axis, BoolAttr:$topk,
+                       BoolAttr:$descending, BoolAttr:$sorted, BoolAttr:$indices);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}
+
 // Physical 3D allocation [slots, rows, columns]. C slots retire at store completion.
 def AllocOp : NPU_Op<"vmem_alloc"> {
   let arguments = (ins Offset:$offset, Positive:$phase);
