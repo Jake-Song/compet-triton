@@ -85,6 +85,8 @@ class Tiles:
             return self.reduce(node)
         if node["op"] == "npu.order":
             return self.order(node)
+        if node["op"] == "npu.indexed":
+            return self.indexed(node)
         if node["op"] == "linalg.generic":
             return self.vector(node, limit)
         raise ValueError(f"Unsupported MLIR stage {node['op']}")
@@ -131,16 +133,64 @@ class Tiles:
             coords = [c for i, c in enumerate(coords) if i not in axes]
         return self.store_line(coords, result, grid)
 
+    def indexed(self, node):
+        if "initial" in node:
+            ids, *updates = self.inputs
+            base = None
+            dims = self.out.ty.shape
+        else:
+            base, ids, *updates = self.inputs
+            dims = base.ty.shape
+        indices = ids.ty.shape
+        axis = node["axis"]
+        select, scatter = node["kind"] == "index_select", node["kind"] == "scatter"
+        if select and axis == 0:
+            return self.embedding()
+
+        # Own the entire indexed axis. When an update covers just a prefix
+        # of another axis, also copy that axis's untouched suffix locally.
+        domain = self.out.ty.shape
+        group = tuple(i == axis or (scatter and n != indices[i]) for i, n in enumerate(dims))
+        outer = tuple(1 if full else n for n, full in zip(domain, group, strict=True))
+        origin = self.coordinates(outer)
+
+        def tile(shape):
+            return tuple(n if full else 1 for n, full in zip(shape, group, strict=True))
+
+        def load(x, shape):
+            coords = [self.index(0)] if select and x is ids else origin
+            return self.emit("tt.load_tile", x, *coords, ty=TensorType(shape, x.ty.elem_type.elem_type))
+
+        if base is None:
+            ty = TensorType(tile(dims), self.out.ty.elem_type.elem_type)
+            source = self.emit("tt.full", ty=ty, value=node["initial"])
+        else:
+            source = load(base, tile(dims))
+        index = load(ids, indices if select else tile(indices))
+        shape = tile(domain) if select else index.ty.shape
+        operands = [source, index]
+        if scatter:
+            if updates:
+                update = load(updates[0], shape)
+            else:
+                update = self.emit("tt.full", ty=TensorType(shape, source.ty.elem_type), value=node["fill"])
+            operands.append(update)
+        result = self.emit("tt.scatter" if scatter else "tt.gather", *operands,
+                           ty=TensorType(tile(domain), source.ty.elem_type), indexed=True, select=select,
+                           axis=axis, base_shape=source.ty.shape, index_shape=shape)
+        return self.store(origin, result, (prod(outer),))
+
     def embedding(self):
         # One selected row per program, independent of vocabulary size.
         table, ids = self.inputs
         origin = self.coordinates(ids.ty.shape)
         id_ty = TensorType((1,) * len(origin), ids.ty.elem_type.elem_type)
         index = self.emit("tt.load_tile", ids, *origin, ty=id_ty)
-        shape = (*id_ty.shape, table.ty.shape[1])
+        shape = (*id_ty.shape, *table.ty.shape[1:])
         row = self.emit("tt.index_load", table, index, ty=TensorType(shape, table.ty.elem_type.elem_type),
                         indexed=True, select=True, axis=0, base_shape=table.ty.shape, shape=shape)
-        return self.store([*origin, self.index(0)], row, (ids.ty.numel,))
+        origin.extend([self.index(0)] * (len(table.ty.shape) - 1))
+        return self.store(origin, row, (ids.ty.numel,))
 
     def attention(self, causal):
         batch, rows, width = self.out.ty.shape

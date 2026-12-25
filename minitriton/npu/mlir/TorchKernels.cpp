@@ -6,6 +6,7 @@
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
 #include "torch-mlir/Dialect/TorchConversion/IR/TorchConversionOps.h"
 #include "llvm/ADT/StringSwitch.h"
+#include <cmath>
 
 using namespace mlir;
 using namespace mlir::torch::Torch;
@@ -134,6 +135,46 @@ static LogicalResult order(Operation *op, StringRef name) {
   return success();
 }
 
+static LogicalResult indexed(Operation *op, StringRef name) {
+  Value x = op->getOperand(0), ids = op->getOperand(2), out = op->getResult(0);
+  auto type = builtinType(x);
+  int64_t axis;
+  if (!type || !builtinType(ids) || !builtinType(out) ||
+      !matchPattern(op->getOperand(1), m_TorchConstantInt(&axis)) ||
+      !axisOf(axis, type.getRank()))
+    return op->emitError("expected static tensors and axis for indexed access");
+  OpBuilder b(op);
+  Value updates;
+  Attribute fill;
+  if (name == "scatter.src") {
+    Value src = op->getOperand(3);
+    if (!builtinType(src))
+      return op->emitError("expected static scatter source");
+    updates = builtin(b, src);
+  } else if (name == "scatter.value") {
+    Value scalar = op->getOperand(3);
+    if (auto cast = scalar.getDefiningOp<AtenIntBoolOp>())
+      scalar = cast->getOperand(0);
+    double f;
+    int64_t i;
+    bool flag;
+    if (matchPattern(scalar, m_TorchConstantFloat(&f)) && std::isfinite(f))
+      fill = b.getF64FloatAttr(f);
+    else if (matchPattern(scalar, m_TorchConstantInt(&i)))
+      fill = b.getI64IntegerAttr(i);
+    else if (matchPattern(scalar, m_TorchConstantBool(&flag)))
+      fill = b.getI64IntegerAttr(flag);
+    else
+      return op->emitError("expected a finite constant scatter value");
+  }
+  auto value = b.create<IndexedOp>(op->getLoc(), builtinType(out), builtin(b, x), builtin(b, ids),
+                                   updates, b.getStringAttr(name.split('.').first),
+                                   b.getI64IntegerAttr(axis), fill);
+  replace(b, out, value);
+  op->erase();
+  return success();
+}
+
 static LogicalResult selectKernel(Operation *op) {
   StringRef name = op->getName().getStringRef();
   // Operators newer than this Torch-MLIR snapshot use torch.operator with
@@ -142,6 +183,8 @@ static LogicalResult selectKernel(Operation *op) {
     name = external.getName();
   if (!name.consume_front("torch.aten."))
     return success();
+  if (name == "gather" || name == "scatter.src" || name == "scatter.value" || name == "index_select")
+    return indexed(op, name);
   if (name == "topk" || name == "sort" || name == "argsort" ||
       name == "sort.stable" || name == "argsort.stable")
     return order(op, name);

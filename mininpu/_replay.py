@@ -353,15 +353,19 @@ class Replay:
         if op in ("GATHER", "SCATTER"):
             x, idx = args[:2]
             axis = d.get("axis", -1)
+            # A smaller non-indexed extent selects the matching prefix.
+            # Broadcasting would otherwise update untouched rows.
+            if axis >= 0:
+                prefix = tuple(slice(None) if i == axis else slice(n) for i, n in enumerate(idx.shape))
             if op == "GATHER":
                 if d.get("select") or axis < 0:
                     return np.take(x, idx, axis=None if axis < 0 else axis)
-                return np.take_along_axis(x, idx, axis)
+                return np.take_along_axis(x[prefix], idx, axis)
             out = x.copy()
             if axis < 0:
                 np.put(out, idx, args[2])
             else:
-                np.put_along_axis(out, idx, args[2], axis)
+                np.put_along_axis(out[prefix], idx, args[2], axis)
             return out
         if op == "RESHAPE":
             return args[0].reshape(shape)

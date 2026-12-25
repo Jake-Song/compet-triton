@@ -71,6 +71,16 @@ def OrderOp : NPU_Op<"order"> {
   let hasVerifier = 1;
 }
 
+// Functional updates return a new buffer. A scalar fill and tensor
+// updates are mutually exclusive.
+def IndexedOp : NPU_Op<"indexed"> {
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$ids,
+                       Optional<AnyRankedTensor>:$updates, StrAttr:$kind,
+                       Offset:$axis, OptionalAttr<AnyAttr>:$fill);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}
+
 // Physical 3D allocation [slots, rows, columns]. C slots retire at store completion.
 def AllocOp : NPU_Op<"vmem_alloc"> {
   let arguments = (ins Offset:$offset, Positive:$phase);

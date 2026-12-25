@@ -144,6 +144,11 @@ print(backend.paths[-1])
 동점이면 원래 순서를 유지하고, `topk(sorted=False)`는 선택한 원소를 원본 인덱스 순으로 반환합니다.
 따라서 동점 인덱스나 정렬을 생략한 경우의 순서는 PyTorch CPU 실행과 다를 수 있습니다. `k`는 1 이상이어야 합니다.
 
+[`gather`·`scatter`·`index_select`](tests/frontend/test_torch_indexing.py)는 정수 인덱스의 범위를 검사합니다.
+`scatter`는 텐서 또는 유한한 스칼라로 선택한 위치를 갱신한 새 텐서를 반환합니다.
+`zeros_like(x).scatter(...)`는 커널 안에서 타일을 0으로 초기화합니다. 첫 축의 `index_select`는
+임베딩과 같이 선택한 슬라이스만 HBM에서 읽습니다.
+
 ### 정수 토큰에서 BF16 로짓까지
 
 `.venv/bin/python -m examples.torch_transformer`를 실행하면 [디코더 예제](examples/torch_transformer.py)가

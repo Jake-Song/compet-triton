@@ -130,6 +130,39 @@ LogicalResult OrderOp::verify() {
   return success();
 }
 
+LogicalResult IndexedOp::verify() {
+  auto in = shape(getInput()), ids = shape(getIds()), out = shape(getResult());
+  auto axis = getAxis();
+  if (!graphTensor(getInput()) || !graphTensor(getIds()) || !graphTensor(getResult()) ||
+      !(element(getIds()).isInteger(32) || element(getIds()).isInteger(64)) ||
+      element(getInput()) != element(getResult()) || axis >= in.size())
+    return emitOpError("expected a valid axis, integer indices and matching value types");
+  bool scatter = getKind() == "scatter";
+  if (scatter != (bool(getUpdates()) || bool(getFillAttr())) || (getUpdates() && getFillAttr()))
+    return emitOpError("only scatter accepts a tensor or scalar update");
+  if (getKind() == "index_select") {
+    if (ids.size() != 1 || out.size() != in.size())
+      return emitOpError("expected vector indices for index_select");
+    for (unsigned i = 0; i < in.size(); ++i)
+      if (out[i] != (i == axis ? ids.front() : in[i]))
+        return emitOpError("invalid index_select output shape");
+    return success();
+  }
+  if ((!scatter && getKind() != "gather") || ids.size() != in.size() ||
+      out != (scatter ? in : ids))
+    return emitOpError("invalid gather or scatter shape");
+  if (getFillAttr() && !isa<IntegerAttr, FloatAttr>(getFillAttr()))
+    return emitOpError("expected a scalar scatter fill");
+  Value updates = getUpdates();
+  if (updates && (!graphTensor(updates) || element(updates) != element(getInput()) ||
+                  shape(updates).size() != in.size()))
+    return emitOpError("expected scatter updates of matching rank and type");
+  for (unsigned i = 0; i < in.size(); ++i)
+    if ((i != axis && ids[i] > in[i]) || (updates && ids[i] > shape(updates)[i]))
+      return emitOpError("indices exceed the corresponding tensor dimensions");
+  return success();
+}
+
 static bool ring(Value v) {
   auto ty = cast<MemRefType>(v.getType());
   return ty.getRank() == 3 && llvm::all_of(ty.getShape(), [](int64_t d) { return d > 0; });

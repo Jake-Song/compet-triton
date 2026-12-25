@@ -298,6 +298,18 @@ static Value fillValue(Value v) {
   return {};
 }
 
+static Attribute splatValue(Value v) {
+  if (Value scalar = fillValue(v))
+    v = scalar;
+  auto constant = v.getDefiningOp<arith::ConstantOp>();
+  if (!constant)
+    return {};
+  auto attr = constant.getValue();
+  if (auto dense = dyn_cast<DenseElementsAttr>(attr))
+    return dense.isSplat() ? dense.getSplatValue<Attribute>() : Attribute();
+  return attr;
+}
+
 static bool reductionOutput(AffineMap map, ArrayRef<int64_t> dims) {
   unsigned rank = dims.size();
   if (map.getNumResults() != rank - 1 &&
@@ -466,6 +478,28 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     ValueRange operands = op.getOperands();
     if (auto mm = dyn_cast<MatmulOp>(op)) {
       node["activation"] = mm.getActivation();
+    } else if (auto indexed = dyn_cast<IndexedOp>(op)) {
+      node["axis"] = int64_t(indexed.getAxis());
+      node["kind"] = indexed.getKind();
+      // Fold zeros_like / full_like into the local functional update.
+      // No intermediate HBM buffer or mutation of an input is needed.
+      if (indexed.getKind() == "scatter") {
+        if (auto init = splatValue(indexed.getInput())) {
+          if (auto f = dyn_cast<FloatAttr>(init); f && f.getValue().isFinite())
+            node["initial"] = f.getValueAsDouble();
+          else if (auto i = dyn_cast<IntegerAttr>(init))
+            node["initial"] = i.getInt();
+          else
+            return op.emitError("expected a finite scalar scatter initializer");
+          operands = operands.drop_front();
+        }
+      }
+      if (auto attr = indexed.getFillAttr()) {
+        if (auto f = dyn_cast<FloatAttr>(attr))
+          node["fill"] = f.getValueAsDouble();
+        else
+          node["fill"] = cast<IntegerAttr>(attr).getInt();
+      }
     } else if (auto order = dyn_cast<OrderOp>(op)) {
       node["axis"] = int64_t(order.getAxis());
       node["topk"] = order.getTopk();
