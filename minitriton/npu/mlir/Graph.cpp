@@ -474,6 +474,10 @@ static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
       return inst.emitError("Unsupported Linalg scalar result");
     StringRef opcode = inst.getName().getStringRef();
     auto operands = inst.getOperands();
+    if (auto intrinsic = dyn_cast<ScalarMathOp>(inst))
+      opcode = intrinsic.getKind();
+    if (opcode == "math.roundeven")
+      opcode = "math.round";
     if (auto sel = dyn_cast<arith::SelectOp>(inst); sel && isRelu(sel)) {
       opcode = "arith.maximumf";
       operands = operands.drop_front();

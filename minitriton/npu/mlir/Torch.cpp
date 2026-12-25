@@ -226,7 +226,14 @@ static void promoteMath(Operation *op) {
   auto input = convert(b, loc, op->getOperand(0), b.getF32Type());
   auto *wide = b.clone(*op);
   wide->setOperand(0, input);
-  if (!isa<AtenSiluOp>(op) && !none(op->getOperands().back())) {
+  if (isa<AtenLayerNormOp>(op)) {
+    OpBuilder before(wide);
+    for (unsigned i : {2, 3}) {
+      Value param = op->getOperand(i);
+      if (!none(param))
+        wide->setOperand(i, convert(before, loc, param, b.getF32Type()));
+    }
+  } else if (!isa<AtenSiluOp>(op) && !none(op->getOperands().back())) {
     OpBuilder before(wide);
     wide->setOperand(op->getNumOperands() - 1, before.create<ConstantNoneOp>(loc));
   }
@@ -272,7 +279,8 @@ LogicalResult prepareTorch(ModuleOp module) {
       }
       return WalkResult::advance();
     }
-    if (isa<AtenSiluOp, AtenMeanOp, AtenMeanDimOp, AtenSoftmaxIntOp>(op)) {
+    if (isa<AtenSiluOp, AtenMeanOp, AtenMeanDimOp, AtenSoftmaxIntOp,
+            AtenLogSoftmaxIntOp, AtenLayerNormOp>(op)) {
       promoteMath(op);
       return WalkResult::advance();
     }

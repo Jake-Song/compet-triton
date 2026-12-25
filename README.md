@@ -160,6 +160,12 @@ print(backend.paths[-1])
 `torch.cat((torch.zeros_like(x[:1]), x.cumsum(0)[:-1]))`처럼 같은 축에 항등원을 붙이고 마지막 원소를 제외하는 패턴은
 합이나 곱을 다른 곳에서 사용하지 않을 때 `exclusive=True`인 스캔으로 합칩니다.
 
+[수학·활성화 함수](tests/frontend/test_torch_math.py)는 `erfc`, `reciprocal`, 짝수 반올림 `round`,
+`clamp`, `fmod`, `remainder`, `isinf`·`isnan`·`isfinite`·`signbit`를 포함합니다.
+GELU의 `none`·`tanh` 방식, 양수 `beta`와 유한한 `threshold`를 쓰는 Softplus, Mish를 지원합니다.
+FP16·BF16의 LayerNorm과 LogSoftmax는 FP32로 계산한 뒤 출력 자료형으로 변환합니다.
+FP32와 int32 사이의 `view(dtype)`은 비트 패턴을 재해석하는 `mt.bitcast`로 출력합니다.
+
 ### 정수 토큰에서 BF16 로짓까지
 
 `.venv/bin/python -m examples.torch_transformer`를 실행하면 [디코더 예제](examples/torch_transformer.py)가

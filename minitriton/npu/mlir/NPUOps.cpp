@@ -144,6 +144,15 @@ LogicalResult PrefixScanOp::verify() {
   return success();
 }
 
+LogicalResult ScalarMathOp::verify() {
+  auto name = getKind();
+  bool mask = name == "math.isinf" || name == "math.isnan";
+  if ((!mask && name != "math.erfc" && name != "math.reciprocal") ||
+      mask != getResult().getType().isInteger(1))
+    return emitOpError("invalid scalar math intrinsic or result type");
+  return success();
+}
+
 LogicalResult ConcatOp::verify() {
   auto out = shape(getResult());
   auto axis = getAxis();

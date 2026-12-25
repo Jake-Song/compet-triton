@@ -1,6 +1,6 @@
 // Select native tensor operations on typed Torch SSA before decomposition
 // into general loops. No Python or FX callbacks occur in this pass.
-#include "NPUPass.h"
+#include "TorchKernels.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchTypes.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
@@ -13,10 +13,10 @@ using namespace mlir::torch::Torch;
 
 namespace npu {
 namespace TC = mlir::torch::TorchConversion;
-namespace {
+namespace torch_kernel {
 // Match the pinned TorchConversion ABI, including signed Torch integers
 // which become signless MLIR integer lanes at the tensor boundary.
-static RankedTensorType builtinType(Value v) {
+RankedTensorType builtinType(Value v) {
   auto type = dyn_cast<ValueTensorType>(v.getType());
   if (!type || !type.hasDtype() || !type.hasSizes() || !graphLane(type.getDtype()))
     return {};
@@ -28,16 +28,16 @@ static RankedTensorType builtinType(Value v) {
   return RankedTensorType::get(type.getSizes(), elem);
 }
 
-static Value builtin(OpBuilder &b, Value v) {
+Value builtin(OpBuilder &b, Value v) {
   return b.create<TC::ToBuiltinTensorOp>(v.getLoc(), builtinType(v), v);
 }
 
-static void replace(OpBuilder &b, Value old, Value tensor) {
+void replace(OpBuilder &b, Value old, Value tensor) {
   Value result = b.create<TC::FromBuiltinTensorOp>(old.getLoc(), old.getType(), tensor);
   old.replaceAllUsesWith(result);
 }
 
-static bool none(Value v) { return isa<mlir::torch::Torch::NoneType>(v.getType()); }
+bool none(Value v) { return isa<mlir::torch::Torch::NoneType>(v.getType()); }
 
 static bool axisOf(int64_t &axis, int64_t rank) {
   if (axis < 0)
@@ -349,9 +349,9 @@ static LogicalResult selectKernel(Operation *op) {
       .Default("");
   if (!kind.empty())
     return reduce(op, name, kind);
-  return success();
+  return selectMath(op, name);
 }
-} // namespace
+} // namespace torch_kernel
 
 LogicalResult selectTorchKernels(ModuleOp module) {
   module.getContext()->getOrLoadDialect<TC::TorchConversionDialect>();
@@ -362,11 +362,11 @@ LogicalResult selectTorchKernels(ModuleOp module) {
       roots.push_back(op);
   });
   for (Operation *root : roots)
-    if (failed(selectKernel(root)))
+    if (failed(torch_kernel::selectKernel(root)))
       return failure();
   // Keep potential reversed scans intact until all scan roots have run.
   auto flips = module.walk([](AtenFlipOp flip) -> WalkResult {
-    return failed(sliceTensor(flip)) ? WalkResult::interrupt() : WalkResult::advance();
+    return failed(torch_kernel::sliceTensor(flip)) ? WalkResult::interrupt() : WalkResult::advance();
   });
   return failure(flips.wasInterrupted());
 }

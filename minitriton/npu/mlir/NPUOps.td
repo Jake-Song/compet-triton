@@ -94,6 +94,14 @@ def TensorSliceOp : NPU_Op<"tensor_slice", [Pure]> {
   let hasVerifier = 1;
 }
 
+// Scalar VPU intrinsics without a matching upstream MLIR math operation.
+// They stay inside linalg.generic so neighboring pointwise regions can fuse.
+def ScalarMathOp : NPU_Op<"scalar_math", [Pure]> {
+  let arguments = (ins F32:$input, StrAttr:$kind);
+  let results = (outs AnyTypeOf<[F32, I1]>:$result);
+  let hasVerifier = 1;
+}
+
 // Functional updates return a new buffer. A scalar fill and tensor
 // updates are mutually exclusive.
 def IndexedOp : NPU_Op<"indexed"> {

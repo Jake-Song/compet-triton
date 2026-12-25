@@ -105,11 +105,11 @@ def _tile_body(module, node):
         elif code == "arith.cmpi" or code.startswith("arith.cmpf_"):
             pred = op.attrs["predicate"].removeprefix("s") if code == "arith.cmpi" else code.removeprefix("arith.cmpf_")
             expr = f"{args[0]} {_COMPARE[pred]} {args[1]}"
-        elif code in ("tt.cast", "tt.full"):
+        elif code in ("tt.cast", "tt.bitcast", "tt.full"):
             dtype = op.result.ty.elem_type
             ty = "mt." + ("bool_" if dtype == I1 else _TORCH_TYPES[dtype])
-            if code == "tt.cast":
-                expr = f"mt.cast({args[0]}, {ty})"
+            if code != "tt.full":
+                expr = f"mt.{code[3:]}({args[0]}, {ty})"
             else:
                 expr = f"mt.full({op.result.ty.shape}, {op.attrs['value']!r}, dtype={ty})"
         elif code in ("tt.index_load", "tt.gather") and node.get("kind") == "index_select":

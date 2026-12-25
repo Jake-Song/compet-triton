@@ -403,6 +403,8 @@ class Tiles:
             args.append(value)
         if op in _CASTS:
             return self.cast(args[0], dtype)
+        if op == "arith.bitcast":
+            return self.emit("tt.bitcast", args[0], ty=ty)
         if op in _INTEGERS or op == "arith.select":
             return self.emit(op, *args, ty=ty)
         if op == "arith.cmpi":
@@ -412,6 +414,13 @@ class Tiles:
             return self.emit(op, *args, ty=ty, predicate=predicate)
         if op == "arith.cmpf":
             predicate = inst["predicate"]
+            if predicate == "one":
+                # Ordered not-equal excludes NaNs. This is used in the
+                # sign correction for Torch's floor-based remainder.
+                lhs, rhs = (self.cast(v, F32) for v in args)
+                less = self.emit("arith.cmpf_lt", lhs, rhs, ty=ty)
+                more = self.emit("arith.cmpf_gt", lhs, rhs, ty=ty)
+                return self.emit("arith.ori", less, more, ty=ty)
             if predicate not in _FLOAT_CMP:
                 raise ValueError(f"Unsupported floating predicate {predicate}")
             op = "arith.cmpf_" + _FLOAT_CMP[predicate]
