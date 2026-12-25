@@ -86,6 +86,26 @@ static Value broadcast(OpBuilder &b, Location loc, Value x, ArrayRef<int64_t> di
   return b.create<AtenBroadcastToOp>(loc, shaped(x, dims), x, integers(b, loc, dims));
 }
 
+static LogicalResult broadcastList(PrimListUnpackOp unpack) {
+  auto op = unpack->getOperand(0).getDefiningOp<OperatorOp>();
+  if (!op || op.getName() != "torch.aten.broadcast_tensors")
+    return success();
+  auto list = op->getOperand(0).getDefiningOp<PrimListConstructOp>();
+  if (!list || list->getNumOperands() != unpack->getNumResults())
+    return unpack.emitError("expected one broadcast result per tensor");
+  OpBuilder b(unpack);
+  for (auto [x, result] : llvm::zip(list->getOperands(), unpack->getResults())) {
+    if (!tensorType(x).hasSizes() || !tensorType(result).hasSizes())
+      return unpack.emitError("expected static broadcast shapes");
+    if (!result.use_empty())
+      result.replaceAllUsesWith(broadcast(b, unpack.getLoc(), x, tensorType(result).getSizes()));
+  }
+  unpack.erase();
+  if (op->use_empty())
+    op.erase();
+  return success();
+}
+
 static LogicalResult rmsNorm(OperatorOp op) {
   if (op->getNumOperands() != 4 || op->getNumResults() != 1)
     return op.emitError("expected rms_norm(input, normalized_shape, weight, eps)");
@@ -255,6 +275,8 @@ static void bitwise(Operation *op) {
 
 LogicalResult prepareTorch(ModuleOp module) {
   auto result = module.walk([](Operation *op) -> WalkResult {
+    if (auto unpack = dyn_cast<PrimListUnpackOp>(op))
+      return failed(broadcastList(unpack)) ? WalkResult::interrupt() : WalkResult::advance();
     if (auto check = dyn_cast<Aten_AssertTensorMetadataOp>(op))
       return failed(checkMetadata(check)) ? WalkResult::interrupt() : WalkResult::advance();
     if (isa<AtenToDeviceOp, AtenToDtypeLayoutOp, AtenToDtypeOp>(op)) {

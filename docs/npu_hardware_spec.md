@@ -1,6 +1,6 @@
 # MiniNPU v1 하드웨어 명세
 
-2026-12-24 · [컴파일러 정책 명세](npu_compiler_policy_spec.md) · [시뮬레이션 옵션 명세](npu_simulation_options_spec.md) · [구현 현황](npu_implementation_status.md) · [최적화 계층](npu_optimization_layers.md) · [로드맵](npu_implementation_roadmap.md)
+2026-12-25 · [컴파일러 정책 명세](npu_compiler_policy_spec.md) · [시뮬레이션 옵션 명세](npu_simulation_options_spec.md) · [구현 현황](npu_implementation_status.md) · [최적화 계층](npu_optimization_layers.md) · [로드맵](npu_implementation_roadmap.md)
 
 [NPUHardwareSpec](../mininpu/hardware.py) 하나가 칩 전체를 정의한다. 코어는 동일한 구성을 복제하며, 코어 수를 늘려도 칩 공용 자원의 용량과 대역폭은 그대로다.
 Transformer 추론을 목표로 한다. 아래 기본값은 현재 시뮬레이터의 가상 사이클 기준이다. 물리 클록, 전력, 면적은 미정이다.
@@ -333,9 +333,11 @@ PyTorch와 표준 GEMM은 `hw=chip`, DSL은 `npu_config=chip`, 독립 실행기�
 | 정규화, 활성화, 잔차 연결 | DSL의 [RMSNorm, LayerNorm, SiLU, GELU](../minitriton/language.py), 축약, 원소별 연산 | VPU 폭과 축약 축, 중간값 수명, 커널 경계를 넘는 HBM 전송을 확인한다. |
 | 임베딩·인덱스 접근 | DSL의 gather, scatter, 마스크, 형 변환 | 유효 원소의 전송량을 집계한다. 비연속 접근의 실제 DRAM 트랜잭션은 계산하지 않는다. |
 
-[PyTorch 경로](../minitriton/npu/frontends.py)는 정적 형상의 연속된 1·2차원 CPU FP32 입력을 받는다.
-DSL의 지원 범위가 더 넓다. 위 연산을 조합한 전체 Transformer 자동 변환, 가변 시퀀스, 요청 간 KV 캐시 관리, 모델별 prefill·decode 성능은 이 명세의 검증 범위 밖이다.
-모델 종류, 배치, 헤드 수, 문맥 길이는 고정하지 않았다.
+[PyTorch 경로](../minitriton/npu/frontends.py)는 비어 있지 않은 정적 1~4차원 연속 CPU 텐서를 받는다.
+입력 자료형은 FP32·FP16·BF16·int32·int64·bool이다. [연산 비교](../examples/torch_op_parity.py)는
+DSL과 두 PyTorch 백엔드에서 텐서 함수별 대표 사례를 검증한다. 포인터와 원자 연산은 커널 작성에 사용한다.
+[디코더 예제](../examples/torch_transformer.py)는 int64 토큰과 BF16 가중치로 인과 GQA를 실행한다.
+가변 시퀀스의 단일 바이너리 실행, 요청 간 KV 캐시 관리와 모델별 prefill·decode 성능은 이 명세의 검증 범위 밖이다.
 
 [단일 헤드 Attention](../examples/flash_attention.py)을 기본 설정으로 컴파일하고 바이너리를 재실행했다.
 Q는 17×32, K와 V는 49×32, BM과 BN은 16이다. 정적 63개 명령을 두 프로그램에서 총 322회 실행했다.

@@ -15,7 +15,7 @@ from minitriton.ir.types import BUFFER_TYPES, F32, I1, I32, PointerType, TensorT
 
 
 LANES = {t.name: t for t in BUFFER_TYPES.values()}
-_CASTS = {"arith.truncf", "arith.extf", "arith.sitofp", "arith.uitofp", "arith.fptosi",
+_CASTS = {"arith.truncf", "arith.extf", "arith.sitofp", "arith.uitofp", "arith.fptosi", "arith.index_cast",
           "arith.extsi", "arith.extui", "arith.trunci"}
 _INTEGERS = {"arith.addi", "arith.subi", "arith.muli", "arith.andi", "arith.ori", "arith.xori"}
 _FLOAT_CMP = {"oeq": "eq", "une": "ne", "olt": "lt", "ole": "le", "ogt": "gt", "oge": "ge"}
@@ -94,6 +94,12 @@ class Tiles:
             return self.slice(node, limit)
         if node["op"] == "npu.indexed":
             return self.indexed(node)
+        if node["op"] == "linalg.fill":
+            dims = self.out.ty.shape
+            shape = (1,) * (len(dims) - 1) + (min(dims[-1], limit),)
+            coords, grid = self.blocks(shape)
+            ty = TensorType(shape, self.out.ty.elem_type.elem_type)
+            return self.store(coords, self.emit("tt.full", ty=ty, value=node["value"]), grid)
         if node["op"] == "linalg.generic":
             return self.vector(node, limit)
         raise ValueError(f"Unsupported MLIR stage {node['op']}")
@@ -455,7 +461,16 @@ class Tiles:
             values.append(v)
 
         for inst in node["body"]:
-            values.append(self.scalar(inst, values, block))
+            if inst["op"] == "linalg.index":
+                # The loop index can be fused into a consumer of arange.
+                # Only the innermost axis varies between lanes of a tile.
+                axis = inst["axis"]
+                ty = TensorType((block,), I32)
+                base = self.emit("tt.splat", coords[axis], ty=ty)
+                lanes = self.positions(block) if axis == len(outer) else self.emit("tt.full", ty=ty, value=0)
+                values.append(self.emit("arith.addi", base, lanes, ty=ty))
+            else:
+                values.append(self.scalar(inst, values, block))
 
         result = values[node["yield"]]
         rank = len(self.out.ty.shape)

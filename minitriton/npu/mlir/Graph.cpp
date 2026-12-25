@@ -393,7 +393,7 @@ static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
   unsigned rank = op.getNumLoops(), count = op.getNumDpsInputs();
   bool reduce = op.getNumReductionLoops() != 0;
   // A keepdim reduction can introduce one extra unit axis.
-  if (rank > (reduce ? 5u : 4u) || op.getNumDpsInits() != 1 || !count)
+  if (rank > (reduce ? 5u : 4u) || op.getNumDpsInits() != 1 || (reduce && !count))
     return op.emitError("Unsupported Linalg map rank or arity");
   auto maps = op.getIndexingMapsArray();
   auto *ctx = op.getContext();
@@ -461,6 +461,11 @@ static LogicalResult exportMap(linalg::GenericOp op, Object &node) {
   for (Operation &inst : block.without_terminator()) {
     if (reduce && &inst == block.getTerminator()->getOperand(0).getDefiningOp())
       continue;
+    if (auto idx = dyn_cast<linalg::IndexOp>(inst)) {
+      ids[idx.getResult()] = count + body.size();
+      body.push_back(Object{{"op", "linalg.index"}, {"axis", int64_t(idx.getDim())}, {"dtype", "i32"}});
+      continue;
+    }
     // A shared product may feed both ReLU and a raw output. Keep ReLU
     // in the VPU region in that case. Never discard an arbitrary predicate.
     if (auto cmp = dyn_cast<arith::CmpFOp>(inst)) {
@@ -525,6 +530,23 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     dtypes.push_back(dtype(element(arg)));
   }
   Array stages, outputs, views;
+  // Fill initializers consumed inside a reduction, scatter or concat need
+  // no separate allocation. Materialize a constant only when it escapes.
+  auto ensureSource = [&](Value v) {
+    if (ids.count(v))
+      return true;
+    auto init = splatValue(v);
+    Object fill;
+    if (!init || !graphTensor(v) || failed(exportFill(init, fill, "value")))
+      return false;
+    fill["op"] = "linalg.fill";
+    fill["dtype"] = dtype(element(v));
+    fill["shape"] = dimensions(shape(v));
+    fill["inputs"] = Array{};
+    ids.try_emplace(v, fn.getNumArguments() + stages.size());
+    stages.push_back(std::move(fill));
+    return true;
+  };
   for (Operation &op : fn.front().without_terminator()) {
     if (isa<tensor::EmptyOp, linalg::FillOp, arith::ConstantOp>(op))
       continue;
@@ -536,7 +558,7 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     // Keep each reshape distinct if both a view and its source escape.
     if (isa<tensor::ExpandShapeOp, tensor::CollapseShapeOp>(op)) {
       auto src = op.getOperand(0);
-      if (!ids.count(src))
+      if (!ensureSource(src))
         return op.emitError("Unsupported reshape source");
       views.push_back(Object{{"source", ids.lookup(src)}, {"shape", dimensions(shape(op.getResult(0)))}});
       ids[op.getResult(0)] = -int64_t(views.size());
@@ -620,7 +642,7 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     }
     Array inputs;
     for (Value v : operands) {
-      if (!ids.count(v))
+      if (!ensureSource(v))
         return op.emitError("Unsupported Linalg data source");
       inputs.push_back(ids.lookup(v));
     }
@@ -631,7 +653,7 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     stages.push_back(std::move(node));
   }
   for (Value v : fn.front().getTerminator()->getOperands()) {
-    if (!ids.count(v))
+    if (!ensureSource(v))
       return fn.emitError("Unsupported Linalg output");
     outputs.push_back(ids.lookup(v));
   }

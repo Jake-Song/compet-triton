@@ -102,6 +102,18 @@ np.testing.assert_array_equal(out, x[::2])
 <a id="l2"></a>
 ### L2. 텐서와 연산자
 
+[연산별 비교 도구](../examples/torch_op_parity.py)는 공개 DSL 심벌 123개를 텐서 함수 100개,
+커널 전용 API 16개, 자료형·컴파일 상수 7개로 분류한다.
+[회귀 테스트](../tests/frontend/test_torch_op_parity.py)는 각 텐서 함수에 대해 독립적인 DSL 식과
+두 `torch.compile` 백엔드를 PyTorch 기본 실행과 비교한다. 각 함수의 대표 입력에서 형상·자료형·값을 검사하고
+인덱스는 DSL의 int32를 명시적으로 int64로 변환한다.
+
+- [정렬과 선택](../tests/frontend/test_torch_order.py)은 TopK·Sort·Argsort의 값과 위치를 보존한다. 동점은 원래 순서로 처리한다. `sorted=False`인 TopK는 선택한 위치 순으로 반환한다.
+- [인덱싱](../tests/frontend/test_torch_indexing.py)은 Gather, 함수형 Scatter와 Index Select를 지원한다. 첫 축의 조회는 선택된 행을 DMA로 가져온다.
+- [누적 연산](../tests/frontend/test_torch_scan.py)은 합·곱·최대·최소에 `SCAN`을 사용한다. 누적 극값의 위치는 동점에서 마지막 원소를 가리킨다. 같은 축을 앞뒤로 뒤집는 값 스캔과 항등원을 덧붙인 배타적 스캔 패턴도 인식한다.
+- [결합과 분할](../tests/frontend/test_torch_slicing.py)은 Cat, Stack, Split과 슬라이스를 타일 주소로 변환한다. 분할 결과를 일부만 읽을 때는 나머지 출력 버퍼를 만들지 않는다.
+- [수학과 활성화](../minitriton/npu/mlir/TorchMath.cpp)는 원소별 연산을 Linalg 영역에 남겨 융합한다. [정밀도와 경계값](../tests/frontend/test_torch_math.py)은 GELU 두 방식, Softplus, Mish, 짝수 반올림, 부호 비트와 NaN·무한대 마스크를 포함한다.
+
 - **모델**은 부동소수점 행렬곱과 배치 행렬곱, 열·행·배치·헤드 브로드캐스트, 원소별 산술과 활성화, 축별 합·곱·평균·최댓값·최솟값, 뷰와 축 순열을 지원한다. 뷰는 원본 버퍼를 참조하고 [다차원 타일 변환](../minitriton/conversion/linalg_tiles.py)은 축 순열과 부분 브로드캐스트에 필요한 주소를 계산한다. [단일 토큰과 Softmax 테스트](../tests/frontend/test_torch_transformer.py)는 크기 1인 축의 인덱싱과 최댓값을 먼저 빼는 정규화를 검증한다. 배치 행렬곱은 원소별 융합 전에 `npu.batch_matmul`로 보존하고 [MXU 타일 변환](../minitriton/conversion/batch.py)을 공유한다. [Torch 커널 선택](../minitriton/npu/mlir/TorchKernels.cpp)은 임의 축 축약을 선택한다. 연속하지 않은 여러 축도 하나의 타일로 읽고, 최댓값과 최솟값의 인덱스는 int64로 반환한다.
 - **자료형**은 입력부터 뷰, 커널별 입출력과 저장한 DSL의 `INPUT_DTYPES`까지 추적한다. FP16·BF16 행렬곱, 평균, Softmax와 RMSNorm은 FP32로 계산한다. 정수 산술과 축별 합·곱·최댓값·최솟값은 정수 레인을 사용한다. [정밀도 테스트](../tests/frontend/test_torch_precision.py)는 int32·int64 인덱스의 임베딩을 `DMA.GATHER`로 실행하고 선택된 행의 HBM 전송량과 범위 검사를 확인한다.
 - **Transformer** 변환은 [Torch MLIR 패스](../minitriton/npu/mlir/Torch.cpp)에서 RMSNorm의 정규화 축을 한 행으로 묶고, `dropout_p=0`인 SDPA를 두 배치 행렬곱과 행 단위 Softmax로 내린다. 인과 마스크는 프로그램의 행 번호와 열 인덱스로 계산한다. 불리언·가산 마스크로 전부 가린 행의 가중치는 0이다. GQA의 K·V 헤드 반복과 점수·확률 행렬은 중간 버퍼를 사용한다. [디코더 예제](../examples/torch_transformer.py)는 int64 토큰에서 BF16 로짓까지 실행한다.
@@ -307,12 +319,14 @@ PE는 기본적으로 곱셈과 덧셈을 따로 반올림하고 `pe_mac="fma"`�
 [수치 회귀 테스트](../tests/correctness/test_bit_exact.py)는
 PE의 반올림 위치와 K 누산 순서, FP16·BF16 변환, 중간 결과 및 출력의 1비트 오류 검출을 확인한다.
 
-저장소 루트에서 [설치와 빌드](../README.md#설치와-검증)를 마친 뒤 실행한다. Python 3.11.13으로
-CPU용 PyTorch에서 전체 테스트 **505개가 통과**했다. MXU 공급 하한, DMA 선인출과 벡터 발행·전달을 포함한다.
+저장소 루트에서 [설치와 빌드](../README.md#설치와-검증)를 마친 뒤 실행한다. Python 3.11.13과
+CPU용 PyTorch 2.9.1에서 전체 테스트 **742개가 통과**했다. MXU 공급 하한, DMA 선인출과 벡터 발행·전달을 포함한다.
 아래 명령은 전체 테스트와 개별 예제를 실행한다.
 
 ```bash
 .venv/bin/python -m pytest -q --tb=short
+.venv/bin/python -m examples.torch_op_parity
+.venv/bin/python -m examples.torch_transformer
 .venv/bin/python -m examples.dsl_ops
 .venv/bin/python -m examples.npu_frontends
 .venv/bin/python -m examples.npu_tiling
@@ -322,6 +336,8 @@ CPU용 PyTorch에서 전체 테스트 **505개가 통과**했다. MXU 공급 하
 .venv/bin/python -m examples.flash_attention
 ```
 
+- [연산 비교](../examples/torch_op_parity.py)는 DSL, `mt.npu_backend`, `mt.DSLBackend()`가 각각 100개 중 100개를 통과했다. 정수와 불리언은 정확히 일치하고 부동소수점의 허용 오차는 `atol=2e-6`, `rtol=1e-5`다. 모든 인자 조합이나 동적 크기를 검사하지는 않는다.
+- [BF16 디코더](../examples/torch_transformer.py)는 배치 2에서 5토큰과 1토큰을 각각 42개 커널로 실행했다. PyTorch 로짓과의 최대 절대 오차는 각각 0.0078125와 0이었다.
 - [DSL 통합 예제](../examples/dsl_ops.py)는 FP16 테이블에서 10개 토큰을 조회해 배치 행렬곱과 GELU, top-k, 원자 갱신을 수행한다. VMEM은 3,648 B, HBM 읽기는 952 B, MAC은 1,280회다. 세 출력을 NumPy와 비교하고 바이너리 재실행으로 확인했다.
 - [프로파일링](../examples/npu_profile.py)에서 `(M,N,K)=(65,96,83)`, 열 bias와 ReLU, 4코어로 9,576개 후보 중 정적 상위 12개를 실행했다. 사이클 모델에서 정적 1위는 3,282사이클, 실행 기준 1위는 3,169사이클이었다. 평균 절대 예측 오차는 20.70%였다. 벡터는 1,394사이클이 걸렸고 DMA와 VPU가 376사이클 겹쳤다.
 - [FlashAttention 독립 실행](../examples/flash_attention.py)에서 Q는 17×32, K와 V는 49×32, BM=BN=16이다. 정적 명령 63개를 두 프로그램에서 총 322회 실행했다. 기본 사이클 모델에서 13,592사이클이 걸렸으며 NumPy 허용 오차를 만족하고 재조립한 바이트열이 원본과 일치했다.

@@ -166,6 +166,24 @@ GELU의 `none`·`tanh` 방식, 양수 `beta`와 유한한 `threshold`를 쓰는 
 FP16·BF16의 LayerNorm과 LogSoftmax는 FP32로 계산한 뒤 출력 자료형으로 변환합니다.
 FP32와 int32 사이의 `view(dtype)`은 비트 패턴을 재해석하는 `mt.bitcast`로 출력합니다.
 
+### DSL과 PyTorch 연산 비교
+
+[연산별 비교](examples/torch_op_parity.py)는 공개 DSL 텐서 함수 100개에 대응하는 PyTorch 식을 한 개씩 실행합니다.
+같은 입력에서 직접 작성한 DSL 식, `mt.npu_backend`, `mt.DSLBackend()`의 결과를 PyTorch 기본 실행과 비교합니다.
+두 백엔드는 `fullgraph=True, dynamic=False`로 컴파일하며 FX 그래프가 그대로인지, MiniNPU 바이너리가 생성됐는지 검사합니다.
+
+```bash
+.venv/bin/python -m examples.torch_op_parity
+.venv/bin/python -m examples.torch_op_parity --json > build/npu/torch_op_parity.json
+.venv/bin/python -m pytest -q tests/frontend/test_torch_op_parity.py
+```
+
+출력 형상과 자료형, 정수·불리언 값은 정확히 일치해야 합니다. 부동소수점은 `rtol=1e-5`, `atol=2e-6`을 적용합니다.
+DSL이 반환하는 int32 인덱스는 비교 커널에서 PyTorch의 int64로 명시적으로 변환합니다.
+대표 입력에서 한 경로라도 실패하거나 미분류 공개 심벌이 생기면 명령은 오류 코드로 종료합니다.
+자료형·컴파일 상수 7개와 포인터·그리드·원자 연산 등 커널 전용 API 16개는 별도로 분류합니다.
+각 함수의 다른 인자 조합, 동적 크기, 임의의 PyTorch 연산까지 보장하는 검사는 아닙니다.
+
 ### 정수 토큰에서 BF16 로짓까지
 
 `.venv/bin/python -m examples.torch_transformer`를 실행하면 [디코더 예제](examples/torch_transformer.py)가
