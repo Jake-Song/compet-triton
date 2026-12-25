@@ -154,6 +154,12 @@ print(backend.paths[-1])
 같은 축의 `flip → 누적 연산 → flip`은 값만 사용할 때 역방향 스캔 한 번으로 처리합니다.
 정수 누적 합과 곱은 기본적으로 int64로 승격하고 지정한 정수 너비에서 넘친 상위 비트를 버립니다.
 
+[`cat`·`stack`·`split`·슬라이싱](tests/frontend/test_torch_slicing.py)은 정적 축과 비어 있지 않은
+결과를 지원합니다. `chunk`·`tensor_split`(분할 수)·`unbind`에서 사용하지 않는 결과는 읽지 않습니다.
+정수 선택, 양수 간격의 슬라이스, `narrow`, `flip`도 처리합니다.
+`torch.cat((torch.zeros_like(x[:1]), x.cumsum(0)[:-1]))`처럼 같은 축에 항등원을 붙이고 마지막 원소를 제외하는 패턴은
+합이나 곱을 다른 곳에서 사용하지 않을 때 `exclusive=True`인 스캔으로 합칩니다.
+
 ### 정수 토큰에서 BF16 로짓까지
 
 `.venv/bin/python -m examples.torch_transformer`를 실행하면 [디코더 예제](examples/torch_transformer.py)가

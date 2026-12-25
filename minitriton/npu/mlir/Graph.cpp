@@ -123,6 +123,8 @@ static bool epilogue(linalg::GenericOp op, Value product, Value &bias, bool &rel
   return true;
 }
 
+static void selectExclusiveScan(ConcatOp concat);
+
 LogicalResult lowerGraph(ModuleOp module) {
   if (!llvm::hasSingleElement(module.getOps<func::FuncOp>()))
     return module.emitError("expected one exported function");
@@ -131,6 +133,7 @@ LogicalResult lowerGraph(ModuleOp module) {
     return fn.emitError("expected a static single-block model");
   // npu-opt can also receive the pre-fusion Linalg snapshot directly.
   module.walk(selectEmbedding);
+  module.walk(selectExclusiveScan);
   auto &block = fn.front();
   for (auto mm : llvm::make_early_inc_range(block.getOps<linalg::MatmulOp>())) {
     auto init = mm.getOutputs()[0].getDefiningOp<linalg::FillOp>();
@@ -301,6 +304,21 @@ static Value fillValue(Value v) {
 static Attribute splatValue(Value v) {
   if (Value scalar = fillValue(v))
     v = scalar;
+  // A full_like literal may be narrowed from Torch's f64 scalar inside
+  // an input-free generic. Round it to the actual fill type before use.
+  if (auto gen = v.getDefiningOp<linalg::GenericOp>(); gen && !gen.getNumDpsInputs() &&
+      gen.getNumDpsInits() == 1 && gen.getIndexingMapsArray().back().isIdentity()) {
+    auto &body = gen.getRegion().front();
+    auto castOp = body.getTerminator()->getOperand(0).getDefiningOp<arith::TruncFOp>();
+    if (castOp && llvm::hasSingleElement(body.without_terminator()))
+      if (auto literal = castOp.getIn().getDefiningOp<arith::ConstantFloatOp>()) {
+        auto type = cast<FloatType>(castOp.getType());
+        APFloat value = literal.value();
+        bool inexact;
+        value.convert(type.getFloatSemantics(), APFloat::rmNearestTiesToEven, &inexact);
+        return FloatAttr::get(type, value);
+      }
+  }
   auto constant = v.getDefiningOp<arith::ConstantOp>();
   if (!constant)
     return {};
@@ -308,6 +326,53 @@ static Attribute splatValue(Value v) {
   if (auto dense = dyn_cast<DenseElementsAttr>(attr))
     return dense.isSplat() ? dense.getSplatValue<Attribute>() : Attribute();
   return attr;
+}
+
+// cat([zero, cumsum(x)[:-1]]) or the multiplicative/reverse counterpart.
+// Check the identity, the exact shifted slice and all non-scan axes.
+static void selectExclusiveScan(ConcatOp concat) {
+  auto inputs = concat.getInputs();
+  if (concat.getStack() || inputs.size() != 2)
+    return;
+  for (bool reverse : {false, true}) {
+    auto slice = inputs[!reverse].getDefiningOp<TensorSliceOp>();
+    auto init = splatValue(inputs[reverse]);
+    if (!slice || !init || !slice->hasOneUse() || shape(inputs[reverse])[concat.getAxis()] != 1)
+      continue;
+    auto scan = slice.getInput().getDefiningOp<PrefixScanOp>();
+    if (!scan || !scan->hasOneUse() || scan.getAxis() != concat.getAxis() ||
+        scan.getReverse() != reverse || scan.getExclusive() ||
+        scan.getResult().getType() != concat.getResult().getType() ||
+        (scan.getKind() != "sum" && scan.getKind() != "prod"))
+      continue;
+    int64_t identity = scan.getKind() == "prod";
+    if (auto f = dyn_cast<FloatAttr>(init)) {
+      if (f.getValueAsDouble() != identity || f.getValue().isNegative())
+        continue;
+    } else if (auto i = dyn_cast<IntegerAttr>(init)) {
+      if (i.getInt() != identity)
+        continue;
+    } else {
+      continue;
+    }
+    for (auto [i, start] : llvm::enumerate(slice.getStarts()))
+      if (slice.getSteps()[i] != 1 || start != (reverse && i == scan.getAxis()))
+        return;
+    scan.setExclusive(true);
+    concat.getResult().replaceAllUsesWith(scan.getResult());
+    concat.erase();
+    return;
+  }
+}
+
+static LogicalResult exportFill(Attribute init, Object &node, StringRef key) {
+  if (auto f = dyn_cast<FloatAttr>(init); f && f.getValue().isFinite())
+    node[key] = f.getValueAsDouble();
+  else if (auto i = dyn_cast<IntegerAttr>(init))
+    node[key] = i.getInt();
+  else
+    return failure();
+  return success();
 }
 
 static bool reductionOutput(AffineMap map, ArrayRef<int64_t> dims) {
@@ -461,7 +526,7 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
       continue;
     if (op.getNumResults() != 1 || !graphTensor(op.getResult(0)))
       return op.emitError("Unsupported Linalg result");
-    if (fillValue(op.getResult(0)))
+    if (splatValue(op.getResult(0)))
       continue;
     // Stage outputs are contiguous, including the result of a permutation.
     // Keep each reshape distinct if both a view and its source escape.
@@ -476,13 +541,37 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     Object node;
     node["op"] = op.getName().getStringRef();
     ValueRange operands = op.getOperands();
+    SmallVector<Value> sources;
     if (auto mm = dyn_cast<MatmulOp>(op)) {
       node["activation"] = mm.getActivation();
+    } else if (auto concat = dyn_cast<ConcatOp>(op)) {
+      node["axis"] = int64_t(concat.getAxis());
+      node["stack"] = concat.getStack();
+      Array parts;
+      for (Value v : concat.getInputs()) {
+        Object part;
+        if (auto init = splatValue(v)) {
+          if (failed(exportFill(init, part, "fill")))
+            return op.emitError("expected a finite scalar concat initializer");
+          part["dtype"] = dtype(element(v));
+          if (!concat.getStack())
+            part["width"] = shape(v)[concat.getAxis()];
+        } else {
+          sources.push_back(v);
+        }
+        parts.push_back(std::move(part));
+      }
+      node["parts"] = std::move(parts);
+      operands = sources;
+    } else if (auto slice = dyn_cast<TensorSliceOp>(op)) {
+      node["starts"] = dimensions(slice.getStarts());
+      node["steps"] = dimensions(slice.getSteps());
     } else if (auto scan = dyn_cast<PrefixScanOp>(op)) {
       node["kind"] = scan.getKind();
       node["axis"] = int64_t(scan.getAxis());
       node["indices"] = scan.getIndices();
       node["reverse"] = scan.getReverse();
+      node["exclusive"] = scan.getExclusive();
     } else if (auto indexed = dyn_cast<IndexedOp>(op)) {
       node["axis"] = int64_t(indexed.getAxis());
       node["kind"] = indexed.getKind();
@@ -490,11 +579,7 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
       // No intermediate HBM buffer or mutation of an input is needed.
       if (indexed.getKind() == "scatter") {
         if (auto init = splatValue(indexed.getInput())) {
-          if (auto f = dyn_cast<FloatAttr>(init); f && f.getValue().isFinite())
-            node["initial"] = f.getValueAsDouble();
-          else if (auto i = dyn_cast<IntegerAttr>(init))
-            node["initial"] = i.getInt();
-          else
+          if (failed(exportFill(init, node, "initial")))
             return op.emitError("expected a finite scalar scatter initializer");
           operands = operands.drop_front();
         }

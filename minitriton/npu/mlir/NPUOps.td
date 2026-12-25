@@ -3,6 +3,7 @@
 include "mlir/IR/OpBase.td"
 include "mlir/IR/AttrTypeBase.td"
 include "mlir/IR/CommonTypeConstraints.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
 
 def NPU_Dialect : Dialect {
   let name = "npu";
@@ -15,7 +16,7 @@ def DMAToken : TypeDef<NPU_Dialect, "Token"> {
   let summary = "Completion of an asynchronous pair of input transfers";
 }
 
-class NPU_Op<string mnemonic> : Op<NPU_Dialect, mnemonic>;
+class NPU_Op<string mnemonic, list<Trait> traits = []> : Op<NPU_Dialect, mnemonic, traits>;
 def Matrix : 2DTensorOf<[F32]>;
 def Tile : 1DTensorOf<[F32]>;
 def LaneInput : AnyTypeOf<[Tile, F32]>;
@@ -71,9 +72,24 @@ def OrderOp : NPU_Op<"order"> {
   let hasVerifier = 1;
 }
 
-def PrefixScanOp : NPU_Op<"prefix_scan"> {
+def PrefixScanOp : NPU_Op<"prefix_scan", [Pure]> {
   let arguments = (ins AnyRankedTensor:$input, StrAttr:$kind, Offset:$axis,
-                       BoolAttr:$indices, BoolAttr:$reverse);
+                       BoolAttr:$indices, BoolAttr:$reverse, BoolAttr:$exclusive);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}
+
+def ConcatOp : NPU_Op<"concat", [Pure]> {
+  let arguments = (ins Variadic<AnyRankedTensor>:$inputs, Offset:$axis, BoolAttr:$stack);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}
+
+// Per-input-axis affine coordinates. A zero step selects one element
+// and drops that axis, while -1 reverses a retained dimension.
+def TensorSliceOp : NPU_Op<"tensor_slice", [Pure]> {
+  let arguments = (ins AnyRankedTensor:$input, DenseI64ArrayAttr:$starts,
+                       DenseI64ArrayAttr:$steps);
   let results = (outs AnyRankedTensor:$result);
   let hasVerifier = 1;
 }

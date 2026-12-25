@@ -71,7 +71,16 @@ def _tile_body(module, node):
         code = op.opcode
         if code == "tt.return":
             break
+        if node["op"] == "npu.concat" and code in ("tt.reshape", "tt.cat"):
+            # The DSL's variadic cat/stack expands into the same singleton
+            # reshapes and pairwise concatenations in shape_op.
+            names[op.result.name] = ", ".join(args)
+            continue
         if code == "tt.store_tile":
+            if node["op"] == "npu.concat":
+                kind = "stack" if node["stack"] and len(node["shape"]) > 1 else "cat"
+                body.append(f"joined = mt.{kind}(({args[-1]},), axis={node['axis']})")
+                args[-1] = "joined"
             body.append(f"mt.store_tile(out, {offsets(args[1:-1])}, {args[-1]})")
             continue
         if code == "arith.constant":
@@ -85,7 +94,11 @@ def _tile_body(module, node):
         elif code == "tt.make_range":
             expr = f"mt.arange({op.attrs['start']}, {op.attrs['end']})"
         elif code == "tt.slice":
-            expr = f"{args[0]}[:{op.result.ty.shape[0]}]"
+            stride, = op.attrs["strides"]
+            if stride == 1:
+                expr = f"{args[0]}[:{op.result.ty.shape[0]}]"
+            else:
+                expr = f"{args[0]}[::{stride}]"
         elif code == "tt.splat":
             names[op.result.name] = args[0]
             continue
@@ -115,6 +128,8 @@ def _tile_body(module, node):
         elif code == "tt.scan":
             kind = op.attrs["operation"]
             options = f"axis={op.attrs['axis']}, reverse={op.attrs['reverse']}"
+            if op.attrs["exclusive"]:
+                options += ", exclusive=True"
             if kind in ("sum", "prod"):
                 expr = f"mt.cum{kind}({args[0]}, {options})"
             else:

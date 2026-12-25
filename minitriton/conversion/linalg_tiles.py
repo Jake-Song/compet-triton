@@ -8,6 +8,7 @@ from math import prod
 
 import numpy as np
 
+from minitriton.frontend.shape_ops import shape_op
 from minitriton.ir.elementwise import VPU_OPS
 from minitriton.ir.ops import Function, Module, Value
 from minitriton.ir.types import BUFFER_TYPES, F32, I1, I32, PointerType, TensorType
@@ -87,6 +88,10 @@ class Tiles:
             return self.order(node)
         if node["op"] == "npu.prefix_scan":
             return self.scan(node)
+        if node["op"] == "npu.concat":
+            return self.concat(node, limit)
+        if node["op"] == "npu.tensor_slice":
+            return self.slice(node, limit)
         if node["op"] == "npu.indexed":
             return self.indexed(node)
         if node["op"] == "linalg.generic":
@@ -150,7 +155,7 @@ class Tiles:
         if value.ty.elem_type.is_float:
             value = self.cast(value, F32)
         result = self.emit("tt.scan", value, ty=value.ty, axis=0, operation=kind,
-                           reverse=node["reverse"], exclusive=False)
+                           reverse=node["reverse"], exclusive=node["exclusive"])
         if node["indices"]:
             # Each tie, including another NaN, updates the winning position.
             # A second prefix maximum propagates that position until the next hit.
@@ -167,6 +172,83 @@ class Tiles:
             result = self.emit("tt.scan", hits, ty=ids.ty, axis=0, operation="max",
                                reverse=False, exclusive=False)
         return self.store_line(coords, result, grid, axis)
+
+    def blocks(self, tile):
+        counts = [(n + t - 1) // t for n, t in zip(self.out.ty.shape, tile, strict=True)]
+        coords = [self.emit("arith.muli", c, self.index(t)) if n > 1 and t > 1 else c
+                  for c, t, n in zip(self.coordinates(counts), tile, counts, strict=True)]
+        return coords, (prod(counts),)
+
+    def concat(self, node, limit):
+        axis, stack = node["axis"], node["stack"]
+        shape = self.out.ty.shape
+        tile = [1] * len(shape)
+        tile[-1] = min(shape[-1], limit)
+        tile[axis] = shape[axis]
+        coords, grid = self.blocks(tile)
+        origin = coords.copy()
+        if stack:
+            origin.pop(axis)
+            tile.pop(axis)
+        values = []
+        inputs = iter(self.inputs)
+        for part in node["parts"]:
+            if "fill" in part:
+                if not stack:
+                    tile[axis] = part["width"]
+                ty = TensorType(tuple(tile) or (1,), LANES[part["dtype"]])
+                v = self.emit("tt.full", ty=ty, value=part["fill"])
+            else:
+                x = next(inputs)
+                if not stack:
+                    tile[axis] = x.ty.shape[axis]
+                ty = TensorType(tuple(tile) or (1,), x.ty.elem_type.elem_type)
+                v = self.emit("tt.load_tile", x, *(origin or [self.index(0)]), ty=ty)
+            values.append(self.cast(v, self.out.ty.elem_type.elem_type))
+        # Rank-zero inputs have already been normalized to one lane.
+        kind = "stack" if stack and tile else "cat"
+        result = shape_op(self, kind, {"tensors": tuple(values), "axis": axis})
+        return self.store(coords, result, grid)
+
+    def slice(self, node, limit):
+        x, = self.inputs
+        shape = self.out.ty.shape
+        steps = node["steps"]
+        last = max((i for i, step in enumerate(steps) if step), default=-1)
+        stride = steps[last] if last >= 0 else 1
+        block = min(shape[-1], max(1, limit // abs(stride)))
+        # Start each reversed DMA at the lowest address in its block.
+        # Equal blocks avoid a negative origin on the final transfer.
+        if stride < 0:
+            while shape[-1] % block:
+                block -= 1
+        coords, grid = self.blocks([1] * (len(shape) - 1) + [block])
+        kept = iter(coords)
+        origin, tile = [], []
+        for i, (start, step) in enumerate(zip(node["starts"], steps, strict=True)):
+            span = 1 + (block - 1) * abs(step) if i == last else 1
+            tile.append(span)
+            if not step:
+                origin.append(self.index(start))
+                continue
+            pos = next(kept)
+            if step < 0:
+                pos = self.emit("arith.subi", self.index(start - span + 1), pos)
+            else:
+                if step != 1:
+                    pos = self.emit("arith.muli", pos, self.index(step))
+                if start:
+                    pos = self.emit("arith.addi", pos, self.index(start))
+            origin.append(pos)
+        dtype = x.ty.elem_type.elem_type
+        value = self.emit("tt.load_tile", x, *origin, ty=TensorType(tuple(tile), dtype))
+        width = prod(tile)
+        if len(tile) > 1:
+            value = self.emit("tt.reshape", value, ty=TensorType((width,), dtype))
+        if stride != 1 and block > 1:
+            value = self.emit("tt.slice", value, ty=TensorType((block,), dtype),
+                              start=width - 1 if stride < 0 else 0, strides=(stride,))
+        return self.store_line(coords, value, grid, len(shape) - 1)
 
     def indexed(self, node):
         if "initial" in node:

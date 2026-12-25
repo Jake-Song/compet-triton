@@ -136,11 +136,54 @@ LogicalResult PrefixScanOp::verify() {
     return emitOpError("expected equal static scan shapes and a valid axis");
   Type out = element(getResult());
   if (getKind() == "max" || getKind() == "min") {
-    if (getIndices() ? (!out.isInteger(64) || getReverse()) : out != element(getInput()))
+    if (getExclusive() || (getIndices() ? (!out.isInteger(64) || getReverse()) : out != element(getInput())))
       return emitOpError("expected matching scan values or forward int64 indices");
   } else if ((getKind() != "sum" && getKind() != "prod") || getIndices() || out.isInteger(1)) {
     return emitOpError("invalid prefix scan operation or result type");
   }
+  return success();
+}
+
+LogicalResult ConcatOp::verify() {
+  auto out = shape(getResult());
+  auto axis = getAxis();
+  if (!graphTensor(getResult()) || out.size() > 4 || axis >= out.size() || getInputs().empty())
+    return emitOpError("expected nonempty concat inputs and a valid axis in rank 1 through 4");
+  int64_t remaining = out[axis];
+  for (Value v : getInputs()) {
+    auto in = shape(v);
+    if (!graphTensor(v) || in.size() + getStack() != out.size())
+      return emitOpError("invalid concat input rank");
+    for (auto [i, n] : llvm::enumerate(out))
+      if (i != axis && in[i - (getStack() && i > axis)] != n)
+        return emitOpError("non-concatenated dimensions must match");
+    remaining -= getStack() ? 1 : in[axis];
+    if (remaining < 0)
+      return emitOpError("concat inputs exceed the output dimension");
+  }
+  if (remaining)
+    return emitOpError("concat inputs do not fill the output dimension");
+  return success();
+}
+
+LogicalResult TensorSliceOp::verify() {
+  auto in = shape(getInput()), out = shape(getResult());
+  if (!graphTensor(getInput()) || !graphTensor(getResult()) || in.empty() || in.size() > 4 ||
+      element(getInput()) != element(getResult()) || getStarts().size() != in.size() ||
+      getSteps().size() != in.size())
+    return emitOpError("expected static slice tensors and one offset and step per input axis");
+  size_t axis = 0;
+  for (auto [n, start, step] : llvm::zip(in, getStarts(), getSteps())) {
+    if (start < 0 || start >= n || step < -1)
+      return emitOpError("invalid slice offset or stride");
+    if (!step)
+      continue;
+    int64_t last = step == -1 ? start : (n - start - 1) / step;
+    if (axis >= out.size() || out[axis++] - 1 > last)
+      return emitOpError("slice extends beyond the input");
+  }
+  if (axis != out.size())
+    return emitOpError("slice output rank does not match the retained axes");
   return success();
 }
 

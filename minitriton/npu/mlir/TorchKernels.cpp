@@ -204,7 +204,7 @@ static LogicalResult prefixScan(Operation *op, StringRef kind) {
     auto out = builtinType(dest);
     if (!out)
       return op->emitError("expected a static scan result");
-    auto value = b.create<PrefixScanOp>(op->getLoc(), out, input, kind, axis, i == 1, reverse);
+    auto value = b.create<PrefixScanOp>(op->getLoc(), out, input, kind, axis, i == 1, reverse, false);
     replace(b, dest, value);
   }
   if (reverse)
@@ -215,7 +215,109 @@ static LogicalResult prefixScan(Operation *op, StringRef kind) {
   return success();
 }
 
+static LogicalResult concatenate(Operation *op, bool stack) {
+  auto list = op->getOperand(0).getDefiningOp<PrimListConstructOp>();
+  Value result = op->getResult(0);
+  auto out = builtinType(result);
+  int64_t axis;
+  if (!list || !out || !matchPattern(op->getOperand(1), m_TorchConstantInt(&axis)) ||
+      !axisOf(axis, out.getRank()))
+    return op->emitError("expected a static tensor list and concatenation axis");
+  OpBuilder b(op);
+  SmallVector<Value> inputs;
+  for (Value v : list->getOperands()) {
+    if (!builtinType(v))
+      return op->emitError("expected a static concatenation input");
+    inputs.push_back(builtin(b, v));
+  }
+  replace(b, result, b.create<ConcatOp>(op->getLoc(), out, inputs, axis, stack));
+  op->erase();
+  return success();
+}
+
+static LogicalResult sliceTensor(Operation *op) {
+  Value x = op->getOperand(0), result = op->getResult(0);
+  auto type = builtinType(x), out = builtinType(result);
+  if (!type || !out)
+    return op->emitError("expected a nonempty static slice");
+  int64_t rank = type.getRank();
+  SmallVector<int64_t> starts(rank, 0), steps(rank, 1);
+  if (isa<AtenFlipOp>(op)) {
+    SmallVector<int64_t> axes;
+    if (!matchPattern(op->getOperand(1), m_TorchListOfConstantInts(axes)))
+      return op->emitError("expected constant flip axes");
+    for (auto axis : axes) {
+      if (!axisOf(axis, rank) || steps[axis] < 0)
+        return op->emitError("invalid or repeated flip axis");
+      starts[axis] = type.getDimSize(axis) - 1;
+      steps[axis] = -1;
+    }
+  } else {
+    int64_t axis, start = 0, step = 1;
+    if (!matchPattern(op->getOperand(1), m_TorchConstantInt(&axis)) || !axisOf(axis, rank) ||
+        (!none(op->getOperand(2)) && !matchPattern(op->getOperand(2), m_TorchConstantInt(&start))))
+      return op->emitError("expected constant slice axis and start");
+    int64_t width = type.getDimSize(axis);
+    if (start < 0)
+      start += width;
+    if (isa<AtenSliceTensorOp>(op)) {
+      start = std::max(start, int64_t(0));
+      if (!matchPattern(op->getOperand(4), m_TorchConstantInt(&step)) || step <= 0)
+        return op->emitError("expected a positive static slice step");
+      if (out.getDimSize(axis) == 1)
+        step = 1;
+    } else if (isa<AtenSelectIntOp>(op)) {
+      step = 0;
+    }
+    starts[axis] = start;
+    steps[axis] = step;
+  }
+  OpBuilder b(op);
+  replace(b, result, b.create<TensorSliceOp>(op->getLoc(), out, builtin(b, x), starts, steps));
+  op->erase();
+  return success();
+}
+
+static LogicalResult unpackSlices(PrimListUnpackOp unpack) {
+  Operation *op = unpack->getOperand(0).getDefiningOp();
+  if (!op || !isa<AtenSplitTensorOp, AtenSplitWithSizesOp, AtenUnbindIntOp,
+                  AtenChunkOp, AtenTensorSplitSectionsOp>(op))
+    return success();
+  Value x = op->getOperand(0);
+  auto type = builtinType(x);
+  bool drop = isa<AtenUnbindIntOp>(op);
+  int64_t axis;
+  if (!type || !matchPattern(op->getOperand(drop ? 1 : 2), m_TorchConstantInt(&axis)) ||
+      !axisOf(axis, type.getRank()))
+    return op->emitError("expected a constant split axis and static tensor");
+  OpBuilder b(unpack);
+  Value input = builtin(b, x);
+  SmallVector<int64_t> starts(type.getRank(), 0), steps(type.getRank(), 1);
+  steps[axis] = drop ? 0 : 1;
+  // ListUnpack has exact result extents, including uneven chunks. Count
+  // unused pieces in the offset without reading them into a separate buffer.
+  for (Value result : unpack->getResults()) {
+    auto out = builtinType(result);
+    if (!out || out.getRank() + drop != type.getRank())
+      return unpack.emitError("expected nonempty split results");
+    int64_t count = drop ? 1 : out.getDimSize(axis);
+    if (count > type.getDimSize(axis) - starts[axis])
+      return unpack.emitError("split results exceed the input");
+    if (!result.use_empty())
+      replace(b, result, b.create<TensorSliceOp>(op->getLoc(), out, input, starts, steps));
+    starts[axis] += count;
+  }
+  if (starts[axis] != type.getDimSize(axis))
+    return unpack.emitError("split results must cover the input");
+  unpack.erase();
+  if (op->use_empty())
+    op->erase();
+  return success();
+}
+
 static LogicalResult selectKernel(Operation *op) {
+  if (auto unpack = dyn_cast<PrimListUnpackOp>(op))
+    return unpackSlices(unpack);
   StringRef name = op->getName().getStringRef();
   // Operators newer than this Torch-MLIR snapshot use torch.operator with
   // their qualified name in an attribute (for example aten.any.dims).
@@ -223,6 +325,10 @@ static LogicalResult selectKernel(Operation *op) {
     name = external.getName();
   if (!name.consume_front("torch.aten."))
     return success();
+  if (name == "cat" || name == "stack")
+    return concatenate(op, name == "stack");
+  if (name == "slice.Tensor" || name == "narrow" || name == "select.int")
+    return sliceTensor(op);
   if (name == "cumsum" || name == "cumprod" || name == "cummax" || name == "cummin")
     return prefixScan(op, name.drop_front(3));
   if (name == "gather" || name == "scatter.src" || name == "scatter.value" || name == "index_select")
@@ -258,6 +364,10 @@ LogicalResult selectTorchKernels(ModuleOp module) {
   for (Operation *root : roots)
     if (failed(selectKernel(root)))
       return failure();
-  return success();
+  // Keep potential reversed scans intact until all scan roots have run.
+  auto flips = module.walk([](AtenFlipOp flip) -> WalkResult {
+    return failed(sliceTensor(flip)) ? WalkResult::interrupt() : WalkResult::advance();
+  });
+  return failure(flips.wasInterrupted());
 }
 } // namespace npu
