@@ -71,6 +71,13 @@ def OrderOp : NPU_Op<"order"> {
   let hasVerifier = 1;
 }
 
+def PrefixScanOp : NPU_Op<"prefix_scan"> {
+  let arguments = (ins AnyRankedTensor:$input, StrAttr:$kind, Offset:$axis,
+                       BoolAttr:$indices, BoolAttr:$reverse);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}
+
 // Functional updates return a new buffer. A scalar fill and tensor
 // updates are mutually exclusive.
 def IndexedOp : NPU_Op<"indexed"> {

@@ -112,6 +112,13 @@ def _tile_body(module, node):
         elif code in ("tt.reshape", "tt.broadcast"):
             fn = "reshape" if code == "tt.reshape" else "broadcast_to"
             expr = f"mt.{fn}({args[0]}, {op.result.ty.shape})"
+        elif code == "tt.scan":
+            kind = op.attrs["operation"]
+            options = f"axis={op.attrs['axis']}, reverse={op.attrs['reverse']}"
+            if kind in ("sum", "prod"):
+                expr = f"mt.cum{kind}({args[0]}, {options})"
+            else:
+                expr = f"mt.scan({args[0]}, op={kind!r}, {options})"
         elif code in ("tt.sort", "tt.argsort", "tt.topk"):
             descending = op.attrs["descending"]
             if node["topk"]:

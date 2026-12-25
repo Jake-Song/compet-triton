@@ -149,6 +149,11 @@ print(backend.paths[-1])
 `zeros_like(x).scatter(...)`는 커널 안에서 타일을 0으로 초기화합니다. 첫 축의 `index_select`는
 임베딩과 같이 선택한 슬라이스만 HBM에서 읽습니다.
 
+[`cumsum`·`cumprod`·`cummax`·`cummin`](tests/frontend/test_torch_scan.py)은 임의의 단일 축에서
+`SCAN`으로 실행합니다. 누적 최댓값과 최솟값은 동점에서 마지막 위치를 int64로 반환합니다.
+같은 축의 `flip → 누적 연산 → flip`은 값만 사용할 때 역방향 스캔 한 번으로 처리합니다.
+정수 누적 합과 곱은 기본적으로 int64로 승격하고 지정한 정수 너비에서 넘친 상위 비트를 버립니다.
+
 ### 정수 토큰에서 BF16 로짓까지
 
 `.venv/bin/python -m examples.torch_transformer`를 실행하면 [디코더 예제](examples/torch_transformer.py)가

@@ -130,6 +130,20 @@ LogicalResult OrderOp::verify() {
   return success();
 }
 
+LogicalResult PrefixScanOp::verify() {
+  if (!graphTensor(getInput()) || !graphTensor(getResult()) ||
+      shape(getInput()) != shape(getResult()) || getAxis() >= shape(getInput()).size())
+    return emitOpError("expected equal static scan shapes and a valid axis");
+  Type out = element(getResult());
+  if (getKind() == "max" || getKind() == "min") {
+    if (getIndices() ? (!out.isInteger(64) || getReverse()) : out != element(getInput()))
+      return emitOpError("expected matching scan values or forward int64 indices");
+  } else if ((getKind() != "sum" && getKind() != "prod") || getIndices() || out.isInteger(1)) {
+    return emitOpError("invalid prefix scan operation or result type");
+  }
+  return success();
+}
+
 LogicalResult IndexedOp::verify() {
   auto in = shape(getInput()), ids = shape(getIds()), out = shape(getResult());
   auto axis = getAxis();

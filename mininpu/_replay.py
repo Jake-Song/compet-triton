@@ -530,6 +530,10 @@ def _integer_fold(operation, dtype):
     if operation in ("min", "max"):
         low, high = (0, 1) if dtype.kind == "b" else (np.iinfo(dtype).min, np.iinfo(dtype).max)
         return (low, max) if operation == "max" else (high, min)
+    if operation in ("sum", "prod") and dtype.kind != "b":
+        limit = 1 << (dtype.itemsize * 8 - 1)
+        fn = operator.add if operation == "sum" else operator.mul
+        return int(operation == "prod"), lambda a, b: (fn(a, b) + limit) % (2 * limit) - limit
     return {
         "sum": (0, operator.add),
         "prod": (1, operator.mul),

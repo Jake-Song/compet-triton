@@ -175,6 +175,46 @@ static LogicalResult indexed(Operation *op, StringRef name) {
   return success();
 }
 
+static bool flipsAxis(AtenFlipOp flip, int64_t axis, int64_t rank) {
+  SmallVector<int64_t> dims;
+  return flip && matchPattern(flip->getOperand(1), m_TorchListOfConstantInts(dims)) &&
+         dims.size() == 1 && axisOf(dims[0], rank) && dims[0] == axis;
+}
+
+static LogicalResult prefixScan(Operation *op, StringRef kind) {
+  Value x = op->getOperand(0), values = op->getResult(0);
+  auto type = builtinType(x);
+  int64_t axis;
+  if (!type || !matchPattern(op->getOperand(1), m_TorchConstantInt(&axis)) ||
+      !axisOf(axis, type.getRank()))
+    return op->emitError("expected a constant scan axis and static input");
+
+  // A reversed value scan needs no additional buffers for the two flips.
+  // Indices returned by cummax/min refer to positions in the flipped input.
+  auto before = x.getDefiningOp<AtenFlipOp>();
+  auto after = values.hasOneUse() ? dyn_cast<AtenFlipOp>(*values.user_begin()) : AtenFlipOp();
+  bool reverse = flipsAxis(before, axis, type.getRank()) && flipsAxis(after, axis, type.getRank()) &&
+                 (op->getNumResults() == 1 || op->getResult(1).use_empty());
+  OpBuilder b(op);
+  Value input = builtin(b, reverse ? before->getOperand(0) : x);
+  for (auto [i, result] : llvm::enumerate(op->getResults())) {
+    if (result.use_empty())
+      continue;
+    Value dest = reverse ? after->getResult(0) : result;
+    auto out = builtinType(dest);
+    if (!out)
+      return op->emitError("expected a static scan result");
+    auto value = b.create<PrefixScanOp>(op->getLoc(), out, input, kind, axis, i == 1, reverse);
+    replace(b, dest, value);
+  }
+  if (reverse)
+    after.erase();
+  op->erase();
+  if (reverse && before->use_empty())
+    before.erase();
+  return success();
+}
+
 static LogicalResult selectKernel(Operation *op) {
   StringRef name = op->getName().getStringRef();
   // Operators newer than this Torch-MLIR snapshot use torch.operator with
@@ -183,6 +223,8 @@ static LogicalResult selectKernel(Operation *op) {
     name = external.getName();
   if (!name.consume_front("torch.aten."))
     return success();
+  if (name == "cumsum" || name == "cumprod" || name == "cummax" || name == "cummin")
+    return prefixScan(op, name.drop_front(3));
   if (name == "gather" || name == "scatter.src" || name == "scatter.value" || name == "index_select")
     return indexed(op, name);
   if (name == "topk" || name == "sort" || name == "argsort" ||
@@ -207,9 +249,15 @@ static LogicalResult selectKernel(Operation *op) {
 
 LogicalResult selectTorchKernels(ModuleOp module) {
   module.getContext()->getOrLoadDialect<TC::TorchConversionDialect>();
-  auto result = module.walk([](Operation *op) -> WalkResult {
-    return failed(selectKernel(op)) ? WalkResult::interrupt() : WalkResult::advance();
+  // A scan may consume neighboring flip operations as well as its own root.
+  SmallVector<Operation *> roots;
+  module.walk([&](Operation *op) {
+    if (!isa<AtenFlipOp>(op) && op->getName().getDialectNamespace() == "torch")
+      roots.push_back(op);
   });
-  return failure(result.wasInterrupted());
+  for (Operation *root : roots)
+    if (failed(selectKernel(root)))
+      return failure();
+  return success();
 }
 } // namespace npu

@@ -85,6 +85,8 @@ class Tiles:
             return self.reduce(node)
         if node["op"] == "npu.order":
             return self.order(node)
+        if node["op"] == "npu.prefix_scan":
+            return self.scan(node)
         if node["op"] == "npu.indexed":
             return self.indexed(node)
         if node["op"] == "linalg.generic":
@@ -132,6 +134,39 @@ class Tiles:
         if len(self.out.ty.shape) != len(coords):
             coords = [c for i, c in enumerate(coords) if i not in axes]
         return self.store_line(coords, result, grid)
+
+    def positions(self, width):
+        lanes = 1 << (width - 1).bit_length()
+        ids = self.emit("tt.make_range", ty=TensorType((lanes,), I32), start=0, end=lanes)
+        if lanes == width:
+            return ids
+        return self.emit("tt.slice", ids, ty=TensorType((width,), I32), start=0, strides=(1,))
+
+    def scan(self, node):
+        axis, kind = node["axis"], node["kind"]
+        value, coords, grid = self.lines((axis,))
+        if kind in ("sum", "prod"):
+            value = self.cast(value, self.out.ty.elem_type.elem_type)
+        if value.ty.elem_type.is_float:
+            value = self.cast(value, F32)
+        result = self.emit("tt.scan", value, ty=value.ty, axis=0, operation=kind,
+                           reverse=node["reverse"], exclusive=False)
+        if node["indices"]:
+            # Each tie, including another NaN, updates the winning position.
+            # A second prefix maximum propagates that position until the next hit.
+            mask = TensorType(value.ty.shape, I1)
+            if value.ty.elem_type.is_float:
+                equal = self.emit("arith.cmpf_eq", value, result, ty=mask)
+                nan = self.emit("math.isnan", value, ty=mask)
+                hit = self.emit("arith.ori", equal, nan, ty=mask)
+            else:
+                hit = self.emit("arith.cmpi", value, result, ty=mask, predicate="eq")
+            ids = self.positions(value.ty.numel)
+            zero = self.emit("tt.full", ty=ids.ty, value=0)
+            hits = self.emit("arith.select", hit, ids, zero, ty=ids.ty)
+            result = self.emit("tt.scan", hits, ty=ids.ty, axis=0, operation="max",
+                               reverse=False, exclusive=False)
+        return self.store_line(coords, result, grid, axis)
 
     def indexed(self, node):
         if "initial" in node:
@@ -209,10 +244,7 @@ class Tiles:
         lowest = self.emit("arith.constant", ty=ty, value=float(np.finfo(np.float32).min))
         keep = None
         if causal:
-            lanes = 1 << (width - 1).bit_length()
-            col = self.emit("tt.make_range", ty=TensorType((lanes,), I32), start=0, end=lanes)
-            if lanes != width:
-                col = self.emit("tt.slice", col, ty=TensorType((width,), I32), start=0, strides=(1,))
+            col = self.positions(width)
             query = self.emit("tt.splat", row, ty=col.ty)
             keep = self.emit("arith.cmpi", col, query, ty=TensorType((width,), I1), predicate="sle")
         elif len(self.inputs) == 2:

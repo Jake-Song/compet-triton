@@ -478,6 +478,11 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     ValueRange operands = op.getOperands();
     if (auto mm = dyn_cast<MatmulOp>(op)) {
       node["activation"] = mm.getActivation();
+    } else if (auto scan = dyn_cast<PrefixScanOp>(op)) {
+      node["kind"] = scan.getKind();
+      node["axis"] = int64_t(scan.getAxis());
+      node["indices"] = scan.getIndices();
+      node["reverse"] = scan.getReverse();
     } else if (auto indexed = dyn_cast<IndexedOp>(op)) {
       node["axis"] = int64_t(indexed.getAxis());
       node["kind"] = indexed.getKind();

@@ -45,9 +45,14 @@ inline Number combine(const string &op, Number a, Number b, Type type) {
   if (op == "max") return std::max(a, b);
   if (op == "any") return a || b;
   if (op == "all") return a && b;
-  Number value = op == "prod" ? a*b : a+b;
-  if (type == Type::I32 || type == Type::I64) return integer(value, type);
-  return fpResult(float(value));
+  if (type == Type::I32 || type == Type::I64) {
+    // Keep low bits even for products wider than the host floating register.
+    uint64_t left = Int(a), right = Int(b);
+    uint64_t word = op == "prod" ? left * right : left + right;
+    uint64_t sign = uint64_t(1) << (type == Type::I32 ? 31 : 63);
+    return Number(word & (sign - 1)) - Number(word & sign);
+  }
+  return fpResult(float(op == "prod" ? a*b : a+b));
 }
 
 inline void collective(const string &name, const py::dict &d, const Operand &x,
