@@ -105,7 +105,8 @@ def _tile_body(module, node):
             fn = "reshape" if code == "tt.reshape" else "broadcast_to"
             expr = f"mt.{fn}({args[0]}, {op.result.ty.shape})"
         elif code.startswith("tt.reduce_"):
-            expr = f"mt.{code.removeprefix('tt.reduce_')}({args[0]}, axis=-1, keepdims=True)"
+            correction = f", correction={op.attrs['correction']}" if "correction" in op.attrs else ""
+            expr = f"mt.{code.removeprefix('tt.reduce_')}({args[0]}, axis=-1, keepdims=True{correction})"
         else:
             expr = _expression(code, args)
         name = op.result.name[1:]

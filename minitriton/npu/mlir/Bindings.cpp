@@ -6,9 +6,16 @@
 #include "mlir/Bindings/Python/NanobindAdaptors.h"
 #include "mlir/CAPI/IR.h"
 #include "mlir/Dialect/Linalg/Passes.h"
+#include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Transforms/Passes.h"
 #include "torch-mlir/InitAll.h"
+#include "torch-mlir/Conversion/TorchConversionToMLProgram/TorchConversionToMLProgram.h"
+#include "torch-mlir/Conversion/TorchToArith/TorchToArith.h"
+#include "torch-mlir/Conversion/TorchToLinalg/TorchToLinalg.h"
+#include "torch-mlir/Conversion/TorchToSCF/TorchToSCF.h"
+#include "torch-mlir/Conversion/TorchToTMTensor/TorchToTMTensor.h"
+#include "torch-mlir/Conversion/TorchToTensor/TorchToTensor.h"
 #include "torch-mlir/Dialect/Torch/Transforms/Passes.h"
 #include "torch-mlir/Dialect/TorchConversion/Transforms/Passes.h"
 #include "llvm/Config/llvm-config.h"
@@ -17,6 +24,40 @@ namespace nb = nanobind;
 using namespace mlir;
 
 namespace {
+// Preserve selected NPU tensor operations through the standard Torch type
+// conversions. The mixed module is verified by the NPU dialect and graph
+// exporter, since the upstream Linalg-only contract excludes device ops.
+void lowerTorch(OpPassManager &pm) {
+  using namespace mlir::torch;
+  // The stateless FX import already provides complete shapes and dtypes.
+  // Capture operators with dedicated instructions before decomposition,
+  // then select reductions introduced by upstream (e.g. mean and softmax).
+  pm.addPass(std::make_unique<npu::NPUPass<npu::selectTorchKernels>>());
+  Torch::createTorchDynamoExportToTorchBackendPipeline(pm, Torch::TorchLoweringPipelineOptions());
+  pm.addPass(std::make_unique<npu::NPUPass<npu::selectTorchKernels>>());
+  auto function = [&](std::unique_ptr<Pass> pass) {
+    pm.addNestedPass<func::FuncOp>(std::move(pass));
+  };
+  function(createCanonicalizerPass());
+  function(Torch::createRestructureNonConstantAxesPass());
+  function(Torch::createFuseQuantizedOpsPass());
+  function(createConvertTorchToTMTensorPass());
+  function(createCanonicalizerPass());
+  function(createConvertTorchToLinalgPass());
+  function(createCanonicalizerPass());
+  function(createConvertTorchToSCFPass());
+  function(createConvertTorchToArithPass());
+  function(createConvertTorchToTensorPass());
+  pm.addPass(createConvertTorchConversionToMLProgramPass());
+  function(memref::createExpandOpsPass());
+  function(createCanonicalizerPass());
+  function(memref::createResolveShapedTypeResultDimsPass());
+  function(createCSEPass());
+  pm.addPass(TorchConversion::createFuncBackendTypeConversionPass());
+  function(createCanonicalizerPass());
+  function(TorchConversion::createFinalizingBackendTypeConversionPass());
+}
+
 struct Diagnostics {
   std::string text;
   ScopedDiagnosticHandler handler;
@@ -51,6 +92,7 @@ NB_MODULE(_site_initialize_0, m) {
   PassPipelineRegistration<>(
       "torch-backend-to-linalg-on-tensors-backend-pipeline", "Lower Torch to Linalg",
       torch::TorchConversion::createTorchBackendToLinalgOnTensorsBackendPipeline);
+  PassPipelineRegistration<>("npu-torch-to-linalg", "Select MiniNPU kernels and lower remaining Torch ops", lowerTorch);
   PassPipelineRegistration<>(
       "npu-prepare-torch", "Legalize Torch operators for static MiniNPU inference",
       [](OpPassManager &pm) { pm.addPass(std::make_unique<npu::NPUPass<npu::prepareTorch>>()); });

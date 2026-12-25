@@ -64,7 +64,7 @@ foreach(lib MLIRCAPIDebug MLIRCAPIInterfaces MLIRCAPITransforms MLIRCAPIFunc MLI
   target_link_libraries(_mlir PRIVATE $<TARGET_FILE:${lib}>)
 endforeach()
 target_link_libraries(_mlir PRIVATE MLIR LLVM)
-nanobind_add_module(_site_initialize_0 NB_DOMAIN minitriton NOMINSIZE Bindings.cpp Torch.cpp)
+nanobind_add_module(_site_initialize_0 NB_DOMAIN minitriton NOMINSIZE Bindings.cpp Torch.cpp TorchKernels.cpp)
 target_include_directories(_site_initialize_0 PRIVATE
   "${TORCH_MLIR_SOURCE_DIR}/include" "${CMAKE_BINARY_DIR}/torch-mlir/include")
 # Select only the FX -> Linalg pipelines. Linking object targets avoids

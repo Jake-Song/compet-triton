@@ -19,7 +19,7 @@ DSL은 한 커널 안에서 타일과 누산기를 직접 제어할 수도 있�
 |---|---|---|
 | [L0 프런트엔드](#l0) | PyTorch 모델 가져오기, DSL 커널과 명시적 타일 작성 | [주소식과 마스크](#stride)를 검사한다. DSL 버퍼는 FP64를 거부한다. |
 | [L1 그래프](#l1) | 분기·합류·다중 출력 보존, 조건부 bias·ReLU 융합 | 모델 단계가 직렬로 실행되고 중간 텐서가 HBM을 거친다. |
-| [L2 텐서와 연산자](#l2) | 배치 행렬곱, 원소별 연산, 축별 축약·정렬·스캔, 형태 변환 | PyTorch 경로는 축약 축과 지원 패턴이 제한된다. 복합 커널은 직접 작성한다. |
+| [L2 텐서와 연산자](#l2) | 배치 행렬곱, 원소별 연산, 축별 축약·정렬·스캔, 형태 변환 | PyTorch 축약 영역은 VMEM 용량의 제약을 받는다. 복합 커널은 직접 작성한다. |
 | [L3 타일링과 병렬화](#l3) | 타일·Split-K·코어 배정과 자동 튜닝 | 전체 K축 패널이 들어가지 않을 때 쓸 분할 단위가 필요하다. |
 | [L4 메모리 계층](#l4) | VMEM 수명과 스필, 공유 SRAM 승격, 출력 슬롯 관리 | 여러 K 구간에 걸쳐 유지할 출력 타일 수와 용량을 함께 결정해야 한다. |
 | [L5 데이터 레이아웃](#l5) | XOR, 뱅크별 패딩, B 타일 패킹, 모델 전치 | 요청 간 패킹 재사용과 전치 제거가 남아 있다. |
@@ -102,8 +102,8 @@ np.testing.assert_array_equal(out, x[::2])
 <a id="l2"></a>
 ### L2. 텐서와 연산자
 
-- **모델**은 부동소수점 행렬곱과 배치 행렬곱, 열·행·배치·헤드 브로드캐스트, 원소별 산술과 활성화, 마지막 축 합·평균·최댓값·최솟값, 뷰와 축 순열을 지원한다. 뷰는 원본 버퍼를 참조하고 [다차원 타일 변환](../minitriton/conversion/linalg_tiles.py)은 축 순열과 부분 브로드캐스트에 필요한 주소를 계산한다. [단일 토큰과 Softmax 테스트](../tests/frontend/test_torch_transformer.py)는 크기 1인 축의 인덱싱과 최댓값을 먼저 빼는 정규화를 검증한다. 배치 행렬곱은 원소별 융합 전에 `npu.batch_matmul`로 보존하고 [MXU 타일 변환](../minitriton/conversion/batch.py)을 공유한다. 2D 입력의 열별 합계처럼 지원하지 않는 축약은 오류로 처리한다.
-- **자료형**은 입력부터 뷰, 커널별 입출력과 저장한 DSL의 `INPUT_DTYPES`까지 추적한다. FP16·BF16 행렬곱, 평균, Softmax와 RMSNorm은 FP32로 계산한다. 정수 산술과 마지막 축 합·최댓값·최솟값은 정수 레인을 사용한다. [정밀도 테스트](../tests/frontend/test_torch_precision.py)는 int32·int64 인덱스의 임베딩을 `DMA.GATHER`로 실행하고 선택된 행의 HBM 전송량과 범위 검사를 확인한다.
+- **모델**은 부동소수점 행렬곱과 배치 행렬곱, 열·행·배치·헤드 브로드캐스트, 원소별 산술과 활성화, 축별 합·곱·평균·최댓값·최솟값, 뷰와 축 순열을 지원한다. 뷰는 원본 버퍼를 참조하고 [다차원 타일 변환](../minitriton/conversion/linalg_tiles.py)은 축 순열과 부분 브로드캐스트에 필요한 주소를 계산한다. [단일 토큰과 Softmax 테스트](../tests/frontend/test_torch_transformer.py)는 크기 1인 축의 인덱싱과 최댓값을 먼저 빼는 정규화를 검증한다. 배치 행렬곱은 원소별 융합 전에 `npu.batch_matmul`로 보존하고 [MXU 타일 변환](../minitriton/conversion/batch.py)을 공유한다. [Torch 커널 선택](../minitriton/npu/mlir/TorchKernels.cpp)은 임의 축 축약을 선택한다. 연속하지 않은 여러 축도 하나의 타일로 읽고, 최댓값과 최솟값의 인덱스는 int64로 반환한다.
+- **자료형**은 입력부터 뷰, 커널별 입출력과 저장한 DSL의 `INPUT_DTYPES`까지 추적한다. FP16·BF16 행렬곱, 평균, Softmax와 RMSNorm은 FP32로 계산한다. 정수 산술과 축별 합·곱·최댓값·최솟값은 정수 레인을 사용한다. [정밀도 테스트](../tests/frontend/test_torch_precision.py)는 int32·int64 인덱스의 임베딩을 `DMA.GATHER`로 실행하고 선택된 행의 HBM 전송량과 범위 검사를 확인한다.
 - **Transformer** 변환은 [Torch MLIR 패스](../minitriton/npu/mlir/Torch.cpp)에서 RMSNorm의 정규화 축을 한 행으로 묶고, `dropout_p=0`인 SDPA를 두 배치 행렬곱과 행 단위 Softmax로 내린다. 인과 마스크는 프로그램의 행 번호와 열 인덱스로 계산한다. 불리언·가산 마스크로 전부 가린 행의 가중치는 0이다. GQA의 K·V 헤드 반복과 점수·확률 행렬은 중간 버퍼를 사용한다. [디코더 예제](../examples/torch_transformer.py)는 int64 토큰에서 BF16 로짓까지 실행한다.
 - **DSL**은 [TTIR 상수 접기·FMA 융합·CSE·DCE](../minitriton/passes/ttir.py), [행 단위 축약과 softmax](../tests/frontend/test_dsl_pipeline.py), 비교·선택 및 초월함수를 지원한다. 단일 출력의 연속 FP32 벡터는 VLIW 경로를 사용한다. [DSL 타일 경로](../minitriton/conversion/tile_program.py)는 다중 출력, 축별 축약, top-k, 스캔, 배치 행렬곱, 임베딩과 원자 연산도 실행한다.
 - **명시적 타일**로 [FlashAttention](../examples/flash_attention.py), [SwiGLU·RMSNorm·LayerNorm과 다중 출력](../tests/frontend/test_dsl_extensions_and_l5_l8.py)을 검증했다. 타일 경계 처리와 연산 순서는 커널 작성자가 결정한다.

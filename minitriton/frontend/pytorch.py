@@ -41,7 +41,8 @@ def import_torch(model, inputs, context: ir.Context):
     except ir.MLIRError as exc:
         raise ValueError(str(exc)) from exc
     trace.append(PassSnapshot("torch.prepare", str(module)))
-    pipeline = ("builtin.module(torch-function-to-torch-backend-pipeline,"
-                "torch-backend-to-linalg-on-tensors-backend-pipeline)")
-    passmanager.PassManager.parse(pipeline).run(module.operation)
+    try:
+        passmanager.PassManager.parse("builtin.module(npu-torch-to-linalg)").run(module.operation)
+    except ir.MLIRError as exc:
+        raise ValueError(str(exc)) from exc
     return module, trace, program, tuple(bindings)

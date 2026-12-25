@@ -81,9 +81,52 @@ class Tiles:
             return self.attention(node["causal"])
         if node["op"] == "npu.embedding":
             return self.embedding()
+        if node["op"] == "npu.tensor_reduce":
+            return self.reduce(node)
         if node["op"] == "linalg.generic":
             return self.vector(node, limit)
         raise ValueError(f"Unsupported MLIR stage {node['op']}")
+
+    def lines(self, axes):
+        """Read a single reduction domain, including strided and disjoint axes."""
+        x = self.inputs[0]
+        dims = x.ty.shape
+        outer = tuple(1 if i in axes else n for i, n in enumerate(dims))
+        tile = tuple(n if i in axes else 1 for i, n in enumerate(dims))
+        coords = self.coordinates(outer)
+        value = self.emit("tt.load_tile", x, *coords, ty=TensorType(tile, x.ty.elem_type.elem_type))
+        flat = TensorType((prod(tile),), value.ty.elem_type)
+        if value.ty != flat:
+            value = self.emit("tt.reshape", value, ty=flat)
+        return value, coords, (prod(outer),)
+
+    def store_line(self, coords, value, grid):
+        if not coords:
+            coords = [self.index(0)]
+        value = self.cast(value, self.out.ty.elem_type.elem_type)
+        tile = TensorType((1,) * len(self.out.ty.shape), value.ty.elem_type)
+        if value.ty != tile:
+            value = self.emit("tt.reshape", value, ty=tile)
+        return self.store(coords, value, grid)
+
+    def reduce(self, node):
+        kind, axes = node["kind"], node["axes"]
+        value, coords, grid = self.lines(axes)
+        dtype = self.out.ty.elem_type.elem_type
+        if kind in ("argmax", "argmin"):
+            dtype = I32
+        elif kind not in ("any", "all"):
+            dtype = F32 if dtype.is_float else dtype
+            value = self.cast(value, dtype)
+        attrs = {}
+        if kind in ("var", "std"):
+            if node["correction"] >= value.ty.numel:
+                raise ValueError("Expected the correction to be smaller than the reduction domain")
+            attrs["correction"] = node["correction"]
+        result = self.emit("tt.reduce_" + kind, value, ty=TensorType((1,), dtype), **attrs)
+        if len(self.out.ty.shape) != len(coords):
+            coords = [c for i, c in enumerate(coords) if i not in axes]
+        return self.store_line(coords, result, grid)
 
     def embedding(self):
         # One selected row per program, independent of vocabulary size.

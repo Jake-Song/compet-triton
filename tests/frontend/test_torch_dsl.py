@@ -158,13 +158,13 @@ def test_dynamo_lifted_parameters_and_buffers(tmp_path):
 
 
 def test_unsupported_graph_does_not_create_source(tmp_path):
-    class Columns(torch.nn.Module):
+    class Unsupported(torch.nn.Module):
         def forward(self, x):
-            return x.sum(0)
+            return x.to(torch.float64)
 
     backend = mt.DSLBackend(tmp_path)
-    with pytest.raises(ValueError, match="Unsupported Linalg reduction"):
-        backend(Columns(), inputs((3, 8)))
+    with pytest.raises(ValueError, match="conversion dtype"):
+        backend(Unsupported(), inputs((3, 8)))
     assert not backend.programs and not list(tmp_path.iterdir())
 
 

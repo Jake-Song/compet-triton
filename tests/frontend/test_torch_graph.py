@@ -1,6 +1,5 @@
 """End-to-end tests of original exported graphs and native MLIR SSA lowering."""
 
-import pytest
 import torch
 
 import minitriton as mt
@@ -116,10 +115,10 @@ def test_row_reduction_and_broadcast():
     assert "npu.vpu_reduce_sum" in program.kernel.stages[0].kernel.npuir
 
 
-def test_unsupported_reduction_is_not_silently_treated_as_a_row_sum():
+def test_column_reduction_preserves_axis():
     class Columns(torch.nn.Module):
         def forward(self, x):
             return x.sum(dim=0)
 
-    with pytest.raises(ValueError, match="Unsupported Linalg reduction"):
-        mt.compile_torch(Columns(), *inputs((4, 8)))
+    program = check(Columns(), inputs((4, 8)))
+    assert "npu.tensor_reduce" in program.npuir

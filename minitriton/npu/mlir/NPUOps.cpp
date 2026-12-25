@@ -4,6 +4,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
@@ -81,6 +82,36 @@ LogicalResult EmbeddingOp::verify() {
       element(getResult()) != element(getTable()) || result.empty() ||
       result.drop_back() != ids || result.back() != table.back())
     return emitOpError("expected a floating table [V,D] and integer indices [...] -> [...,D]");
+  return success();
+}
+
+LogicalResult TensorReduceOp::verify() {
+  auto input = shape(getInput()), result = shape(getResult()), axes = getAxes();
+  if (!graphTensor(getInput()) || !graphTensor(getResult()) || axes.empty() ||
+      !llvm::is_sorted(axes) || axes.front() < 0 || axes.back() >= int64_t(input.size()) ||
+      std::adjacent_find(axes.begin(), axes.end()) != axes.end())
+    return emitOpError("expected sorted, unique reduction axes and static tensors");
+  bool keep = input.size() == result.size();
+  SmallVector<int64_t> expected;
+  for (auto [i, extent] : llvm::enumerate(input)) {
+    if (!llvm::is_contained(axes, int64_t(i)))
+      expected.push_back(extent);
+    else if (keep)
+      expected.push_back(1);
+  }
+  if (result != ArrayRef<int64_t>(expected))
+    return emitOpError("reduction axes do not match output shape");
+  auto kind = getKind();
+  auto type = element(getResult());
+  bool legal = llvm::StringSwitch<bool>(kind)
+      .Cases("argmax", "argmin", type.isInteger(64) && (axes.size() == 1 || axes.size() == input.size()))
+      .Cases("any", "all", type.isInteger(1))
+      .Cases("min", "max", type == element(getInput()))
+      .Cases("sum", "prod", !type.isInteger(1))
+      .Cases("mean", "var", "std", "logsumexp", graphFloat(type))
+      .Default(false);
+  if (!legal || (getCorrection() && kind != "std" && kind != "var"))
+    return emitOpError("invalid reduction kind, correction or result type");
   return success();
 }
 

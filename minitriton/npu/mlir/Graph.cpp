@@ -466,6 +466,10 @@ LogicalResult exportGraph(ModuleOp module, llvm::raw_ostream &out) {
     ValueRange operands = op.getOperands();
     if (auto mm = dyn_cast<MatmulOp>(op)) {
       node["activation"] = mm.getActivation();
+    } else if (auto reduction = dyn_cast<TensorReduceOp>(op)) {
+      node["kind"] = reduction.getKind();
+      node["axes"] = dimensions(reduction.getAxes());
+      node["correction"] = int64_t(reduction.getCorrection());
     } else if (auto attention = dyn_cast<AttentionSoftmaxOp>(op)) {
       node["causal"] = attention.getCausal();
     } else if (auto trans = dyn_cast<linalg::TransposeOp>(op)) {

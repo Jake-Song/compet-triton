@@ -131,10 +131,14 @@ print(backend.paths[-1])
 [실행 검증](tests/frontend/test_torch_dsl.py)은 GEMM과 bias·ReLU, 전치, 브로드캐스트, 꼬리 타일, 마지막 축 축약과
 안정적인 Softmax를 조합한 단일 헤드 Attention을 포함합니다. 정적 1~4차원 입력에서 `view`·`reshape`·`flatten`은
 버퍼를 공유합니다. `transpose`·`permute`는 NPU 타일을 재배치하며, 배치·헤드 축 브로드캐스트와
-마지막 축 축약을 지원합니다. [배치 행렬곱](tests/frontend/test_torch_transformer.py)은 `torch.bmm`과
+[임의 축 축약](tests/frontend/test_torch_reductions.py)을 지원합니다. [배치 행렬곱](tests/frontend/test_torch_transformer.py)은 `torch.bmm`과
 `[..., M, K] @ [..., K, N]`을 `MXU.BATCH`로 실행합니다. 같은 크기의 3차원 배치는 `mt.bmm`,
 서로 다른 차원이나 브로드캐스트를 쓰는 배치는 `mt.dot`으로 출력합니다. `tile=(BM, BN, BK)`로 분할 크기를
 정할 수 있습니다. 2차원 GEMM 전용 스케줄 정책은 배치 행렬곱에 적용할 수 없습니다.
+
+`sum`·`mean`·`amax`·`amin`은 여러 축과 `keepdim`을 지원합니다. `prod`·`argmax`·`argmin`은
+단일 축 또는 전체 입력에 적용할 수 있습니다. `max(dim)`과 `min(dim)`은 값과 int64 인덱스를 반환합니다.
+`any`·`all`·`logsumexp`·`var`·`std`도 지원합니다. 분산과 표준편차의 `correction`은 축약 원소 수보다 작은 0 이상의 정수여야 합니다.
 
 ### 정수 토큰에서 BF16 로짓까지
 
@@ -145,9 +149,9 @@ int64 토큰 ID를 받아 BF16 임베딩, RMSNorm, Q·K·V 투영, 인과 GQA, �
 | 연산 | 두 PyTorch 백엔드에서 지원하는 범위 |
 |---|---|
 | `nn.Embedding`, `F.embedding` | int32·int64 인덱스로 부동소수점 테이블의 행을 읽습니다. `mt.embedding`은 각 인덱스의 범위를 검사합니다. |
-| 행렬곱·축약 | FP16·BF16 입력의 곱셈과 누산은 FP32로 수행합니다. 생성한 DSL의 축약은 행 전체가 VMEM에 들어가야 합니다. |
+| 행렬곱·축약 | FP16·BF16 입력의 곱셈과 누산은 FP32로 수행합니다. 축약 한 번에 읽는 영역과 중간값이 VMEM에 들어가야 합니다. |
 | `F.scaled_dot_product_attention` | `dropout_p=0`에서 기본·사용자 지정 배율, 인과·가산·불리언 마스크와 GQA를 지원합니다. 불리언 마스크의 `True`는 허용된 위치입니다. 모두 가린 행의 결과는 0이며 점수와 확률 행렬은 HBM에 저장합니다. |
-| 정수·불리언 | 정수 덧셈·뺄셈·곱셈, 마지막 축 합·최댓값·최솟값과 비교·비트 연산·`torch.where`를 지원합니다. |
+| 정수·불리언 | 정수 덧셈·뺄셈·곱셈, 축별 합·곱·최댓값·최솟값과 비교·비트 연산·`torch.where`를 지원합니다. |
 | 자료형 변환 | `.float()`, `.half()`, `.to(dtype=...)` 등의 변환을 지원합니다. Torch-MLIR에서 입력 메타데이터 검사를 확인하고 증명할 수 없는 조건과 CPU 외 장치로의 변환은 거부합니다. |
 
 [정밀도 테스트](tests/frontend/test_torch_precision.py)는 컴파일한 바이너리와 저장한 DSL을 각각 재실행해

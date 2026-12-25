@@ -53,6 +53,15 @@ def EmbeddingOp : NPU_Op<"embedding"> {
   let hasVerifier = 1;
 }
 
+// A program reads one reduction domain, in the original row-major order.
+// Dropped axes and keepdim are distinguished by the result tensor type.
+def TensorReduceOp : NPU_Op<"tensor_reduce"> {
+  let arguments = (ins AnyRankedTensor:$input, StrAttr:$kind,
+                       DenseI64ArrayAttr:$axes, Offset:$correction);
+  let results = (outs AnyRankedTensor:$result);
+  let hasVerifier = 1;
+}
+
 // Physical 3D allocation [slots, rows, columns]. C slots retire at store completion.
 def AllocOp : NPU_Op<"vmem_alloc"> {
   let arguments = (ins Offset:$offset, Positive:$phase);
